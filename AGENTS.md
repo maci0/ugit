@@ -255,7 +255,7 @@ network-supplied paths write into `.git` or outside the repository. Preserve
 ignores and nested repositories during `clean`.
 
 Run `zig fmt --check build.zig tests.zig src`, then `zig test tests.zig
--target x86_64-linux-musl -ODebug` and the same with `-OReleaseSafe`.
+-target x86_64-linux-musl -Odebug` and the same with `-Osafe`.
 Run the local MISRA checker with `--root tests.zig build.zig tests.zig src/*.zig`.
 Run `python tests/conformance.py` after building. It creates and removes only
 owned temporary repositories below `.scratch`, and binds a test HTTP server to

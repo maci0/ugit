@@ -13,6 +13,7 @@ import subprocess
 import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
+ZIG_VERSION = '0.17.1'
 MAX_BINARY = 16 * 1024 * 1024
 PROFILES = {
     'x86_64': ('x86_64-linux-musl', 'baseline', 'x86_64-linux-musl', 2, 62),
@@ -75,13 +76,13 @@ def require_clean_source():
 
 def build(profile, output):
     require_clean_source()
-    if subprocess.check_output(['zig', 'version'], text=True).strip() != '0.17.0':
-        raise ValueError('release builds require Zig 0.17.0')
+    if subprocess.check_output(['zig', 'version'], text=True).strip() != ZIG_VERSION:
+        raise ValueError(f'release builds require Zig {ZIG_VERSION}')
     output.mkdir(parents=True, exist_ok=True)
     prefix = ROOT / '.scratch' / 'release-build' / profile
     target, cpu = PROFILES[profile][:2]
     subprocess.run(['zig', 'build', f'-Dtarget={target}', f'-Dcpu={cpu}',
-                    '-Doptimize=ReleaseSmall', '-j2', '--prefix', str(prefix)], cwd=ROOT, check=True)
+                    '-Doptimize=small', '-j2', '--prefix', str(prefix)], cwd=ROOT, check=True)
     executable = prefix / 'bin/ugit'
     if executable.stat().st_size > MAX_BINARY:
         raise ValueError('oversized release binary')
@@ -89,7 +90,7 @@ def build(profile, output):
     validate_elf(binary, profile)
     metadata = json.dumps({
         'version': version(), 'profile': profile, 'target': target, 'cpu': cpu,
-        'zig': '0.17.0', 'commit': source_commit(),
+        'zig': ZIG_VERSION, 'commit': source_commit(),
     }, sort_keys=True, indent=2).encode() + b'\n'
     files = {'bin/ugit': binary, 'BUILD.json': metadata}
     files.update({name: (ROOT / name).read_bytes() for name in DOCUMENTS})
@@ -122,7 +123,7 @@ def verify_archive(archive, profile):
         metadata = json.load(tar.extractfile('BUILD.json'))
         if metadata['version'] != version() or metadata['profile'] != profile:
             raise ValueError('incorrect release version/profile')
-        if (metadata['target'], metadata['cpu']) != PROFILES[profile][:2] or metadata['zig'] != '0.17.0':
+        if (metadata['target'], metadata['cpu']) != PROFILES[profile][:2] or metadata['zig'] != ZIG_VERSION:
             raise ValueError('incorrect release toolchain/target')
         if not re.fullmatch(r'[0-9a-f]{40}', metadata['commit']):
             raise ValueError('invalid source commit')

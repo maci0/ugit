@@ -14,9 +14,9 @@ pub fn value(config: []const u8, section: []const u8, key: []const u8) ?[]const 
             continue;
         }
         if (!active) continue;
-        const equal = std.mem.findScalar(u8, line, '=') orelse continue;
-        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..equal], " \t"), key)) {
-            result = std.mem.trim(u8, line[equal + 1 ..], " \t");
+        const name, const raw_value = std.mem.cutScalar(u8, line, '=') orelse continue;
+        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, name, " \t"), key)) {
+            result = std.mem.trim(u8, raw_value, " \t");
         }
     }
     return result;
@@ -25,5 +25,6 @@ pub fn value(config: []const u8, section: []const u8, key: []const u8) ?[]const 
 test "config values preserve subsection names and select last value" {
     try std.testing.expectEqualStrings("https://example/repo.git", value("[remote \"origin\"]\n url = https://example/repo.git\n", "remote \"origin\"", "url") orelse return error.MissingValue);
     try std.testing.expectEqualStrings("second", value("[core]\n x = first\n x = second\n", "core", "x") orelse return error.MissingValue);
+    try std.testing.expectEqualStrings("a=b", value("[core]\n X = a=b \r\n x\n", "core", "x") orelse return error.MissingValue);
     try std.testing.expect(value("[other]\n x = no\n", "core", "x") == null);
 }

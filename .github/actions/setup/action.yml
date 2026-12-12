@@ -1,5 +1,5 @@
 name: Zig toolchain
-description: Install the checksum-pinned Zig 0.17.0 compiler
+description: Install the checksum-pinned Zig 0.17.1 compiler
 runs:
   using: composite
   steps:

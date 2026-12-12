@@ -45,13 +45,13 @@ class ReleaseTests(unittest.TestCase):
         commit_patch.start()
         self.addCleanup(commit_patch.stop)
 
-    def archive(self, profile, *, commit='a' * 40, extra=None, version=None):
+    def archive(self, profile, *, commit='a' * 40, extra=None, version=None, zig_version='0.17.1'):
         target, cpu = release.PROFILES[profile][:2]
         files = {name: b'license or documentation\n' for name in release.DOCUMENTS}
         files['bin/ugit'] = elf(profile)
         files['BUILD.json'] = json.dumps({
             'version': version or release.version(), 'profile': profile,
-            'target': target, 'cpu': cpu, 'zig': '0.17.0', 'commit': commit,
+            'target': target, 'cpu': cpu, 'zig': zig_version, 'commit': commit,
         }).encode()
         if extra:
             files.update(extra)
@@ -124,6 +124,10 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'archive members'):
             release.verify_archive(self.archive('x86_64', extra={'../escape': b'bad'}), 'x86_64')
         self.assertFalse((self.directory.parent / 'escape').exists())
+
+    def test_wrong_compiler_version_rejected(self):
+        with self.assertRaisesRegex(ValueError, 'toolchain/target'):
+            release.verify_archive(self.archive('x86_64', zig_version='0.17.0'), 'x86_64')
 
     def test_manifest_tampering_rejected(self):
         for profile in release.PROFILES:

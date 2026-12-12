@@ -9,6 +9,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = false,
+        .sanitize_c = .trap,
     });
     b.installArtifact(b.addExecutable(.{ .name = "ugit", .root_module = module }));
     const tests = b.addTest(.{ .root_module = b.createModule(.{

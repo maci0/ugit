@@ -41,7 +41,7 @@ jobs:
           path: .scratch/misra-zig
           persist-credentials: false
       - name: MISRA-Zig reachability and source checks
-        run: zig run -ODebug .scratch/misra-zig/tools/misra_lint.zig -- --root tests.zig build.zig tests.zig src/*.zig
+        run: zig run -Odebug .scratch/misra-zig/tools/misra_lint.zig -- --root tests.zig build.zig tests.zig src/*.zig
       - name: Validate release tag and notes
         if: startsWith(github.ref, 'refs/tags/')
         env:
@@ -55,7 +55,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [Debug, ReleaseSafe, ReleaseSmall]
+        mode: [debug, safe, small]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
