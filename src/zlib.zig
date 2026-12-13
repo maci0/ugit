@@ -419,7 +419,11 @@ fn decodeHuffmanBlock(
         if (dist > pos) return error.InvalidDistance;
 
         if (dist >= length) {
-            @memcpy(output[pos..][0..length], output[pos - dist ..][0..length]);
+            if (length <= 8 and output.len - pos >= 8 and dist >= 8) {
+                output[pos..][0..8].* = output[pos - dist ..][0..8].*;
+            } else {
+                @memcpy(output[pos..][0..length], output[pos - dist ..][0..length]);
+            }
         } else if (dist == 1) {
             @memset(output[pos..][0..length], output[pos - 1]);
         } else if (dist >= 4) {

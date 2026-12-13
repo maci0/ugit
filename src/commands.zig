@@ -33,30 +33,44 @@ fn ensureSorted(entries: []worktree.Entry) void {
     }
 }
 
+const SuffixKey = struct {
+    name: []const u8,
+    offset: usize,
+};
+
 fn comparePathToEntry(key: []const u8, entry: worktree.Entry) std.math.Order {
     return std.mem.order(u8, key, entry.path);
 }
 
-fn compareDirPrefixToEntry(dir_path: []const u8, entry: worktree.Entry) std.math.Order {
-    const min_len = @min(dir_path.len, entry.path.len);
-    const prefix_ord = std.mem.order(u8, dir_path[0..min_len], entry.path[0..min_len]);
-    if (prefix_ord != .eq) return prefix_ord;
-    if (entry.path.len <= dir_path.len) return .gt;
-    const next_byte = entry.path[dir_path.len];
-    if ('/' < next_byte) return .lt;
-    if ('/' > next_byte) return .gt;
-    return if (entry.path.len == dir_path.len + 1) .eq else .lt;
+fn compareSuffixToEntry(key: SuffixKey, entry: worktree.Entry) std.math.Order {
+    if (entry.path.len < key.offset) return .gt;
+    return std.mem.order(u8, key.name, entry.path[key.offset..]);
 }
 
-fn compareDirEndToEntry(dir_path: []const u8, entry: worktree.Entry) std.math.Order {
-    const min_len = @min(dir_path.len, entry.path.len);
-    const prefix_ord = std.mem.order(u8, dir_path[0..min_len], entry.path[0..min_len]);
+fn compareDirPrefixSuffix(key: SuffixKey, entry: worktree.Entry) std.math.Order {
+    if (entry.path.len < key.offset) return .gt;
+    const suffix = entry.path[key.offset..];
+    const min_len = @min(key.name.len, suffix.len);
+    const prefix_ord = std.mem.order(u8, key.name[0..min_len], suffix[0..min_len]);
     if (prefix_ord != .eq) return prefix_ord;
-    if (entry.path.len <= dir_path.len) return .gt;
-    const next_byte = entry.path[dir_path.len];
+    if (suffix.len <= key.name.len) return .gt;
+    const next_byte = suffix[key.name.len];
+    if ('/' < next_byte) return .lt;
+    if ('/' > next_byte) return .gt;
+    return if (suffix.len == key.name.len + 1) .eq else .lt;
+}
+
+fn compareDirEndSuffix(key: SuffixKey, entry: worktree.Entry) std.math.Order {
+    if (entry.path.len < key.offset) return .gt;
+    const suffix = entry.path[key.offset..];
+    const min_len = @min(key.name.len, suffix.len);
+    const prefix_ord = std.mem.order(u8, key.name[0..min_len], suffix[0..min_len]);
+    if (prefix_ord != .eq) return prefix_ord;
+    if (suffix.len <= key.name.len) return .gt;
+    const next_byte = suffix[key.name.len];
     if ('0' < next_byte) return .lt;
     if ('0' > next_byte) return .gt;
-    return if (entry.path.len == dir_path.len + 1) .eq else .lt;
+    return if (suffix.len == key.name.len + 1) .eq else .lt;
 }
 
 const EntryRange = struct {
@@ -64,17 +78,26 @@ const EntryRange = struct {
     end: usize,
 };
 
-fn dirEntryRange(entries: []const worktree.Entry, start: usize, end: usize, dir_path: []const u8) EntryRange {
+fn dirEntryRangeSuffix(
+    entries: []const worktree.Entry,
+    start: usize,
+    end: usize,
+    name: []const u8,
+    offset: usize,
+) EntryRange {
     if (start >= end) return .{ .start = start, .end = start };
     const local_slice = entries[start..end];
-    const rel_start = std.sort.lowerBound(worktree.Entry, local_slice, dir_path, compareDirPrefixToEntry);
+    const key: SuffixKey = .{ .name = name, .offset = offset };
+    const rel_start = std.sort.lowerBound(worktree.Entry, local_slice, key, compareDirPrefixSuffix);
     if (rel_start >= local_slice.len) return .{ .start = start, .end = start };
-    const first = local_slice[rel_start].path;
-    if (first.len <= dir_path.len or !std.mem.startsWith(u8, first, dir_path) or first[dir_path.len] != '/') {
+    const first_full = local_slice[rel_start].path;
+    if (first_full.len <= offset + name.len) return .{ .start = start, .end = start };
+    const first = first_full[offset..];
+    if (!std.mem.startsWith(u8, first, name) or first[name.len] != '/') {
         return .{ .start = start, .end = start };
     }
     const rest = local_slice[rel_start..];
-    const rel_len = std.sort.lowerBound(worktree.Entry, rest, dir_path, compareDirEndToEntry);
+    const rel_len = std.sort.lowerBound(worktree.Entry, rest, key, compareDirEndSuffix);
     const sub_start = start + rel_start;
     return .{ .start = sub_start, .end = sub_start + rel_len };
 }
@@ -94,6 +117,14 @@ const StatusWalkFrame = struct {
     slice_end: usize,
 };
 
+const FastStat = struct {
+    kind: std.Io.File.Kind,
+    mode: u32,
+    size: u64,
+    inode: u64,
+    mtime_ns: i96,
+};
+
 fn modeFromStat(stat: std.Io.File.Stat) ?u32 {
     return switch (stat.kind) {
         .sym_link => 0o120000,
@@ -102,25 +133,77 @@ fn modeFromStat(stat: std.Io.File.Stat) ?u32 {
     };
 }
 
-fn statMatchesEntry(stat: std.Io.File.Stat, entry: worktree.Entry, mode: u32, index_mtime_ns: ?i96) bool {
+fn statFastInDir(io: std.Io, dir: std.Io.Dir, name: []const u8) !?FastStat {
+    if (@import("builtin").os.tag == .linux and name.len < 256) {
+        var name_buf: [256]u8 = undefined;
+        @memcpy(name_buf[0..name.len], name);
+        name_buf[name.len] = 0;
+        const name_z: [*:0]const u8 = name_buf[0..name.len :0];
+        var stx: std.os.linux.Statx = undefined;
+        const rc = std.os.linux.statx(
+            dir.handle,
+            name_z,
+            std.os.linux.AT.SYMLINK_NOFOLLOW,
+            .{ .TYPE = true, .MODE = true, .INO = true, .SIZE = true, .MTIME = true },
+            &stx,
+        );
+        switch (std.os.linux.errno(rc)) {
+            .SUCCESS => {
+                const file_type = stx.mode & std.os.linux.S.IFMT;
+                const kind: std.Io.File.Kind = switch (file_type) {
+                    std.os.linux.S.IFREG => .file,
+                    std.os.linux.S.IFLNK => .sym_link,
+                    std.os.linux.S.IFDIR => .directory,
+                    else => .unknown,
+                };
+                const mode: u32 = switch (kind) {
+                    .sym_link => 0o120000,
+                    .file => if ((stx.mode & 0o111) != 0) 0o100755 else 0o100644,
+                    .block_device, .character_device, .directory, .named_pipe, .unix_domain_socket, .whiteout, .door, .event_port, .unknown => 0,
+                };
+                const mtime_ns: i96 = @as(i96, stx.mtime.sec) * std.time.ns_per_s + @as(i96, stx.mtime.nsec);
+                return .{
+                    .kind = kind,
+                    .mode = mode,
+                    .size = stx.size,
+                    .inode = stx.ino,
+                    .mtime_ns = mtime_ns,
+                };
+            },
+            .NOENT => return null,
+            .NOSYS, .INTR => {},
+            else => return error.InputOutput,
+        }
+    }
+    const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    return .{
+        .kind = stat.kind,
+        .mode = modeFromStat(stat) orelse 0,
+        .size = stat.size,
+        .inode = stat.inode,
+        .mtime_ns = stat.mtime.nanoseconds,
+    };
+}
+
+fn statMatchesEntry(stat: FastStat, entry: worktree.Entry, mode: u32, index_mtime_ns: ?i96) bool {
     if (!entry.has_stat) return false;
     if (entry.mode != mode) return false;
     if (stat.size != entry.file_size) return false;
     if (entry.ino != 0 and @as(u32, @truncate(stat.inode)) != entry.ino) return false;
     const idx_ns = index_mtime_ns orelse return false;
-    if (stat.mtime.nanoseconds < 0 or idx_ns <= 0) return false;
-    if (stat.mtime.nanoseconds >= idx_ns) return false;
+    if (stat.mtime_ns < 0 or idx_ns <= 0) return false;
+    if (stat.mtime_ns >= idx_ns) return false;
 
-    const u_ns = std.math.cast(u96, stat.mtime.nanoseconds) orelse return false;
-    const sec = u_ns / std.time.ns_per_s;
-    const nsec = u_ns % std.time.ns_per_s;
-    if (sec != entry.mtime_sec) return false;
     if (entry.mtime_nsec != 0) {
-        return nsec == entry.mtime_nsec;
+        const expected_ns: i96 = @as(i96, entry.mtime_sec) * std.time.ns_per_s + @as(i96, entry.mtime_nsec);
+        return stat.mtime_ns == expected_ns;
     }
-    const u_idx_ns = std.math.cast(u96, idx_ns) orelse return false;
-    const idx_sec = u_idx_ns / std.time.ns_per_s;
-    return sec < idx_sec;
+    const sec_start: i96 = @as(i96, entry.mtime_sec) * std.time.ns_per_s;
+    const sec_end: i96 = sec_start + std.time.ns_per_s;
+    return stat.mtime_ns >= sec_start and stat.mtime_ns < sec_end and sec_end <= idx_ns;
 }
 
 fn hashOpenFile(io: std.Io, file: std.Io.File, expected_size: u64) !objects.Oid {
@@ -156,7 +239,7 @@ fn inspectTrackedInDir(
     io: std.Io,
     dir: std.Io.Dir,
     name: []const u8,
-    initial_stat: ?std.Io.File.Stat,
+    initial_stat: ?FastStat,
     entries: []const worktree.Entry,
     first_idx: usize,
     slice_end: usize,
@@ -164,11 +247,9 @@ fn inspectTrackedInDir(
     index_mtime_ns: ?i96,
     wt_status: []u8,
 ) !void {
-    const stat = initial_stat orelse (dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => return,
-        else => return err,
-    });
-    const mode = modeFromStat(stat) orelse return;
+    const stat = initial_stat orelse (try statFastInDir(io, dir, name) orelse return);
+    if (stat.mode == 0) return;
+    const mode = stat.mode;
     var computed_oid: ?objects.Oid = null;
     var j: usize = first_idx;
     while (j < slice_end and std.mem.eql(u8, entries[j].path, full_path)) : (j += 1) {
@@ -181,7 +262,7 @@ fn inspectTrackedInDir(
             wt_status[j] = 'M';
             continue;
         }
-        if (stat.kind == .file and statMatchesEntry(stat, entry, mode, index_mtime_ns)) {
+        if ((stat.kind == .file or stat.kind == .sym_link) and statMatchesEntry(stat, entry, mode, index_mtime_ns)) {
             wt_status[j] = ' ';
             continue;
         }
@@ -210,6 +291,228 @@ fn isIgnoredWithAncestors(matcher: *ignore.Matcher, path: []const u8, directory:
         pos = slash + 1;
     }
     return try matcher.isIgnored(path, directory);
+}
+
+const TopDirTask = struct {
+    name: []u8,
+    slice_start: usize,
+    slice_end: usize,
+};
+
+const StatusWorkerState = struct {
+    matcher: *ignore.Matcher,
+    ignored_paths: *std.ArrayList([]u8),
+    untracked: *std.ArrayList([]u8),
+    visited: usize,
+};
+
+const StatusWorkContext = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root_dir: std.Io.Dir,
+    entries: []const worktree.Entry,
+    index_mtime_ns: ?i96,
+    pathspecs: *const diff.Pathspecs,
+    show_ignored: bool,
+    wt_status: []u8,
+    tasks: []const TopDirTask,
+    next_task: std.atomic.Value(usize),
+};
+
+fn walkStatusSubtree(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    stack: []StatusWalkFrame,
+    path_buf: *[4096]u8,
+    root_child_dir: std.Io.Dir,
+    prefix: []const u8,
+    slice_start: usize,
+    slice_end: usize,
+    entries: []const worktree.Entry,
+    index_mtime_ns: ?i96,
+    pathspecs: *const diff.Pathspecs,
+    show_ignored: bool,
+    matcher: *ignore.Matcher,
+    wt_status: []u8,
+    ignored_paths: *std.ArrayList([]u8),
+    untracked: *std.ArrayList([]u8),
+    visited: *usize,
+) !void {
+    if (prefix.len > path_buf.len) return error.UnsafeTreePath;
+    @memcpy(path_buf[0..prefix.len], prefix);
+    var depth: usize = 1;
+    defer {
+        while (depth > 1) {
+            depth -= 1;
+            stack[depth].dir.close(io);
+        }
+    }
+    stack[0] = .{
+        .dir = root_child_dir,
+        .iter = root_child_dir.iterateAssumeFirstIteration(),
+        .prefix_len = prefix.len,
+        .slice_start = slice_start,
+        .slice_end = slice_end,
+    };
+
+    while (depth > 0) {
+        const frame = &stack[depth - 1];
+        const maybe_entry = try frame.iter.next(io);
+        const dir_entry = maybe_entry orelse {
+            if (depth > 1) frame.dir.close(io);
+            depth -= 1;
+            continue;
+        };
+        visited.* += 1;
+        if (visited.* > worktree.max_entries) return error.TooManyFiles;
+        if (std.ascii.eqlIgnoreCase(dir_entry.name, ".git")) continue;
+
+        const extra_slash: usize = if (frame.prefix_len > 0) 1 else 0;
+        const name_offset = try std.math.add(usize, frame.prefix_len, extra_slash);
+        const full_len = try std.math.add(usize, name_offset, dir_entry.name.len);
+        if (full_len > path_buf.len) return error.UnsafeTreePath;
+        if (extra_slash == 1) {
+            path_buf[frame.prefix_len] = '/';
+        }
+        @memcpy(path_buf[name_offset..full_len], dir_entry.name);
+        const full_path = path_buf[0..full_len];
+
+        var cached_stat: ?FastStat = null;
+        var kind = dir_entry.kind;
+        if (kind == .unknown) {
+            const st = try statFastInDir(io, frame.dir, dir_entry.name) orelse continue;
+            cached_stat = st;
+            kind = st.kind;
+        }
+
+        const dir_slice = entries[frame.slice_start..frame.slice_end];
+        if (kind == .directory) {
+            const sub_range = dirEntryRangeSuffix(entries, frame.slice_start, frame.slice_end, dir_entry.name, name_offset);
+            var should_descend = false;
+            if (sub_range.end > sub_range.start) {
+                should_descend = true;
+            } else if (dir_slice.len > 0 and isTracked(dir_slice, full_path)) {
+                should_descend = true;
+            } else if (try isIgnoredWithAncestors(matcher, full_path, true)) {
+                if (show_ignored and (pathspecs.len == 0 or try pathspecs.matches(full_path))) {
+                    if (ignored_paths.items.len >= worktree.max_entries) return error.TooManyFiles;
+                    try ignored_paths.ensureUnusedCapacity(allocator, 1);
+                    const path = try allocator.print("{s}/", .{full_path});
+                    ignored_paths.appendAssumeCapacity(path);
+                }
+            } else {
+                const collapse_dir = pathspecs.len == 0 or try pathspecs.matches(full_path);
+                if (collapse_dir) {
+                    if (try hasUntrackedFile(io, allocator, frame.dir, dir_entry.name, matcher, pathspecs, full_path)) {
+                        if (untracked.items.len >= worktree.max_entries) return error.TooManyFiles;
+                        try untracked.ensureUnusedCapacity(allocator, 1);
+                        const path = try allocator.print("{s}/", .{full_path});
+                        untracked.appendAssumeCapacity(path);
+                    } else if (show_ignored) {
+                        should_descend = true;
+                    }
+                } else {
+                    should_descend = true;
+                }
+            }
+            if (should_descend) {
+                if (depth >= max_status_walk_depth) return error.PathTooDeep;
+                const child_dir = frame.dir.openDir(io, dir_entry.name, .{
+                    .iterate = true,
+                    .follow_symlinks = false,
+                }) catch |err| switch (err) {
+                    error.FileNotFound, error.NotDir, error.SymLinkLoop => continue,
+                    else => return err,
+                };
+                stack[depth] = .{
+                    .dir = child_dir,
+                    .iter = child_dir.iterateAssumeFirstIteration(),
+                    .prefix_len = full_len,
+                    .slice_start = sub_range.start,
+                    .slice_end = sub_range.end,
+                };
+                depth += 1;
+            }
+        } else {
+            if (dir_slice.len > 0) {
+                const suffix_key: SuffixKey = .{ .name = dir_entry.name, .offset = name_offset };
+                const local_idx = std.sort.lowerBound(worktree.Entry, dir_slice, suffix_key, compareSuffixToEntry);
+                if (local_idx < dir_slice.len and
+                    dir_slice[local_idx].path.len == full_len and
+                    std.mem.eql(u8, dir_slice[local_idx].path[name_offset..], dir_entry.name))
+                {
+                    const first_idx = frame.slice_start + local_idx;
+                    if (pathspecs.len == 0 or try pathspecs.matches(full_path)) {
+                        try inspectTrackedInDir(
+                            io,
+                            frame.dir,
+                            dir_entry.name,
+                            cached_stat,
+                            entries,
+                            first_idx,
+                            frame.slice_end,
+                            full_path,
+                            index_mtime_ns,
+                            wt_status,
+                        );
+                    }
+                    continue;
+                }
+            }
+            if (try isIgnoredWithAncestors(matcher, full_path, false)) {
+                if (show_ignored and (pathspecs.len == 0 or try pathspecs.matches(full_path))) {
+                    if (ignored_paths.items.len >= worktree.max_entries) return error.TooManyFiles;
+                    try ignored_paths.ensureUnusedCapacity(allocator, 1);
+                    const path = try allocator.dupe(u8, full_path);
+                    ignored_paths.appendAssumeCapacity(path);
+                }
+                continue;
+            }
+            if (pathspecs.len > 0 and !try pathspecs.matches(full_path)) continue;
+            if (untracked.items.len >= worktree.max_entries) return error.TooManyFiles;
+            try untracked.ensureUnusedCapacity(allocator, 1);
+            const path = try allocator.dupe(u8, full_path);
+            untracked.appendAssumeCapacity(path);
+        }
+    }
+}
+
+fn statusWorkerRun(ctx: *StatusWorkContext, state: *StatusWorkerState) !void {
+    const stack = try ctx.allocator.alloc(StatusWalkFrame, max_status_walk_depth);
+    defer ctx.allocator.free(stack);
+    var path_buf: [4096]u8 = @splat(0);
+    for (0..ctx.tasks.len) |_| {
+        const task_idx = ctx.next_task.fetchAdd(1, .seq_cst);
+        if (task_idx >= ctx.tasks.len) break;
+        const task = ctx.tasks[task_idx];
+        const child_dir = ctx.root_dir.openDir(ctx.io, task.name, .{
+            .iterate = true,
+            .follow_symlinks = false,
+        }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir, error.SymLinkLoop => continue,
+            else => return err,
+        };
+        defer child_dir.close(ctx.io);
+        try walkStatusSubtree(
+            ctx.allocator,
+            ctx.io,
+            stack,
+            &path_buf,
+            child_dir,
+            task.name,
+            task.slice_start,
+            task.slice_end,
+            ctx.entries,
+            ctx.index_mtime_ns,
+            ctx.pathspecs,
+            ctx.show_ignored,
+            state.matcher,
+            ctx.wt_status,
+            state.ignored_paths,
+            state.untracked,
+            &state.visited,
+        );
+    }
 }
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation, output: *std.Io.Writer) !u8 {
@@ -354,144 +657,194 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                 untracked.deinit(allocator);
             }
 
-            const stack = try allocator.alloc(StatusWalkFrame, max_status_walk_depth);
-            defer allocator.free(stack);
             const root_dir = try repo.dir.openDir(io, ".", .{ .iterate = true });
             defer root_dir.close(io);
-            var depth: usize = 1;
-            defer {
-                while (depth > 1) {
-                    depth -= 1;
-                    stack[depth].dir.close(io);
+            if (entries.len < 4096) {
+                const stack = try allocator.alloc(StatusWalkFrame, max_status_walk_depth);
+                defer allocator.free(stack);
+                var path_buf: [4096]u8 = @splat(0);
+                var visited: usize = 0;
+                try walkStatusSubtree(
+                    allocator,
+                    io,
+                    stack,
+                    &path_buf,
+                    root_dir,
+                    "",
+                    0,
+                    entries.len,
+                    entries,
+                    idx.mtime_ns,
+                    &pathspecs,
+                    show_ignored,
+                    &matcher,
+                    wt_status,
+                    &ignored_paths,
+                    &untracked,
+                    &visited,
+                );
+            } else {
+                var top_dirs: std.ArrayList(TopDirTask) = .empty;
+                defer {
+                    for (top_dirs.items) |task| allocator.free(task.name);
+                    top_dirs.deinit(allocator);
                 }
-            }
-            stack[0] = .{
-                .dir = root_dir,
-                .iter = root_dir.iterate(),
-                .prefix_len = 0,
-                .slice_start = 0,
-                .slice_end = entries.len,
-            };
-
-            var path_buf: [4096]u8 = @splat(0);
-            var visited: usize = 0;
-            while (depth > 0) {
-                const frame = &stack[depth - 1];
-                const maybe_entry = try frame.iter.next(io);
-                const dir_entry = maybe_entry orelse {
-                    if (depth > 1) frame.dir.close(io);
-                    depth -= 1;
-                    continue;
-                };
-                visited += 1;
-                if (visited > worktree.max_entries) return error.TooManyFiles;
-                if (std.ascii.eqlIgnoreCase(dir_entry.name, ".git")) continue;
-
-                const extra_slash: usize = if (frame.prefix_len > 0) 1 else 0;
-                const name_offset = try std.math.add(usize, frame.prefix_len, extra_slash);
-                const full_len = try std.math.add(usize, name_offset, dir_entry.name.len);
-                if (full_len > path_buf.len) return error.UnsafeTreePath;
-                if (extra_slash == 1) {
-                    path_buf[frame.prefix_len] = '/';
-                }
-                @memcpy(path_buf[name_offset..full_len], dir_entry.name);
-                const full_path = path_buf[0..full_len];
-
-                var cached_stat: ?std.Io.File.Stat = null;
-                var kind = dir_entry.kind;
-                if (kind == .unknown) {
-                    const st = frame.dir.statFile(io, dir_entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
-                        error.FileNotFound => continue,
-                        else => return err,
-                    };
-                    cached_stat = st;
-                    kind = st.kind;
-                }
-
-                const dir_slice = entries[frame.slice_start..frame.slice_end];
-                if (kind == .directory) {
-                    const sub_range = dirEntryRange(entries, frame.slice_start, frame.slice_end, full_path);
-                    var should_descend = false;
-                    if (sub_range.end > sub_range.start) {
-                        should_descend = true;
-                    } else if (dir_slice.len > 0 and isTracked(dir_slice, full_path)) {
-                        should_descend = true;
-                    } else if (try isIgnoredWithAncestors(&matcher, full_path, true)) {
-                        if (show_ignored and (pathspecs.len == 0 or try pathspecs.matches(full_path))) {
-                            if (ignored_paths.items.len >= worktree.max_entries) return error.TooManyFiles;
-                            try ignored_paths.ensureUnusedCapacity(allocator, 1);
-                            const path = try allocator.print("{s}/", .{full_path});
-                            ignored_paths.appendAssumeCapacity(path);
-                        }
-                    } else {
-                        const collapse_dir = pathspecs.len == 0 or try pathspecs.matches(full_path);
-                        if (collapse_dir) {
-                            if (try hasUntrackedFile(io, allocator, frame.dir, dir_entry.name, &matcher, &pathspecs, full_path)) {
-                                if (untracked.items.len >= worktree.max_entries) return error.TooManyFiles;
-                                try untracked.ensureUnusedCapacity(allocator, 1);
-                                const path = try allocator.print("{s}/", .{full_path});
-                                untracked.appendAssumeCapacity(path);
-                            } else if (show_ignored) {
-                                should_descend = true;
+                var root_iter = root_dir.iterateAssumeFirstIteration();
+                var visited: usize = 0;
+                while (try root_iter.next(io)) |dir_entry| {
+                    visited += 1;
+                    if (visited > worktree.max_entries) return error.TooManyFiles;
+                    if (std.ascii.eqlIgnoreCase(dir_entry.name, ".git")) continue;
+                    var cached_stat: ?FastStat = null;
+                    var kind = dir_entry.kind;
+                    if (kind == .unknown) {
+                        const st = try statFastInDir(io, root_dir, dir_entry.name) orelse continue;
+                        cached_stat = st;
+                        kind = st.kind;
+                    }
+                    if (kind == .directory) {
+                        const sub_range = dirEntryRangeSuffix(entries, 0, entries.len, dir_entry.name, 0);
+                        var should_descend = false;
+                        if (sub_range.end > sub_range.start) {
+                            should_descend = true;
+                        } else if (isTracked(entries, dir_entry.name)) {
+                            should_descend = true;
+                        } else if (try isIgnoredWithAncestors(&matcher, dir_entry.name, true)) {
+                            if (show_ignored and (pathspecs.len == 0 or try pathspecs.matches(dir_entry.name))) {
+                                if (ignored_paths.items.len >= worktree.max_entries) return error.TooManyFiles;
+                                try ignored_paths.ensureUnusedCapacity(allocator, 1);
+                                const path = try allocator.print("{s}/", .{dir_entry.name});
+                                ignored_paths.appendAssumeCapacity(path);
                             }
                         } else {
-                            should_descend = true;
+                            const collapse_dir = pathspecs.len == 0 or try pathspecs.matches(dir_entry.name);
+                            if (collapse_dir) {
+                                if (try hasUntrackedFile(io, allocator, root_dir, dir_entry.name, &matcher, &pathspecs, dir_entry.name)) {
+                                    if (untracked.items.len >= worktree.max_entries) return error.TooManyFiles;
+                                    try untracked.ensureUnusedCapacity(allocator, 1);
+                                    const path = try allocator.print("{s}/", .{dir_entry.name});
+                                    untracked.appendAssumeCapacity(path);
+                                } else if (show_ignored) {
+                                    should_descend = true;
+                                }
+                            } else {
+                                should_descend = true;
+                            }
                         }
-                    }
-                    if (should_descend) {
-                        if (depth >= max_status_walk_depth) return error.PathTooDeep;
-                        const child_dir = frame.dir.openDir(io, dir_entry.name, .{
-                            .iterate = true,
-                            .follow_symlinks = false,
-                        }) catch |err| switch (err) {
-                            error.FileNotFound, error.NotDir, error.SymLinkLoop => continue,
-                            else => return err,
-                        };
-                        stack[depth] = .{
-                            .dir = child_dir,
-                            .iter = child_dir.iterate(),
-                            .prefix_len = full_len,
-                            .slice_start = sub_range.start,
-                            .slice_end = sub_range.end,
-                        };
-                        depth += 1;
-                    }
-                } else {
-                    if (dir_slice.len > 0) {
-                        const local_idx = std.sort.lowerBound(worktree.Entry, dir_slice, full_path, comparePathToEntry);
-                        if (local_idx < dir_slice.len and std.mem.eql(u8, dir_slice[local_idx].path, full_path)) {
-                            const first_idx = frame.slice_start + local_idx;
-                            if (pathspecs.len == 0 or try pathspecs.matches(full_path)) {
+                        if (should_descend) {
+                            if (top_dirs.items.len >= worktree.max_entries) return error.TooManyFiles;
+                            try top_dirs.ensureUnusedCapacity(allocator, 1);
+                            const owned_name = try allocator.dupe(u8, dir_entry.name);
+                            top_dirs.appendAssumeCapacity(.{
+                                .name = owned_name,
+                                .slice_start = sub_range.start,
+                                .slice_end = sub_range.end,
+                            });
+                        }
+                    } else {
+                        const suffix_key: SuffixKey = .{ .name = dir_entry.name, .offset = 0 };
+                        const local_idx = std.sort.lowerBound(worktree.Entry, entries, suffix_key, compareSuffixToEntry);
+                        if (local_idx < entries.len and std.mem.eql(u8, entries[local_idx].path, dir_entry.name)) {
+                            if (pathspecs.len == 0 or try pathspecs.matches(dir_entry.name)) {
                                 try inspectTrackedInDir(
                                     io,
-                                    frame.dir,
+                                    root_dir,
                                     dir_entry.name,
                                     cached_stat,
                                     entries,
-                                    first_idx,
-                                    frame.slice_end,
-                                    full_path,
+                                    local_idx,
+                                    entries.len,
+                                    dir_entry.name,
                                     idx.mtime_ns,
                                     wt_status,
                                 );
                             }
                             continue;
                         }
-                    }
-                    if (try isIgnoredWithAncestors(&matcher, full_path, false)) {
-                        if (show_ignored and (pathspecs.len == 0 or try pathspecs.matches(full_path))) {
-                            if (ignored_paths.items.len >= worktree.max_entries) return error.TooManyFiles;
-                            try ignored_paths.ensureUnusedCapacity(allocator, 1);
-                            const path = try allocator.dupe(u8, full_path);
-                            ignored_paths.appendAssumeCapacity(path);
+                        if (try isIgnoredWithAncestors(&matcher, dir_entry.name, false)) {
+                            if (show_ignored and (pathspecs.len == 0 or try pathspecs.matches(dir_entry.name))) {
+                                if (ignored_paths.items.len >= worktree.max_entries) return error.TooManyFiles;
+                                try ignored_paths.ensureUnusedCapacity(allocator, 1);
+                                const path = try allocator.dupe(u8, dir_entry.name);
+                                ignored_paths.appendAssumeCapacity(path);
+                            }
+                            continue;
                         }
-                        continue;
+                        if (pathspecs.len > 0 and !try pathspecs.matches(dir_entry.name)) continue;
+                        if (untracked.items.len >= worktree.max_entries) return error.TooManyFiles;
+                        try untracked.ensureUnusedCapacity(allocator, 1);
+                        const path = try allocator.dupe(u8, dir_entry.name);
+                        untracked.appendAssumeCapacity(path);
                     }
-                    if (pathspecs.len > 0 and !try pathspecs.matches(full_path)) continue;
-                    if (untracked.items.len >= worktree.max_entries) return error.TooManyFiles;
-                    try untracked.ensureUnusedCapacity(allocator, 1);
-                    const path = try allocator.dupe(u8, full_path);
-                    untracked.appendAssumeCapacity(path);
+                }
+
+                std.mem.sort(TopDirTask, top_dirs.items, {}, struct {
+                    fn greater(_: void, a: TopDirTask, b: TopDirTask) bool {
+                        return (a.slice_end - a.slice_start) > (b.slice_end - b.slice_start);
+                    }
+                }.greater);
+
+                var ctx: StatusWorkContext = .{
+                    .allocator = allocator,
+                    .io = io,
+                    .root_dir = root_dir,
+                    .entries = entries,
+                    .index_mtime_ns = idx.mtime_ns,
+                    .pathspecs = &pathspecs,
+                    .show_ignored = show_ignored,
+                    .wt_status = wt_status,
+                    .tasks = top_dirs.items,
+                    .next_task = std.atomic.Value(usize).init(0),
+                };
+
+                var main_state: StatusWorkerState = .{
+                    .matcher = &matcher,
+                    .ignored_paths = &ignored_paths,
+                    .untracked = &untracked,
+                    .visited = visited,
+                };
+
+                if (top_dirs.items.len >= 2) {
+                    var worker_matcher = try ignore.Matcher.init(repo);
+                    defer worker_matcher.deinit();
+                    var worker_ignored: std.ArrayList([]u8) = .empty;
+                    defer {
+                        for (worker_ignored.items) |path| allocator.free(path);
+                        worker_ignored.deinit(allocator);
+                    }
+                    var worker_untracked: std.ArrayList([]u8) = .empty;
+                    defer {
+                        for (worker_untracked.items) |path| allocator.free(path);
+                        worker_untracked.deinit(allocator);
+                    }
+                    var worker_state: StatusWorkerState = .{
+                        .matcher = &worker_matcher,
+                        .ignored_paths = &worker_ignored,
+                        .untracked = &worker_untracked,
+                        .visited = 0,
+                    };
+
+                    var worker = io.async(statusWorkerRun, .{ &ctx, &worker_state });
+                    const main_res = statusWorkerRun(&ctx, &main_state);
+                    const worker_res = worker.await(io);
+                    try main_res;
+                    try worker_res;
+                    if (try std.math.add(usize, main_state.visited, worker_state.visited) > worktree.max_entries) {
+                        return error.TooManyFiles;
+                    }
+                    try ignored_paths.ensureUnusedCapacity(allocator, worker_ignored.items.len);
+                    for (worker_ignored.items) |path| {
+                        ignored_paths.appendAssumeCapacity(path);
+                    }
+                    worker_ignored.clearRetainingCapacity();
+
+                    try untracked.ensureUnusedCapacity(allocator, worker_untracked.items.len);
+                    for (worker_untracked.items) |path| {
+                        untracked.appendAssumeCapacity(path);
+                    }
+                    worker_untracked.clearRetainingCapacity();
+                } else {
+                    try statusWorkerRun(&ctx, &main_state);
                 }
             }
 

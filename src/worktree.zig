@@ -295,10 +295,14 @@ pub fn indexBorrowed(repo: Repo) !BorrowedIndex {
     };
     defer file.close(repo.io);
     const stat = try file.stat(repo.io);
-    var read_buf: [16384]u8 = undefined;
-    var file_reader = file.reader(repo.io, &read_buf);
-    const backing = try file_reader.interface.allocRemaining(repo.allocator, .limited(Repo.max_file_bytes));
+    if (stat.size > Repo.max_file_bytes) return error.InvalidIndex;
+    const file_len = std.math.cast(usize, stat.size) orelse return error.InvalidIndex;
+    const backing = try repo.allocator.alloc(u8, file_len);
     errdefer repo.allocator.free(backing);
+    if (file_len > 0) {
+        const got = try file.readPositionalAll(repo.io, backing, 0);
+        if (got != file_len) return error.InvalidIndex;
+    }
 
     if (backing.len < 32 or !std.mem.eql(u8, backing[0..4], "DIRC")) return error.InvalidIndex;
     const version = std.mem.readInt(u32, backing[4..8], .big);
@@ -404,15 +408,7 @@ fn parseRootCacheTree(ext_data: []const u8, expected_entries: usize) ?objects.Oi
 }
 
 fn writeIndexPath(out: *std.Io.Writer, path: []const u8, quote_path: bool) !void {
-    var quoted = false;
-    for (path) |byte| {
-        const high_byte = quote_path and byte >= 128;
-        if (byte < 32 or byte == 127 or high_byte or byte == '\\' or byte == '"') {
-            quoted = true;
-            break;
-        }
-    }
-    if (!quoted) return out.writeAll(path);
+    if (!pathNeedsQuote(path, quote_path, false)) return out.writeAll(path);
     try out.writeByte('"');
     for (path) |byte| switch (byte) {
         '\\' => try out.writeAll("\\\\"),
@@ -445,10 +441,15 @@ pub fn streamLsFiles(
         else => return err,
     };
     defer file.close(repo.io);
-    var read_buf: [16384]u8 = undefined;
-    var file_reader = file.reader(repo.io, &read_buf);
-    const bytes = try file_reader.interface.allocRemaining(repo.allocator, .limited(Repo.max_file_bytes));
+    const stat = try file.stat(repo.io);
+    if (stat.size > Repo.max_file_bytes) return error.InvalidIndex;
+    const file_len = std.math.cast(usize, stat.size) orelse return error.InvalidIndex;
+    const bytes = try repo.allocator.alloc(u8, file_len);
     defer repo.allocator.free(bytes);
+    if (file_len > 0) {
+        const got = try file.readPositionalAll(repo.io, bytes, 0);
+        if (got != file_len) return error.InvalidIndex;
+    }
 
     if (bytes.len < 32 or !std.mem.eql(u8, bytes[0..4], "DIRC")) return error.InvalidIndex;
     const version = std.mem.readInt(u32, bytes[4..8], .big);

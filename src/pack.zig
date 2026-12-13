@@ -1238,9 +1238,18 @@ fn decodeFromCachedPack(
         if (depth > 0) {
             if (cache.lookupObjCache(pack_index, offset)) |slot| {
                 const object_kind = slot.kind;
+                depth -= 1;
+                const first_delta = chain[depth];
+                const first_delta_offset = chain_offsets[depth];
                 const Owned = struct { data: []u8 };
-                var payload: Owned = .{ .data = try allocator.dupe(u8, slot.data) };
+                var payload: Owned = .{ .data = blk: {
+                    defer allocator.free(first_delta);
+                    break :blk try objects.applyDelta(allocator, slot.data, first_delta);
+                } };
                 errdefer allocator.free(payload.data);
+                if (depth > 0) {
+                    cache.storeObjCache(allocator, pack_index, first_delta_offset, object_kind, payload.data, null);
+                }
                 while (depth > 0) {
                     depth -= 1;
                     const delta = chain[depth];
