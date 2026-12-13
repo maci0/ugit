@@ -724,28 +724,9 @@ pub fn lsRemote(
     }
 }
 
-fn updateAdler32(adler_a: *u32, adler_b: *u32, bytes: []const u8) void {
-    var a = adler_a.*;
-    var b = adler_b.*;
-    var offset: usize = 0;
-    while (offset < bytes.len) {
-        const chunk_len = @min(bytes.len - offset, 5552);
-        for (bytes[offset..][0..chunk_len]) |byte| {
-            a += byte;
-            b += a;
-        }
-        a %= 65521;
-        b %= 65521;
-        offset += chunk_len;
-    }
-    adler_a.* = a;
-    adler_b.* = b;
-}
-
 fn writeZlibStored(writer: *std.Io.Writer, data: []const u8) !void {
     try writer.writeAll(&.{ 0x78, 0x01 });
-    var adler_a: u32 = 1;
-    var adler_b: u32 = 0;
+    var adler: u32 = 1;
     if (data.len == 0) {
         try writer.writeByte(1);
         try writer.writeInt(u16, 0, .little);
@@ -761,11 +742,11 @@ fn writeZlibStored(writer: *std.Io.Writer, data: []const u8) !void {
             try writer.writeInt(u16, ~block_u16, .little);
             const slice = data[offset..][0..chunk_len];
             try writer.writeAll(slice);
-            updateAdler32(&adler_a, &adler_b, slice);
+            adler = zlib.adler32Update(adler, slice);
             offset += chunk_len;
         }
     }
-    try writer.writeInt(u32, (adler_b << 16) | adler_a, .big);
+    try writer.writeInt(u32, adler, .big);
 }
 
 /// Builds a canonical Git packfile v2 containing `oids` with SHA-1 trailer.

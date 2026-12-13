@@ -87,8 +87,8 @@ fn storeTreeFrame(repo: Repo, frame: *TreeFrame) !objects.Oid {
 /// Serializes the current `.git/index` into canonical Git tree objects iteratively
 /// and returns the root tree OID. An empty index produces the canonical empty tree.
 pub fn writeTree(repo: Repo) !objects.Oid {
-    const idx = try worktree.indexWithMeta(repo);
-    defer worktree.free(repo, idx.entries);
+    const idx = try worktree.indexBorrowed(repo);
+    defer idx.deinit(repo.allocator);
 
     if (idx.entries.len == 0) {
         return repo.storeObject(.tree, "");
@@ -329,8 +329,8 @@ pub fn readTree(repo: Repo, tree_rev: []const u8, update_worktree: bool, reset_w
     var installed_index = false;
     defer if (!installed_index) repo.git.deleteFile(repo.io, "index.lock") catch |err| std.log.err("remove index lock: {s}", .{@errorName(err)});
 
-    const old_idx = try worktree.indexWithMeta(repo);
-    defer worktree.free(repo, old_idx.entries);
+    const old_idx = try worktree.indexBorrowed(repo);
+    defer old_idx.deinit(repo.allocator);
     const old = old_idx.entries;
     ensureSorted(old);
 
@@ -592,7 +592,8 @@ fn stageFileInDir(
                     break :blk computed;
                 }
             }
-            break :blk try repo.storeObject(.blob, target_bytes);
+            try repo.storeObjectWithOid(.blob, target_bytes, computed);
+            break :blk computed;
         }
         if (stat.size > objects.max_object_bytes) return error.ObjectTooLarge;
         const data = try dir.readFileAlloc(repo.io, basename, repo.allocator, .limited(objects.max_object_bytes));
@@ -603,7 +604,8 @@ fn stageFileInDir(
                 break :blk computed;
             }
         }
-        break :blk try repo.storeObject(.blob, data);
+        try repo.storeObjectWithOid(.blob, data, computed);
+        break :blk computed;
     };
 
     const ctime = splitTimestamp(stat.ctime.nanoseconds);
@@ -639,6 +641,11 @@ fn refreshTrackedEntries(repo: Repo, map: *IndexMap, prefix: []const u8, index_m
             try keys.append(repo.allocator, kv.key_ptr.*);
         }
     }
+    std.mem.sort([]const u8, keys.items, {}, struct {
+        fn less(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.less);
 
     var dir_cache = worktree.DirCache.init(repo);
     defer dir_cache.deinit();

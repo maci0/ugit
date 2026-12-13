@@ -5,6 +5,7 @@ const objects = @import("objects.zig");
 const Repo = @This();
 const pack = @import("pack.zig");
 const commit_graph = @import("commit_graph.zig");
+const zlib = @import("zlib.zig");
 
 allocator: std.mem.Allocator,
 io: std.Io,
@@ -369,35 +370,18 @@ test "repository paths reject traversal and ambiguous components" {
     try std.testing.expect(validPath("refs/heads/main"));
 }
 
-fn updateAdler32(adler_a: *u32, adler_b: *u32, bytes: []const u8) void {
-    var a = adler_a.*;
-    var b = adler_b.*;
-    var offset: usize = 0;
-    while (offset < bytes.len) {
-        const chunk_len = @min(bytes.len - offset, 5552);
-        for (bytes[offset..][0..chunk_len]) |byte| {
-            a += byte;
-            b += a;
-        }
-        a %= 65521;
-        b %= 65521;
-        offset += chunk_len;
-    }
-    adler_a.* = a;
-    adler_b.* = b;
-}
-
 pub fn storeObject(self: Repo, kind: objects.Kind, data: []const u8) !objects.Oid {
     const oid = try objects.hash(kind, data);
+    try self.storeObjectWithOid(kind, data, oid);
+    return oid;
+}
+
+/// Stores `data` under pre-computed `oid` if not already present in loose or packed storage.
+pub fn storeObjectWithOid(self: Repo, kind: objects.Kind, data: []const u8, oid: objects.Oid) !void {
+    if (try self.hasObject(oid)) return;
     const hex = objects.formatOid(oid);
     var path_buffer: [64]u8 = undefined;
     const path = try std.mem.print(&path_buffer, "objects/{s}/{s}", .{ hex[0..2], hex[2..] });
-    if (self.common.statFile(self.io, path, .{})) |_| {
-        return oid;
-    } else |err| switch (err) {
-        error.FileNotFound => {},
-        else => return err,
-    }
     var header_buf: [64]u8 = undefined;
     const header = try std.mem.print(&header_buf, "{s} {d}\x00", .{ @tagName(kind), data.len });
     const parent = try self.gitParent(path);
@@ -413,8 +397,7 @@ pub fn storeObject(self: Repo, kind: objects.Kind, data: []const u8) !objects.Oi
     var write_buf: [8192]u8 = undefined;
     var file_writer = file.writer(self.io, &write_buf);
     try file_writer.interface.writeAll(&.{ 0x78, 0x01 });
-    var adler_a: u32 = 1;
-    var adler_b: u32 = 0;
+    var adler: u32 = 1;
     var data_offset: usize = 0;
     {
         const first_data = @min(data.len, 65535 - header.len);
@@ -424,11 +407,11 @@ pub fn storeObject(self: Repo, kind: objects.Kind, data: []const u8) !objects.Oi
         try file_writer.interface.writeInt(u16, block_u16, .little);
         try file_writer.interface.writeInt(u16, ~block_u16, .little);
         try file_writer.interface.writeAll(header);
-        updateAdler32(&adler_a, &adler_b, header);
+        adler = zlib.adler32Update(adler, header);
         if (first_data > 0) {
             const slice = data[0..first_data];
             try file_writer.interface.writeAll(slice);
-            updateAdler32(&adler_a, &adler_b, slice);
+            adler = zlib.adler32Update(adler, slice);
             data_offset = first_data;
         }
     }
@@ -440,15 +423,14 @@ pub fn storeObject(self: Repo, kind: objects.Kind, data: []const u8) !objects.Oi
         try file_writer.interface.writeInt(u16, ~block_u16, .little);
         const slice = data[data_offset..][0..length];
         try file_writer.interface.writeAll(slice);
-        updateAdler32(&adler_a, &adler_b, slice);
+        adler = zlib.adler32Update(adler, slice);
         data_offset += length;
     }
-    try file_writer.interface.writeInt(u32, (adler_b << 16) | adler_a, .big);
+    try file_writer.interface.writeInt(u32, adler, .big);
     try file_writer.interface.flush();
     try file.sync(self.io);
     try parent.dir.rename(lock, parent.dir, parent.name, self.io);
     renamed = true;
-    return oid;
 }
 
 pub fn validRef(name: []const u8) bool {

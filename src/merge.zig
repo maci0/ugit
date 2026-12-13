@@ -606,20 +606,21 @@ pub fn merge(
     const head_commit = try graph.peel(repo, head_oid);
     const target_commit = try graph.peel(repo, target_oid);
 
-    if (try graph.contains(repo, target_commit, head_commit)) {
-        return .up_to_date;
-    }
-
-    if (mode != .no_ff and mode != .squash and try graph.contains(repo, head_commit, target_commit)) {
-        try mutate.reset(repo, target_commit, false, true);
-        return .fast_forward;
+    const base_oid = try graph.mergeBase(repo, head_commit, target_commit);
+    if (base_oid) |boid| {
+        if (oidEqual(boid, target_commit)) {
+            return .up_to_date;
+        }
+        if (mode != .no_ff and mode != .squash and oidEqual(boid, head_commit)) {
+            try mutate.reset(repo, target_commit, false, true);
+            return .fast_forward;
+        }
     }
 
     if (mode == .ff_only) {
         return error.NonFastForward;
     }
 
-    const base_oid = try graph.mergeBase(repo, head_commit, target_commit);
     const base_owned: ?[]worktree.Entry = if (base_oid) |boid| try worktree.tree(repo, boid) else null;
     defer if (base_owned) |entries| worktree.free(repo, entries);
     const base_entries: []const worktree.Entry = base_owned orelse &.{};
@@ -885,18 +886,19 @@ pub fn replayLinear(repo: Repo, onto_oid: objects.Oid) !MergeOutcome {
     const head_commit = try graph.peel(repo, head_oid);
     const onto_commit = try graph.peel(repo, onto_oid);
 
-    if (try graph.contains(repo, onto_commit, head_commit)) {
-        return .up_to_date;
-    }
-    if (try graph.contains(repo, head_commit, onto_commit)) {
-        try mutate.reset(repo, onto_commit, false, true);
-        return .fast_forward;
+    const lca = try graph.mergeBase(repo, head_commit, onto_commit);
+    if (lca) |base| {
+        if (oidEqual(base, onto_commit)) {
+            return .up_to_date;
+        }
+        if (oidEqual(base, head_commit)) {
+            try mutate.reset(repo, onto_commit, false, true);
+            return .fast_forward;
+        }
     }
 
     const head_ref = try repo.head();
     defer if (head_ref) |h| repo.allocator.free(h);
-
-    const lca = try graph.mergeBase(repo, head_commit, onto_commit);
 
     var commits: std.ArrayList(objects.Oid) = .empty;
     defer commits.deinit(repo.allocator);

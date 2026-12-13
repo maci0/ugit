@@ -497,10 +497,11 @@ fn decodeDynamicBlock(br: *BitReader, output: []u8, out_pos: *usize) InflateErro
     try decodeHuffmanBlock(DynLitTable, DynDstTable, br, &lit_table, &dst_table, output, out_pos);
 }
 
-fn adler32(bytes: []const u8) u32 {
+/// Updates an existing Adler-32 checksum with `bytes` using 16-byte SIMD accumulation.
+pub fn adler32Update(initial: u32, bytes: []const u8) u32 {
     const weights: @Vector(16, u32) = .{ 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1 };
-    var a: u32 = 1;
-    var b: u32 = 0;
+    var a: u32 = initial & 0xffff;
+    var b: u32 = initial >> 16;
     var offset: usize = 0;
     while (offset < bytes.len) {
         // 2768 = 173 * 16 bytes; keeps 16 * reduce(v_prev) + b < 1.2e9 < 2^32 even for all-0xff input.
@@ -537,6 +538,10 @@ fn adler32(bytes: []const u8) u32 {
         offset += chunk_len;
     }
     return (b << 16) | a;
+}
+
+fn adler32(bytes: []const u8) u32 {
+    return adler32Update(1, bytes);
 }
 
 /// Inflates a zlib-framed stream from `input` into `output`, requiring the decompressed length to
