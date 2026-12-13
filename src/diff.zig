@@ -558,7 +558,73 @@ fn writeDiffLine(writer: *std.Io.Writer, prefix: u8, line: []const u8) !void {
     }
 }
 
-fn findHunkContext(old_lines: []const []const u8, start_idx: usize) ?[]const u8 {
+const TrimmedBytes = struct {
+    old_slice: []const u8,
+    new_slice: []const u8,
+    old_prefix: []const u8,
+    line_offset: usize,
+};
+
+fn trimCommonBytes(old_data: []const u8, new_data: []const u8, context_lines: usize) TrimmedBytes {
+    const first_diff = std.mem.findDiff(u8, old_data, new_data) orelse {
+        return .{ .old_slice = &.{}, .new_slice = &.{}, .old_prefix = &.{}, .line_offset = 0 };
+    };
+    var start = first_diff;
+    var backs: usize = 0;
+    while (start > 0) {
+        if (old_data[start - 1] == '\n') {
+            if (backs == context_lines) break;
+            backs += 1;
+        }
+        start -= 1;
+    }
+    const line_offset = if (context_lines > 0 and start > 0)
+        std.mem.countScalar(u8, old_data[0..start], '\n')
+    else
+        0;
+
+    var old_end = old_data.len;
+    var new_end = new_data.len;
+    while (old_end > start and new_end > start and old_data[old_end - 1] == new_data[new_end - 1]) {
+        old_end -= 1;
+        new_end -= 1;
+    }
+    var fwds: usize = 0;
+    while (old_end < old_data.len and new_end < new_data.len) {
+        const ch = old_data[old_end];
+        old_end += 1;
+        new_end += 1;
+        if (ch == '\n') {
+            if (fwds == context_lines) break;
+            fwds += 1;
+        }
+    }
+    return .{
+        .old_slice = old_data[start..old_end],
+        .new_slice = new_data[start..new_end],
+        .old_prefix = old_data[0..start],
+        .line_offset = line_offset,
+    };
+}
+
+fn findHunkContextInPrefix(prefix: []const u8) ?[]const u8 {
+    var end = prefix.len;
+    while (end > 0) {
+        if (prefix[end - 1] == '\n') end -= 1;
+        const line_start = if (std.mem.findScalarLast(u8, prefix[0..end], '\n')) |nl| nl + 1 else 0;
+        const line = std.mem.trimEnd(u8, prefix[line_start..end], "\r\n");
+        if (line.len > 0) {
+            const c = line[0];
+            if (std.ascii.isAlphabetic(c) or c == '_' or c == '$') {
+                return line[0..@min(line.len, 80)];
+            }
+        }
+        end = line_start;
+    }
+    return null;
+}
+
+fn findHunkContext(old_lines: []const []const u8, start_idx: usize, old_prefix: []const u8) ?[]const u8 {
     var i = start_idx;
     while (i > 0) {
         i -= 1;
@@ -570,7 +636,7 @@ fn findHunkContext(old_lines: []const []const u8, start_idx: usize) ?[]const u8 
             return line[0..@min(line.len, 80)];
         }
     }
-    return null;
+    return findHunkContextInPrefix(old_prefix);
 }
 
 /// Emits unified diff hunks (3 lines of context) for `ops` over `old_lines` and `new_lines`.
@@ -579,6 +645,17 @@ pub fn writeUnifiedHunks(
     old_lines: []const []const u8,
     new_lines: []const []const u8,
     ops: []const EditOp,
+) !void {
+    return writeUnifiedHunksWithOffset(writer, old_lines, new_lines, ops, 0, &.{});
+}
+
+pub fn writeUnifiedHunksWithOffset(
+    writer: *std.Io.Writer,
+    old_lines: []const []const u8,
+    new_lines: []const []const u8,
+    ops: []const EditOp,
+    line_offset: usize,
+    old_prefix: []const u8,
 ) !void {
     const context: usize = 3;
     var op_idx: usize = 0;
@@ -649,11 +726,11 @@ pub fn writeUnifiedHunks(
         }
 
         try writer.writeAll("@@ ");
-        try writeHunkRange(writer, '-', hunk_old_start_0 + 1, old_count);
+        try writeHunkRange(writer, '-', line_offset + hunk_old_start_0 + 1, old_count);
         try writer.writeByte(' ');
-        try writeHunkRange(writer, '+', hunk_new_start_0 + 1, new_count);
+        try writeHunkRange(writer, '+', line_offset + hunk_new_start_0 + 1, new_count);
         try writer.writeAll(" @@");
-        if (findHunkContext(old_lines, hunk_old_start_0)) |ctx_line| {
+        if (findHunkContext(old_lines, hunk_old_start_0, old_prefix)) |ctx_line| {
             try writer.writeByte(' ');
             try writer.writeAll(ctx_line);
         }
@@ -768,15 +845,16 @@ pub fn writeFileDiff(
         try writer.writeByte('\n');
     }
 
-    const old_lines = try splitLines(allocator, file.old_data);
+    const trimmed = trimCommonBytes(file.old_data, file.new_data, 3);
+    const old_lines = try splitLines(allocator, trimmed.old_slice);
     defer allocator.free(old_lines);
-    const new_lines = try splitLines(allocator, file.new_data);
+    const new_lines = try splitLines(allocator, trimmed.new_slice);
     defer allocator.free(new_lines);
 
     var line_diff = try diffLines(allocator, old_lines, new_lines);
     defer line_diff.deinit(allocator);
 
-    try writeUnifiedHunks(writer, old_lines, new_lines, line_diff.ops);
+    try writeUnifiedHunksWithOffset(writer, old_lines, new_lines, line_diff.ops, trimmed.line_offset, trimmed.old_prefix);
 }
 
 /// Reads a worktree file or symlink target without following parent symlinks.
@@ -1237,9 +1315,10 @@ fn appendFileStat(
     var ins: usize = 0;
     var del: usize = 0;
     if (!same_oid and !binary) {
-        const old_lines = try splitLines(allocator, old_data);
+        const trimmed = trimCommonBytes(old_data, new_data, 0);
+        const old_lines = try splitLines(allocator, trimmed.old_slice);
         defer allocator.free(old_lines);
-        const new_lines = try splitLines(allocator, new_data);
+        const new_lines = try splitLines(allocator, trimmed.new_slice);
         defer allocator.free(new_lines);
         var ld = try diffLines(allocator, old_lines, new_lines);
         defer ld.deinit(allocator);

@@ -422,6 +422,13 @@ fn decodeHuffmanBlock(
             @memcpy(output[pos..][0..length], output[pos - dist ..][0..length]);
         } else if (dist == 1) {
             @memset(output[pos..][0..length], output[pos - 1]);
+        } else if (dist >= 4) {
+            var copied: usize = 0;
+            while (copied < length) {
+                const step_len = @min(dist, length - copied);
+                @memcpy(output[pos + copied ..][0..step_len], output[pos + copied - dist ..][0..step_len]);
+                copied += step_len;
+            }
         } else {
             var i: usize = 0;
             while (i < length) : (i += 1) {
