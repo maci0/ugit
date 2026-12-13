@@ -4,6 +4,7 @@ const std = @import("std");
 const objects = @import("objects.zig");
 const Repo = @This();
 const pack = @import("pack.zig");
+const commit_graph = @import("commit_graph.zig");
 
 allocator: std.mem.Allocator,
 io: std.Io,
@@ -11,6 +12,7 @@ dir: std.Io.Dir,
 git: std.Io.Dir,
 common: std.Io.Dir,
 packs: *pack.Cache,
+cg: ?*commit_graph.Chain = null,
 
 pub const max_file_bytes: usize = 64 * 1024 * 1024;
 pub const max_refs: usize = 100000;
@@ -45,7 +47,10 @@ pub fn open(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Repo {
     const common = try git.openDir(io, common_path, .{ .iterate = true });
     errdefer common.close(io);
     const packs = try allocator.create(pack.Cache);
+    errdefer allocator.destroy(packs);
     packs.* = .init;
+    const cg = try allocator.create(commit_graph.Chain);
+    cg.* = .init;
     return .{
         .allocator = allocator,
         .io = io,
@@ -53,10 +58,15 @@ pub fn open(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Repo {
         .git = git,
         .common = common,
         .packs = packs,
+        .cg = cg,
     };
 }
 
 pub fn close(self: Repo) void {
+    if (self.cg) |cg| {
+        cg.deinit(self.allocator, self.io);
+        self.allocator.destroy(cg);
+    }
     self.packs.deinit(self.allocator, self.io);
     self.allocator.destroy(self.packs);
     self.common.close(self.io);
@@ -66,6 +76,12 @@ pub fn close(self: Repo) void {
 
 pub fn invalidatePacks(self: Repo) void {
     self.packs.invalidate(self.allocator, self.io);
+    if (self.cg) |cg| cg.invalidate(self.allocator, self.io);
+}
+
+pub fn commitGraphLookup(self: Repo, oid: objects.Oid) !?commit_graph.CommitMeta {
+    const cg = self.cg orelse return null;
+    return cg.lookup(self.allocator, self.io, self.common, oid);
 }
 
 pub fn verifyPacks(self: Repo) !void {

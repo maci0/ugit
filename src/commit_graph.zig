@@ -1,0 +1,650 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Bounded Git commit-graph v1 (SHA-1) reader for single and split chains.
+const std = @import("std");
+const objects = @import("objects.zig");
+
+pub const max_layers: usize = 64;
+pub const max_parents: usize = 64;
+pub const max_chain_commits: u32 = 16_000_000;
+const max_chunk_count: usize = 32;
+const max_layer_bytes: u64 = 4 * 1024 * 1024 * 1024;
+const max_chain_file_bytes: usize = 64 * 1024;
+const graph_parent_none: u32 = 0x70000000;
+const graph_edge_mask: u32 = 0x80000000;
+const graph_index_mask: u32 = 0x7fffffff;
+const search_buf_entries: usize = 400;
+
+pub const CommitMeta = struct {
+    tree: objects.Oid,
+    parents: [max_parents]objects.Oid,
+    parent_count: usize,
+    committer_time: i64,
+    generation: u32,
+};
+
+const Layer = struct {
+    file: std.Io.File,
+    fanout: [256]u32,
+    commit_count: u32,
+    base_commit_count: u32,
+    oidl_offset: u64,
+    cdat_offset: u64,
+    edge_offset: u64,
+    edge_count: u32,
+    has_edge: bool,
+};
+
+pub const Chain = struct {
+    loaded: bool = false,
+    total_commits: u32 = 0,
+    layers: std.ArrayList(Layer) = .empty,
+
+    pub const init: Chain = .{};
+
+    pub fn deinit(self: *Chain, allocator: std.mem.Allocator, io: std.Io) void {
+        for (self.layers.items) |layer| {
+            layer.file.close(io);
+        }
+        self.layers.deinit(allocator);
+        self.total_commits = 0;
+        self.loaded = false;
+    }
+
+    pub fn invalidate(self: *Chain, allocator: std.mem.Allocator, io: std.Io) void {
+        for (self.layers.items) |layer| {
+            layer.file.close(io);
+        }
+        self.layers.clearAndFree(allocator);
+        self.total_commits = 0;
+        self.loaded = false;
+    }
+
+    /// Looks up `oid` across loaded commit-graph layers (newest to oldest).
+    /// Returns `null` when no commit-graph exists, the commit is absent, or the
+    /// commit-graph is unsupported/corrupt so callers fall back cleanly to object reads.
+    pub fn lookup(
+        self: *Chain,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        common: std.Io.Dir,
+        oid: objects.Oid,
+    ) error{OutOfMemory}!?CommitMeta {
+        if (!self.loaded) {
+            try self.load(allocator, io, common);
+        }
+        if (self.layers.items.len == 0) return null;
+
+        var rev = self.layers.items.len;
+        while (rev > 0) {
+            rev -= 1;
+            const maybe_local = findInLayer(&self.layers.items[rev], io, oid) catch return null;
+            if (maybe_local) |local_idx| {
+                return self.readCommitMeta(io, rev, local_idx) catch return null;
+            }
+        }
+        return null;
+    }
+
+    /// Reads commit metadata by global chain index without OID binary search.
+    pub fn lookupByGlobalIndex(self: *const Chain, io: std.Io, global_idx: u32) !CommitMeta {
+        const loc = self.locateGlobalIndex(global_idx) orelse return error.InvalidCommitGraph;
+        return self.readCommitMeta(io, loc.layer_idx, loc.local_idx);
+    }
+
+    fn load(self: *Chain, allocator: std.mem.Allocator, io: std.Io, common: std.Io.Dir) error{OutOfMemory}!void {
+        self.loaded = true;
+        const chain_bytes = common.readFileAlloc(
+            io,
+            "objects/info/commit-graphs/commit-graph-chain",
+            allocator,
+            .limited(max_chain_file_bytes),
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.FileNotFound, error.NotDir => {
+                const layer = openLayer(io, common, "objects/info/commit-graph", 0, 0) catch return;
+                self.layers.append(allocator, layer) catch |append_err| {
+                    layer.file.close(io);
+                    return append_err;
+                };
+                self.total_commits = layer.commit_count;
+                return;
+            },
+            else => return,
+        };
+        defer allocator.free(chain_bytes);
+
+        var base_commits: u32 = 0;
+        var layer_count: usize = 0;
+        var lines = std.mem.splitScalar(u8, chain_bytes, '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trimEnd(u8, raw_line, "\r");
+            if (line.len == 0) continue;
+            if (layer_count >= max_layers or line.len != 40) {
+                self.resetLayers(io);
+                return;
+            }
+            _ = objects.parseOid(line) catch {
+                self.resetLayers(io);
+                return;
+            };
+            var path_buf: [128]u8 = undefined;
+            const path = std.mem.print(
+                &path_buf,
+                "objects/info/commit-graphs/graph-{s}.graph",
+                .{line},
+            ) catch {
+                self.resetLayers(io);
+                return;
+            };
+            const expected_bases = std.math.cast(u8, layer_count) orelse {
+                self.resetLayers(io);
+                return;
+            };
+            const layer = openLayer(io, common, path, expected_bases, base_commits) catch {
+                self.resetLayers(io);
+                return;
+            };
+            self.layers.append(allocator, layer) catch |append_err| {
+                layer.file.close(io);
+                self.resetLayers(io);
+                return append_err;
+            };
+            base_commits = std.math.add(u32, base_commits, layer.commit_count) catch {
+                self.resetLayers(io);
+                return;
+            };
+            layer_count += 1;
+        }
+        self.total_commits = base_commits;
+    }
+
+    fn resetLayers(self: *Chain, io: std.Io) void {
+        for (self.layers.items) |layer| {
+            layer.file.close(io);
+        }
+        self.layers.clearRetainingCapacity();
+        self.total_commits = 0;
+    }
+
+    fn locateGlobalIndex(self: *const Chain, global_idx: u32) ?struct { layer_idx: usize, local_idx: u32 } {
+        if (global_idx >= self.total_commits) return null;
+        for (self.layers.items, 0..) |layer, i| {
+            if (global_idx >= layer.base_commit_count and (global_idx - layer.base_commit_count) < layer.commit_count) {
+                return .{
+                    .layer_idx = i,
+                    .local_idx = global_idx - layer.base_commit_count,
+                };
+            }
+        }
+        return null;
+    }
+
+    fn oidAtGlobalIndex(self: *const Chain, io: std.Io, global_idx: u32) !objects.Oid {
+        const loc = self.locateGlobalIndex(global_idx) orelse return error.InvalidCommitGraph;
+        const layer = &self.layers.items[loc.layer_idx];
+        const entry_offset = try std.math.mul(u64, @as(u64, loc.local_idx), 20);
+        const pos = try std.math.add(u64, layer.oidl_offset, entry_offset);
+        var oid: objects.Oid = undefined;
+        const got = try layer.file.readPositionalAll(io, &oid, pos);
+        if (got != oid.len) return error.InvalidCommitGraph;
+        return oid;
+    }
+
+    fn readCommitMeta(self: *const Chain, io: std.Io, layer_idx: usize, local_idx: u32) !CommitMeta {
+        const layer = &self.layers.items[layer_idx];
+        if (local_idx >= layer.commit_count) return error.InvalidCommitGraph;
+        const entry_offset = try std.math.mul(u64, @as(u64, local_idx), 36);
+        const pos = try std.math.add(u64, layer.cdat_offset, entry_offset);
+        var cdat: [36]u8 = undefined;
+        const got = try layer.file.readPositionalAll(io, &cdat, pos);
+        if (got != cdat.len) return error.InvalidCommitGraph;
+
+        var meta: CommitMeta = .{
+            .tree = cdat[0..20].*,
+            .parents = @splat(@splat(0)),
+            .parent_count = 0,
+            .committer_time = 0,
+            .generation = 0,
+        };
+
+        const p1 = std.mem.readInt(u32, cdat[20..24], .big);
+        const p2 = std.mem.readInt(u32, cdat[24..28], .big);
+        const gen_and_time = std.mem.readInt(u64, cdat[28..36], .big);
+        meta.generation = @truncate(gen_and_time >> 34);
+        meta.committer_time = std.math.cast(i64, gen_and_time & 0x3ffffffff) orelse return error.InvalidCommitGraph;
+
+        if (p1 == graph_parent_none) {
+            return meta;
+        }
+        meta.parents[0] = try self.oidAtGlobalIndex(io, p1);
+        meta.parent_count = 1;
+
+        if (p2 == graph_parent_none) {
+            return meta;
+        }
+        if ((p2 & graph_edge_mask) == 0) {
+            meta.parents[1] = try self.oidAtGlobalIndex(io, p2);
+            meta.parent_count = 2;
+            return meta;
+        }
+
+        if (!layer.has_edge) return error.InvalidCommitGraph;
+        const edge_start = p2 & graph_index_mask;
+        if (edge_start >= layer.edge_count) return error.InvalidCommitGraph;
+        const max_extra = max_parents - 1;
+        const available: usize = layer.edge_count - edge_start;
+        const to_read = @min(available, max_extra);
+        var edge_buf: [max_extra * 4]u8 = undefined;
+        const byte_len = to_read * 4;
+        const edge_byte_offset = try std.math.mul(u64, @as(u64, edge_start), 4);
+        const edge_pos = try std.math.add(u64, layer.edge_offset, edge_byte_offset);
+        const edge_got = try layer.file.readPositionalAll(io, edge_buf[0..byte_len], edge_pos);
+        if (edge_got != byte_len) return error.InvalidCommitGraph;
+
+        var terminated = false;
+        for (0..to_read) |i| {
+            const val = std.mem.readInt(u32, edge_buf[i * 4 ..][0..4], .big);
+            const parent_idx = val & graph_index_mask;
+            meta.parents[meta.parent_count] = try self.oidAtGlobalIndex(io, parent_idx);
+            meta.parent_count += 1;
+            if ((val & graph_edge_mask) != 0) {
+                terminated = true;
+                break;
+            }
+        }
+        if (!terminated) return error.TooManyParents;
+        return meta;
+    }
+};
+
+fn findInLayer(layer: *const Layer, io: std.Io, oid: objects.Oid) !?u32 {
+    if (layer.commit_count == 0) return null;
+    const first_byte: usize = oid[0];
+    var low: usize = if (first_byte == 0) 0 else layer.fanout[first_byte - 1];
+    var high: usize = layer.fanout[first_byte];
+    if (low >= high) return null;
+
+    while (high - low > search_buf_entries) {
+        const mid = low + ((high - low) / 2);
+        const offset = try std.math.mul(u64, @as(u64, mid), 20);
+        const pos = try std.math.add(u64, layer.oidl_offset, offset);
+        var probe: objects.Oid = undefined;
+        const got = try layer.file.readPositionalAll(io, &probe, pos);
+        if (got != probe.len) return error.InvalidCommitGraph;
+        switch (std.mem.order(u8, &probe, &oid)) {
+            .eq => return std.math.cast(u32, mid) orelse error.InvalidCommitGraph,
+            .lt => low = mid + 1,
+            .gt => high = mid,
+        }
+    }
+
+    if (low >= high) return null;
+    const span = high - low;
+    var buf: [search_buf_entries * 20]u8 = undefined;
+    const byte_len = span * 20;
+    const start_offset = try std.math.mul(u64, @as(u64, low), 20);
+    const start_pos = try std.math.add(u64, layer.oidl_offset, start_offset);
+    const got = try layer.file.readPositionalAll(io, buf[0..byte_len], start_pos);
+    if (got != byte_len) return error.InvalidCommitGraph;
+
+    var lo: usize = 0;
+    var hi: usize = span;
+    while (lo < hi) {
+        const mid = lo + ((hi - lo) / 2);
+        switch (std.mem.order(u8, buf[mid * 20 ..][0..20], &oid)) {
+            .eq => return std.math.cast(u32, low + mid) orelse error.InvalidCommitGraph,
+            .lt => lo = mid + 1,
+            .gt => hi = mid,
+        }
+    }
+    return null;
+}
+
+fn openLayer(
+    io: std.Io,
+    common: std.Io.Dir,
+    path: []const u8,
+    expected_base_count: u8,
+    base_commit_count: u32,
+) !Layer {
+    const file = try common.openFile(io, path, .{});
+    errdefer file.close(io);
+
+    const stat = try file.stat(io);
+    const file_len = stat.size;
+    if (file_len < 8 + (4 * 12) + 20 or file_len > max_layer_bytes) return error.InvalidCommitGraph;
+
+    var header: [8]u8 = undefined;
+    const header_got = try file.readPositionalAll(io, &header, 0);
+    if (header_got != header.len) return error.InvalidCommitGraph;
+
+    if (!std.mem.eql(u8, header[0..4], "CGPH")) return error.InvalidCommitGraph;
+    if (header[4] != 1 or header[5] != 1) return error.UnsupportedCommitGraph;
+    const chunk_count: usize = header[6];
+    if (chunk_count < 3 or chunk_count > max_chunk_count) return error.InvalidCommitGraph;
+    if (header[7] != expected_base_count) return error.InvalidCommitGraph;
+
+    const table_entries = chunk_count + 1;
+    const table_len = table_entries * 12;
+    const table_end: u64 = 8 + @as(u64, table_len);
+    if (file_len < table_end + 20) return error.InvalidCommitGraph;
+    const data_end = file_len - 20;
+
+    var table_buf: [(max_chunk_count + 1) * 12]u8 = undefined;
+    const table_got = try file.readPositionalAll(io, table_buf[0..table_len], 8);
+    if (table_got != table_len) return error.InvalidCommitGraph;
+
+    var oidf_offset: ?u64 = null;
+    var oidl_offset: ?u64 = null;
+    var oidl_len: u64 = 0;
+    var cdat_offset: ?u64 = null;
+    var cdat_len: u64 = 0;
+    var edge_offset: u64 = 0;
+    var edge_count: u32 = 0;
+    var has_edge = false;
+
+    for (0..chunk_count) |k| {
+        const entry = table_buf[k * 12 ..][0..12];
+        const next_entry = table_buf[(k + 1) * 12 ..][0..12];
+        const start = std.mem.readInt(u64, entry[4..12], .big);
+        const end = std.mem.readInt(u64, next_entry[4..12], .big);
+        if (start < table_end or end < start or end > data_end) return error.InvalidCommitGraph;
+        const chunk_len = end - start;
+
+        const id = entry[0..4];
+        if (std.mem.eql(u8, id, "OIDF")) {
+            if (oidf_offset != null or chunk_len != 1024) return error.InvalidCommitGraph;
+            oidf_offset = start;
+        } else if (std.mem.eql(u8, id, "OIDL")) {
+            if (oidl_offset != null) return error.InvalidCommitGraph;
+            oidl_offset = start;
+            oidl_len = chunk_len;
+        } else if (std.mem.eql(u8, id, "CDAT")) {
+            if (cdat_offset != null) return error.InvalidCommitGraph;
+            cdat_offset = start;
+            cdat_len = chunk_len;
+        } else if (std.mem.eql(u8, id, "EDGE")) {
+            if (has_edge or (chunk_len % 4) != 0) return error.InvalidCommitGraph;
+            edge_offset = start;
+            edge_count = std.math.cast(u32, chunk_len / 4) orelse return error.InvalidCommitGraph;
+            has_edge = true;
+        }
+    }
+
+    const oidf_pos = oidf_offset orelse return error.InvalidCommitGraph;
+    const oidl_pos = oidl_offset orelse return error.InvalidCommitGraph;
+    const cdat_pos = cdat_offset orelse return error.InvalidCommitGraph;
+
+    var oidf_buf: [1024]u8 = undefined;
+    const oidf_got = try file.readPositionalAll(io, &oidf_buf, oidf_pos);
+    if (oidf_got != oidf_buf.len) return error.InvalidCommitGraph;
+
+    var fanout: [256]u32 = @splat(0);
+    var prev: u32 = 0;
+    for (0..256) |i| {
+        const val = std.mem.readInt(u32, oidf_buf[i * 4 ..][0..4], .big);
+        if (val < prev) return error.InvalidCommitGraph;
+        prev = val;
+        fanout[i] = val;
+    }
+
+    const commit_count = prev;
+    const total = try std.math.add(u32, base_commit_count, commit_count);
+    if (total > max_chain_commits) return error.InvalidCommitGraph;
+
+    const expected_oidl = try std.math.mul(u64, @as(u64, commit_count), 20);
+    const expected_cdat = try std.math.mul(u64, @as(u64, commit_count), 36);
+    if (oidl_len != expected_oidl or cdat_len != expected_cdat) return error.InvalidCommitGraph;
+
+    return .{
+        .file = file,
+        .fanout = fanout,
+        .commit_count = commit_count,
+        .base_commit_count = base_commit_count,
+        .oidl_offset = oidl_pos,
+        .cdat_offset = cdat_pos,
+        .edge_offset = edge_offset,
+        .edge_count = edge_count,
+        .has_edge = has_edge,
+    };
+}
+
+fn writeTestCommitGraph(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    rel_path: []const u8,
+    base_graph_count: u8,
+    oids: []const objects.Oid,
+    trees: []const objects.Oid,
+    p1s: []const u32,
+    p2s: []const u32,
+    gens: []const u32,
+    times: []const u64,
+    edges: []const u32,
+) !void {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+
+    const has_edges = edges.len > 0;
+    const chunk_count: u8 = if (has_edges) 4 else 3;
+    const table_end: u64 = 8 + (@as(u64, chunk_count) + 1) * 12;
+    const oidf_off = table_end;
+    const oidl_off = oidf_off + 1024;
+    const cdat_off = oidl_off + (@as(u64, oids.len) * 20);
+    const edge_off = cdat_off + (@as(u64, oids.len) * 36);
+    const end_off = edge_off + (@as(u64, edges.len) * 4);
+
+    // Header
+    try out.writer.writeAll("CGPH");
+    try out.writer.writeByte(1);
+    try out.writer.writeByte(1);
+    try out.writer.writeByte(chunk_count);
+    try out.writer.writeByte(base_graph_count);
+
+    // Chunk lookup table
+    try out.writer.writeAll("OIDF");
+    try out.writer.writeInt(u64, oidf_off, .big);
+    try out.writer.writeAll("OIDL");
+    try out.writer.writeInt(u64, oidl_off, .big);
+    try out.writer.writeAll("CDAT");
+    try out.writer.writeInt(u64, cdat_off, .big);
+    if (has_edges) {
+        try out.writer.writeAll("EDGE");
+        try out.writer.writeInt(u64, edge_off, .big);
+    }
+    try out.writer.writeAll(&.{ 0, 0, 0, 0 });
+    try out.writer.writeInt(u64, end_off, .big);
+
+    // OIDF
+    var fanout: [256]u32 = @splat(0);
+    for (oids) |oid| {
+        for (oid[0]..256) |b| {
+            fanout[b] += 1;
+        }
+    }
+    for (fanout) |count| {
+        try out.writer.writeInt(u32, count, .big);
+    }
+
+    // OIDL
+    for (oids) |oid| {
+        try out.writer.writeAll(&oid);
+    }
+
+    // CDAT
+    for (0..oids.len) |i| {
+        try out.writer.writeAll(&trees[i]);
+        try out.writer.writeInt(u32, p1s[i], .big);
+        try out.writer.writeInt(u32, p2s[i], .big);
+        const packed_gen_time: u64 = (@as(u64, gens[i]) << 34) | (times[i] & 0x3ffffffff);
+        try out.writer.writeInt(u64, packed_gen_time, .big);
+    }
+
+    // EDGE
+    for (edges) |e| {
+        try out.writer.writeInt(u32, e, .big);
+    }
+
+    // Trailing SHA-1 checksum
+    var sha = std.crypto.hash.Sha1.init(.{});
+    sha.update(out.written());
+    const digest = sha.finalResult();
+    try out.writer.writeAll(&digest);
+
+    try dir.writeFile(io, .{ .sub_path = rel_path, .data = out.written() });
+}
+
+test "commit-graph reader decodes root, child, merge, and octopus commits" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "objects/info");
+
+    // Sorted OIDs (index 0 = root, 1 = child_a, 2 = child_b, 3 = octopus_merge)
+    const oid0: objects.Oid = .{ 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const oid1: objects.Oid = .{ 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 };
+    const oid2: objects.Oid = .{ 0x30, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3 };
+    const oid3: objects.Oid = .{ 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4 };
+    const missing: objects.Oid = .{ 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9 };
+
+    const tree0: objects.Oid = @splat(0xa0);
+    const tree1: objects.Oid = @splat(0xa1);
+    const tree2: objects.Oid = @splat(0xa2);
+    const tree3: objects.Oid = @splat(0xa3);
+
+    try writeTestCommitGraph(
+        allocator,
+        io,
+        tmp.dir,
+        "objects/info/commit-graph",
+        0,
+        &.{ oid0, oid1, oid2, oid3 },
+        &.{ tree0, tree1, tree2, tree3 },
+        &.{ graph_parent_none, 0, 0, 1 },
+        &.{ graph_parent_none, graph_parent_none, 1, graph_edge_mask | 0 },
+        &.{ 1, 2, 3, 4 },
+        &.{ 1700000100, 1700000200, 1700000300, 1700000400 },
+        &.{ 2, graph_edge_mask | 0 },
+    );
+
+    var chain: Chain = .init;
+    defer chain.deinit(allocator, io);
+
+    const m0 = (try chain.lookup(allocator, io, tmp.dir, oid0)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(tree0, m0.tree);
+    try std.testing.expectEqual(@as(usize, 0), m0.parent_count);
+    try std.testing.expectEqual(@as(i64, 1700000100), m0.committer_time);
+    try std.testing.expectEqual(@as(u32, 1), m0.generation);
+
+    const m1 = (try chain.lookup(allocator, io, tmp.dir, oid1)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(tree1, m1.tree);
+    try std.testing.expectEqual(@as(usize, 1), m1.parent_count);
+    try std.testing.expectEqual(oid0, m1.parents[0]);
+    try std.testing.expectEqual(@as(i64, 1700000200), m1.committer_time);
+    try std.testing.expectEqual(@as(u32, 2), m1.generation);
+
+    const m2 = (try chain.lookup(allocator, io, tmp.dir, oid2)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(tree2, m2.tree);
+    try std.testing.expectEqual(@as(usize, 2), m2.parent_count);
+    try std.testing.expectEqual(oid0, m2.parents[0]);
+    try std.testing.expectEqual(oid1, m2.parents[1]);
+    try std.testing.expectEqual(@as(i64, 1700000300), m2.committer_time);
+    try std.testing.expectEqual(@as(u32, 3), m2.generation);
+
+    const m3 = (try chain.lookup(allocator, io, tmp.dir, oid3)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(tree3, m3.tree);
+    try std.testing.expectEqual(@as(usize, 3), m3.parent_count);
+    try std.testing.expectEqual(oid1, m3.parents[0]);
+    try std.testing.expectEqual(oid2, m3.parents[1]);
+    try std.testing.expectEqual(oid0, m3.parents[2]);
+    try std.testing.expectEqual(@as(i64, 1700000400), m3.committer_time);
+    try std.testing.expectEqual(@as(u32, 4), m3.generation);
+
+    const by_idx = try chain.lookupByGlobalIndex(io, 2);
+    try std.testing.expectEqual(tree2, by_idx.tree);
+    try std.testing.expectEqual(@as(usize, 2), by_idx.parent_count);
+
+    try std.testing.expectEqual(@as(?CommitMeta, null), try chain.lookup(allocator, io, tmp.dir, missing));
+}
+
+test "split commit-graph chain resolves cross-layer parent indices" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "objects/info/commit-graphs");
+
+    const h0 = "1111111111111111111111111111111111111111";
+    const h1 = "2222222222222222222222222222222222222222";
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "objects/info/commit-graphs/commit-graph-chain",
+        .data = h0 ++ "\n" ++ h1 ++ "\n",
+    });
+
+    const oid0: objects.Oid = @splat(0x11);
+    const oid1: objects.Oid = @splat(0x22);
+    const tree0: objects.Oid = @splat(0xb0);
+    const tree1: objects.Oid = @splat(0xb1);
+
+    try writeTestCommitGraph(
+        allocator,
+        io,
+        tmp.dir,
+        "objects/info/commit-graphs/graph-" ++ h0 ++ ".graph",
+        0,
+        &.{oid0},
+        &.{tree0},
+        &.{graph_parent_none},
+        &.{graph_parent_none},
+        &.{1},
+        &.{1000},
+        &.{},
+    );
+    try writeTestCommitGraph(
+        allocator,
+        io,
+        tmp.dir,
+        "objects/info/commit-graphs/graph-" ++ h1 ++ ".graph",
+        1,
+        &.{oid1},
+        &.{tree1},
+        &.{0},
+        &.{graph_parent_none},
+        &.{2},
+        &.{2000},
+        &.{},
+    );
+
+    var chain: Chain = .init;
+    defer chain.deinit(allocator, io);
+
+    const m1 = (try chain.lookup(allocator, io, tmp.dir, oid1)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(tree1, m1.tree);
+    try std.testing.expectEqual(@as(usize, 1), m1.parent_count);
+    try std.testing.expectEqual(oid0, m1.parents[0]);
+    try std.testing.expectEqual(@as(u32, 2), m1.generation);
+    try std.testing.expectEqual(@as(i64, 2000), m1.committer_time);
+}
+
+test "commit-graph gracefully falls back to null when absent or corrupt" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const oid: objects.Oid = @splat(0x42);
+
+    var chain: Chain = .init;
+    defer chain.deinit(allocator, io);
+    try std.testing.expectEqual(@as(?CommitMeta, null), try chain.lookup(allocator, io, tmp.dir, oid));
+
+    try tmp.dir.createDirPath(io, "objects/info");
+    try tmp.dir.writeFile(io, .{ .sub_path = "objects/info/commit-graph", .data = "NOT_A_CGPH" });
+    chain.invalidate(allocator, io);
+    try std.testing.expectEqual(@as(?CommitMeta, null), try chain.lookup(allocator, io, tmp.dir, oid));
+}

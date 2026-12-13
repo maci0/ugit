@@ -23,6 +23,7 @@ pub const CommitHeader = struct {
     parents: [max_parents]Oid,
     parent_count: usize,
     committer_time: i64,
+    generation: u32 = 0,
 };
 
 pub const PeeledObject = struct {
@@ -49,6 +50,7 @@ fn validTimezone(tz: []const u8) bool {
 pub fn parseCommitHeader(data: []const u8, out: *CommitHeader) !void {
     out.parent_count = 0;
     out.committer_time = 0;
+    out.generation = 0;
     var has_tree = false;
     var has_author = false;
     var has_committer = false;
@@ -157,8 +159,43 @@ pub fn peelObject(repo: Repo, start: Oid) !PeeledObject {
 }
 
 pub fn peel(repo: Repo, start: Oid) !Oid {
+    if (try repo.commitGraphLookup(start)) |_| return start;
     const peeled = try peelObject(repo, start);
     repo.allocator.free(peeled.object.data);
+    return peeled.oid;
+}
+
+/// Loads commit metadata from the commit-graph when available, falling back to
+/// reading and parsing the commit object.
+pub fn loadCommitHeader(repo: Repo, oid: Oid, out: *CommitHeader) !void {
+    if (try repo.commitGraphLookup(oid)) |meta| {
+        out.tree = meta.tree;
+        @memcpy(out.parents[0..meta.parent_count], meta.parents[0..meta.parent_count]);
+        out.parent_count = meta.parent_count;
+        out.committer_time = meta.committer_time;
+        out.generation = meta.generation;
+        return;
+    }
+    const object = try repo.object(oid);
+    defer repo.allocator.free(object.data);
+    if (object.kind != .commit) return error.NotCommit;
+    try parseCommitHeader(object.data, out);
+}
+
+/// Peels tags to the target commit and loads its header, using the commit-graph
+/// fast path when `start` is already a commit present in the graph.
+pub fn peelCommitHeader(repo: Repo, start: Oid, out: *CommitHeader) !Oid {
+    if (try repo.commitGraphLookup(start)) |meta| {
+        out.tree = meta.tree;
+        @memcpy(out.parents[0..meta.parent_count], meta.parents[0..meta.parent_count]);
+        out.parent_count = meta.parent_count;
+        out.committer_time = meta.committer_time;
+        out.generation = meta.generation;
+        return start;
+    }
+    const peeled = try peelObject(repo, start);
+    defer repo.allocator.free(peeled.object.data);
+    try parseCommitHeader(peeled.object.data, out);
     return peeled.oid;
 }
 
@@ -186,9 +223,7 @@ pub fn resolveRev(repo: Repo, input: []const u8) !objects.Oid {
                 total_steps = try std.math.add(usize, total_steps, count);
                 if (total_steps > max_commits) return error.TooManyCommits;
                 for (0..count) |_| {
-                    const peeled = try peelObject(repo, current);
-                    defer repo.allocator.free(peeled.object.data);
-                    try parseCommitHeader(peeled.object.data, &header);
+                    _ = try peelCommitHeader(repo, current, &header);
                     if (header.parent_count == 0) return error.UnknownRef;
                     current = header.parents[0];
                 }
@@ -207,9 +242,7 @@ pub fn resolveRev(repo: Repo, input: []const u8) !objects.Oid {
             } else {
                 total_steps = try std.math.add(usize, total_steps, 1);
                 if (total_steps > max_commits) return error.TooManyCommits;
-                const peeled = try peelObject(repo, current);
-                defer repo.allocator.free(peeled.object.data);
-                try parseCommitHeader(peeled.object.data, &header);
+                _ = try peelCommitHeader(repo, current, &header);
                 if (parent_num > header.parent_count) return error.UnknownRef;
                 current = header.parents[parent_num - 1];
             }
@@ -227,24 +260,21 @@ pub fn reachable(repo: Repo, start: Oid) ![]Oid {
     var pending: std.ArrayList(Oid) = .empty;
     errdefer pending.deinit(repo.allocator);
 
-    const first = try peelObject(repo, start);
-    var first_object: ?Repo.Object = first.object;
-    defer if (first_object) |obj| repo.allocator.free(obj.data);
-
-    try seen.put(repo.allocator, first.oid, {});
-    try pending.append(repo.allocator, first.oid);
-
     var header: CommitHeader = undefined;
+    const first_oid = try peelCommitHeader(repo, start, &header);
+    var first_loaded = true;
+
+    try seen.put(repo.allocator, first_oid, {});
+    try pending.append(repo.allocator, first_oid);
+
     var cursor: usize = 0;
     while (cursor < pending.items.len) : (cursor += 1) {
         const oid = pending.items[cursor];
-        const object = if (first_object) |cached| blk: {
-            first_object = null;
-            break :blk cached;
-        } else try repo.object(oid);
-        defer repo.allocator.free(object.data);
-        if (object.kind != .commit) return error.NotCommit;
-        try parseCommitHeader(object.data, &header);
+        if (first_loaded) {
+            first_loaded = false;
+        } else {
+            try loadCommitHeader(repo, oid, &header);
+        }
         for (header.parents[0..header.parent_count]) |parent| {
             const gop = try seen.getOrPut(repo.allocator, parent);
             if (gop.found_existing) continue;
@@ -256,32 +286,38 @@ pub fn reachable(repo: Repo, start: Oid) ![]Oid {
 }
 
 pub fn contains(repo: Repo, ancestor: Oid, descendant: Oid) !bool {
-    const ancestor_commit = try peel(repo, ancestor);
-    const descendant_peeled = try peelObject(repo, descendant);
-    var first_object: ?Repo.Object = descendant_peeled.object;
-    defer if (first_object) |obj| repo.allocator.free(obj.data);
+    var anc_header: CommitHeader = undefined;
+    const ancestor_commit = try peelCommitHeader(repo, ancestor, &anc_header);
+    const anc_gen = anc_header.generation;
 
-    if (std.mem.eql(u8, &ancestor_commit, &descendant_peeled.oid)) return true;
+    var header: CommitHeader = undefined;
+    const descendant_commit = try peelCommitHeader(repo, descendant, &header);
+
+    if (std.mem.eql(u8, &ancestor_commit, &descendant_commit)) return true;
+    if (anc_gen > 0 and header.generation > 0 and (header.generation < anc_gen or (header.generation == anc_gen and anc_gen < 0x3fffffff))) {
+        return false;
+    }
 
     var seen: std.AutoHashMapUnmanaged(Oid, void) = .empty;
     defer seen.deinit(repo.allocator);
     var pending: std.ArrayList(Oid) = .empty;
     defer pending.deinit(repo.allocator);
 
-    try seen.put(repo.allocator, descendant_peeled.oid, {});
-    try pending.append(repo.allocator, descendant_peeled.oid);
+    try seen.put(repo.allocator, descendant_commit, {});
+    try pending.append(repo.allocator, descendant_commit);
 
-    var header: CommitHeader = undefined;
+    var first_loaded = true;
     var cursor: usize = 0;
     while (cursor < pending.items.len) : (cursor += 1) {
         const oid = pending.items[cursor];
-        const object = if (first_object) |cached| blk: {
-            first_object = null;
-            break :blk cached;
-        } else try repo.object(oid);
-        defer repo.allocator.free(object.data);
-        if (object.kind != .commit) return error.NotCommit;
-        try parseCommitHeader(object.data, &header);
+        if (first_loaded) {
+            first_loaded = false;
+        } else {
+            try loadCommitHeader(repo, oid, &header);
+        }
+        if (anc_gen > 0 and header.generation > 0 and (header.generation < anc_gen or (header.generation == anc_gen and anc_gen < 0x3fffffff))) {
+            continue;
+        }
         for (header.parents[0..header.parent_count]) |parent| {
             if (std.mem.eql(u8, &parent, &ancestor_commit)) return true;
             const gop = try seen.getOrPut(repo.allocator, parent);
@@ -338,12 +374,12 @@ fn heapPop(comptime NodeType: type, heap: *std.ArrayList(u32), nodes: []const No
 /// Computes commits reachable only from `left` (`ahead`) and only from `right` (`behind`)
 /// in a single bounded two-color timestamp-ordered walk.
 pub fn aheadBehind(repo: Repo, left: Oid, right: Oid) !AheadBehind {
-    const left_peeled = try peelObject(repo, left);
-    defer repo.allocator.free(left_peeled.object.data);
-    const right_peeled = try peelObject(repo, right);
-    defer repo.allocator.free(right_peeled.object.data);
+    var left_header: CommitHeader = undefined;
+    const left_oid = try peelCommitHeader(repo, left, &left_header);
+    var right_header: CommitHeader = undefined;
+    const right_oid = try peelCommitHeader(repo, right, &right_header);
 
-    if (std.mem.eql(u8, &left_peeled.oid, &right_peeled.oid)) {
+    if (std.mem.eql(u8, &left_oid, &right_oid)) {
         return .{ .ahead = 0, .behind = 0 };
     }
 
@@ -356,14 +392,11 @@ pub fn aheadBehind(repo: Repo, left: Oid, right: Oid) !AheadBehind {
     var heap: std.ArrayList(u32) = .empty;
     defer heap.deinit(repo.allocator);
 
-    var header: CommitHeader = undefined;
-
-    try parseCommitHeader(left_peeled.object.data, &header);
     const left_parent_start = edges.items.len;
-    try edges.appendSlice(repo.allocator, header.parents[0..header.parent_count]);
-    const left_parent_count = std.math.cast(u8, header.parent_count) orelse return error.TooManyParents;
+    try edges.appendSlice(repo.allocator, left_header.parents[0..left_header.parent_count]);
+    const left_parent_count = std.math.cast(u8, left_header.parent_count) orelse return error.TooManyParents;
     try nodes.append(repo.allocator, .{
-        .time = header.committer_time,
+        .time = left_header.committer_time,
         .parent_start = left_parent_start,
         .parent_count = left_parent_count,
         .color = 1,
@@ -371,15 +404,14 @@ pub fn aheadBehind(repo: Repo, left: Oid, right: Oid) !AheadBehind {
         .expanded = false,
         .needs_repaint = false,
     });
-    try oid_to_idx.put(repo.allocator, left_peeled.oid, 0);
+    try oid_to_idx.put(repo.allocator, left_oid, 0);
     try heapPush(WalkNode, repo.allocator, &heap, nodes.items, 0);
 
-    try parseCommitHeader(right_peeled.object.data, &header);
     const right_parent_start = edges.items.len;
-    try edges.appendSlice(repo.allocator, header.parents[0..header.parent_count]);
-    const right_parent_count = std.math.cast(u8, header.parent_count) orelse return error.TooManyParents;
+    try edges.appendSlice(repo.allocator, right_header.parents[0..right_header.parent_count]);
+    const right_parent_count = std.math.cast(u8, right_header.parent_count) orelse return error.TooManyParents;
     try nodes.append(repo.allocator, .{
-        .time = header.committer_time,
+        .time = right_header.committer_time,
         .parent_start = right_parent_start,
         .parent_count = right_parent_count,
         .color = 2,
@@ -387,9 +419,10 @@ pub fn aheadBehind(repo: Repo, left: Oid, right: Oid) !AheadBehind {
         .expanded = false,
         .needs_repaint = false,
     });
-    try oid_to_idx.put(repo.allocator, right_peeled.oid, 1);
+    try oid_to_idx.put(repo.allocator, right_oid, 1);
     try heapPush(WalkNode, repo.allocator, &heap, nodes.items, 1);
 
+    var header: CommitHeader = undefined;
     var non_common_in_heap: usize = 2;
     var repaint_in_heap: usize = 0;
 
@@ -436,10 +469,7 @@ pub fn aheadBehind(repo: Repo, left: Oid, right: Oid) !AheadBehind {
             } else {
                 if (color == 3 and non_common_in_heap == 0) continue;
                 if (nodes.items.len >= max_commits) return error.TooManyCommits;
-                const object = try repo.object(parent_oid);
-                defer repo.allocator.free(object.data);
-                if (object.kind != .commit) return error.NotCommit;
-                try parseCommitHeader(object.data, &header);
+                try loadCommitHeader(repo, parent_oid, &header);
                 const new_idx = std.math.cast(u32, nodes.items.len) orelse return error.TooManyCommits;
                 const new_parent_start = edges.items.len;
                 try edges.appendSlice(repo.allocator, header.parents[0..header.parent_count]);
@@ -492,13 +522,13 @@ fn candidateNewer(_: void, a: MergeBaseCandidate, b: MergeBaseCandidate) bool {
 /// Computes the best (lowest) common ancestor of `left_input` and `right_input`,
 /// picking the newest `committer_time` on ties, or `null` if their histories are disjoint.
 pub fn mergeBase(repo: Repo, left_input: Oid, right_input: Oid) !?Oid {
-    const left_peeled = try peelObject(repo, left_input);
-    defer repo.allocator.free(left_peeled.object.data);
-    const right_peeled = try peelObject(repo, right_input);
-    defer repo.allocator.free(right_peeled.object.data);
+    var left_header: CommitHeader = undefined;
+    const left_oid = try peelCommitHeader(repo, left_input, &left_header);
+    var right_header: CommitHeader = undefined;
+    const right_oid = try peelCommitHeader(repo, right_input, &right_header);
 
-    if (std.mem.eql(u8, &left_peeled.oid, &right_peeled.oid)) {
-        return left_peeled.oid;
+    if (std.mem.eql(u8, &left_oid, &right_oid)) {
+        return left_oid;
     }
 
     const flag_left: u3 = 1;
@@ -515,15 +545,12 @@ pub fn mergeBase(repo: Repo, left_input: Oid, right_input: Oid) !?Oid {
     var heap: std.ArrayList(u32) = .empty;
     defer heap.deinit(repo.allocator);
 
-    var header: CommitHeader = undefined;
-
-    try parseCommitHeader(left_peeled.object.data, &header);
     const left_parent_start = edges.items.len;
-    try edges.appendSlice(repo.allocator, header.parents[0..header.parent_count]);
-    const left_parent_count = std.math.cast(u8, header.parent_count) orelse return error.TooManyParents;
+    try edges.appendSlice(repo.allocator, left_header.parents[0..left_header.parent_count]);
+    const left_parent_count = std.math.cast(u8, left_header.parent_count) orelse return error.TooManyParents;
     try nodes.append(repo.allocator, .{
-        .oid = left_peeled.oid,
-        .time = header.committer_time,
+        .oid = left_oid,
+        .time = left_header.committer_time,
         .parent_start = left_parent_start,
         .parent_count = left_parent_count,
         .flags = flag_left,
@@ -531,16 +558,15 @@ pub fn mergeBase(repo: Repo, left_input: Oid, right_input: Oid) !?Oid {
         .expanded = false,
         .needs_repaint = false,
     });
-    try oid_to_idx.put(repo.allocator, left_peeled.oid, 0);
+    try oid_to_idx.put(repo.allocator, left_oid, 0);
     try heapPush(MergeBaseNode, repo.allocator, &heap, nodes.items, 0);
 
-    try parseCommitHeader(right_peeled.object.data, &header);
     const right_parent_start = edges.items.len;
-    try edges.appendSlice(repo.allocator, header.parents[0..header.parent_count]);
-    const right_parent_count = std.math.cast(u8, header.parent_count) orelse return error.TooManyParents;
+    try edges.appendSlice(repo.allocator, right_header.parents[0..right_header.parent_count]);
+    const right_parent_count = std.math.cast(u8, right_header.parent_count) orelse return error.TooManyParents;
     try nodes.append(repo.allocator, .{
-        .oid = right_peeled.oid,
-        .time = header.committer_time,
+        .oid = right_oid,
+        .time = right_header.committer_time,
         .parent_start = right_parent_start,
         .parent_count = right_parent_count,
         .flags = flag_right,
@@ -548,9 +574,10 @@ pub fn mergeBase(repo: Repo, left_input: Oid, right_input: Oid) !?Oid {
         .expanded = false,
         .needs_repaint = false,
     });
-    try oid_to_idx.put(repo.allocator, right_peeled.oid, 1);
+    try oid_to_idx.put(repo.allocator, right_oid, 1);
     try heapPush(MergeBaseNode, repo.allocator, &heap, nodes.items, 1);
 
+    var header: CommitHeader = undefined;
     var active_in_heap: usize = 2;
     var repaint_in_heap: usize = 0;
 
@@ -584,8 +611,8 @@ pub fn mergeBase(repo: Repo, left_input: Oid, right_input: Oid) !?Oid {
                 const old_flags = nodes.items[p_idx].flags;
                 const new_flags = old_flags | prop_flags;
                 if (new_flags != old_flags) {
-                    if (p_idx == 0 and (new_flags & flag_both) == flag_both) return left_peeled.oid;
-                    if (p_idx == 1 and (new_flags & flag_both) == flag_both) return right_peeled.oid;
+                    if (p_idx == 0 and (new_flags & flag_both) == flag_both) return left_oid;
+                    if (p_idx == 1 and (new_flags & flag_both) == flag_both) return right_oid;
                     nodes.items[p_idx].flags = new_flags;
                     if (nodes.items[p_idx].in_heap) {
                         if ((old_flags & flag_stale) == 0 and (new_flags & flag_stale) != 0) {
@@ -609,10 +636,7 @@ pub fn mergeBase(repo: Repo, left_input: Oid, right_input: Oid) !?Oid {
             } else {
                 if ((prop_flags & flag_stale) != 0 and active_in_heap == 0) continue;
                 if (nodes.items.len >= max_commits) return error.TooManyCommits;
-                const object = try repo.object(parent_oid);
-                defer repo.allocator.free(object.data);
-                if (object.kind != .commit) return error.NotCommit;
-                try parseCommitHeader(object.data, &header);
+                try loadCommitHeader(repo, parent_oid, &header);
                 const new_idx = std.math.cast(u32, nodes.items.len) orelse return error.TooManyCommits;
                 const new_parent_start = edges.items.len;
                 try edges.appendSlice(repo.allocator, header.parents[0..header.parent_count]);
@@ -691,29 +715,26 @@ pub const CommitGraph = struct {
         var parent_oids: std.ArrayList(Oid) = .empty;
         defer parent_oids.deinit(repo.allocator);
 
-        const first = try peelObject(repo, tip);
-        var first_object: ?Repo.Object = first.object;
-        defer if (first_object) |obj| repo.allocator.free(obj.data);
+        var header: CommitHeader = undefined;
+        const first_oid = try peelCommitHeader(repo, tip, &header);
+        var first_loaded = true;
 
-        try oid_to_index.put(repo.allocator, first.oid, 0);
+        try oid_to_index.put(repo.allocator, first_oid, 0);
         try nodes.append(repo.allocator, .{
-            .oid = first.oid,
+            .oid = first_oid,
             .committer_time = 0,
             .parent_start = 0,
             .parent_count = 0,
         });
 
-        var header: CommitHeader = undefined;
         var cursor: usize = 0;
         while (cursor < nodes.items.len) : (cursor += 1) {
             const oid = nodes.items[cursor].oid;
-            const object = if (first_object) |cached| blk: {
-                first_object = null;
-                break :blk cached;
-            } else try repo.object(oid);
-            defer repo.allocator.free(object.data);
-            if (object.kind != .commit) return error.NotCommit;
-            try parseCommitHeader(object.data, &header);
+            if (first_loaded) {
+                first_loaded = false;
+            } else {
+                try loadCommitHeader(repo, oid, &header);
+            }
 
             const p_start = parent_oids.items.len;
             const p_count = std.math.cast(u8, header.parent_count) orelse return error.TooManyParents;

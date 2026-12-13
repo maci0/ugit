@@ -18,6 +18,9 @@ const max_cached_obj_bytes: usize = 256 * 1024;
 const large_pack_threshold_bytes: u64 = 16 * 1024 * 1024;
 const small_pack_window_bytes: usize = 64 * 1024;
 const large_pack_window_bytes: usize = 8 * 1024;
+const idx_page_size: usize = 4096;
+const idx_page_slots: usize = 64;
+const idx_page_cache_bytes: usize = idx_page_size * idx_page_slots;
 pub const Object = struct { kind: objects.Kind, data: []u8 };
 pub const FoundObject = struct {
     kind: objects.Kind,
@@ -34,6 +37,13 @@ const ObjSlot = struct {
     kind: objects.Kind = .blob,
     data: []u8 = &.{},
     verified_oid: ?objects.Oid = null,
+};
+
+const IdxPageTag = struct {
+    valid: bool = false,
+    pack_index: usize = 0,
+    page_offset: u64 = 0,
+    page_len: usize = 0,
 };
 
 const DecodedEntry = struct {
@@ -224,18 +234,84 @@ fn entryOffsetFromSlice(index: []const u8, layout: IndexLayout, entry_index: usi
     return std.mem.readInt(u64, index[large_pos..][0..8], .big);
 }
 
-fn entryOffsetFromFile(io: std.Io, file: std.Io.File, idx_len: u64, layout: IndexLayout, entry_index: usize) !u64 {
-    const pos = try std.math.add(u64, layout.offset_start, try std.math.mul(u64, entry_index, 4));
-    if (pos > idx_len - 40 or idx_len - 40 - pos < 4) return error.InvalidIndex;
+fn idxPageSlot(pack_index: usize, page_offset: u64) usize {
+    const page_num: usize = @truncate(page_offset >> 12);
+    return ((pack_index *% 17) ^ page_num) & (idx_page_slots - 1);
+}
+
+fn readIdxCached(
+    cache: ?*Cache,
+    allocator: ?std.mem.Allocator,
+    io: std.Io,
+    pack_index: usize,
+    entry: *const Cache.Entry,
+    offset: u64,
+    out_buf: []u8,
+) !void {
+    const idx_file = entry.idx_file orelse return error.InvalidIndex;
+    if (out_buf.len == 0) return;
+    if (offset > entry.idx_len or entry.idx_len - offset < out_buf.len) return error.InvalidIndex;
+    const c = cache orelse {
+        if (try idx_file.readPositionalAll(io, out_buf, offset) != out_buf.len) return error.InvalidIndex;
+        return;
+    };
+    const alloc = allocator orelse {
+        if (try idx_file.readPositionalAll(io, out_buf, offset) != out_buf.len) return error.InvalidIndex;
+        return;
+    };
+    const pages = c.idx_pages orelse blk: {
+        const buf = try alloc.alloc(u8, idx_page_cache_bytes);
+        c.idx_pages = buf;
+        break :blk buf;
+    };
+    var done: usize = 0;
+    var cur_off: u64 = offset;
+    while (done < out_buf.len) {
+        const page_off: u64 = cur_off & ~@as(u64, idx_page_size - 1);
+        const in_page = std.math.cast(usize, cur_off - page_off) orelse return error.Overflow;
+        const slot_idx = idxPageSlot(pack_index, page_off);
+        const tag = &c.idx_page_tags[slot_idx];
+        const page_slice = pages[slot_idx * idx_page_size ..][0..idx_page_size];
+        if (!tag.valid or tag.pack_index != pack_index or tag.page_offset != page_off) {
+            const got = try idx_file.readPositionalAll(io, page_slice, page_off);
+            tag.* = .{
+                .valid = true,
+                .pack_index = pack_index,
+                .page_offset = page_off,
+                .page_len = got,
+            };
+        }
+        if (in_page >= tag.page_len) return error.InvalidIndex;
+        const avail = tag.page_len - in_page;
+        const take = @min(out_buf.len - done, avail);
+        @memcpy(out_buf[done..][0..take], page_slice[in_page..][0..take]);
+        done += take;
+        cur_off += take;
+    }
+}
+
+fn entryOffsetInEntry(
+    cache: ?*Cache,
+    allocator: ?std.mem.Allocator,
+    io: std.Io,
+    pack_index: usize,
+    entry: *const Cache.Entry,
+    entry_index: usize,
+) !u64 {
+    if (entry.index) |index| {
+        return entryOffsetFromSlice(index, entry.layout, entry_index);
+    }
+    const pos = try std.math.add(u64, entry.layout.offset_start, try std.math.mul(u64, entry_index, 4));
+    if (pos > entry.idx_len - 40 or entry.idx_len - 40 - pos < 4) return error.InvalidIndex;
     var raw4: [4]u8 = undefined;
-    if (try file.readPositionalAll(io, &raw4, pos) != 4) return error.InvalidIndex;
+    try readIdxCached(cache, allocator, io, pack_index, entry, pos, &raw4);
     const value = std.mem.readInt(u32, &raw4, .big);
     if ((value & 0x80000000) == 0) return value;
     const large_index: u64 = value & 0x7fffffff;
-    const large_pos = try std.math.add(u64, layout.offsets_end, try std.math.mul(u64, large_index, 8));
-    if (large_pos > idx_len - 40 or idx_len - 40 - large_pos < 8) return error.InvalidIndex;
+    const large_pos = try std.math.add(u64, entry.layout.offsets_end, try std.math.mul(u64, large_index, 8));
+    if (large_pos > entry.idx_len - 40 or entry.idx_len - 40 - large_pos < 8) return error.InvalidIndex;
     var raw8: [8]u8 = undefined;
-    if (try file.readPositionalAll(io, &raw8, large_pos) != 8) return error.InvalidIndex;
+    try readIdxCached(cache, allocator, io, pack_index, entry, large_pos, &raw8);
     return std.mem.readInt(u64, &raw8, .big);
 }
 
@@ -262,7 +338,14 @@ pub fn indexOffset(index: []const u8, oid: objects.Oid) !?u64 {
     return lookupOffset(index, oid);
 }
 
-fn lookupOffsetInEntry(io: std.Io, entry: *const Cache.Entry, oid: objects.Oid) !?u64 {
+fn lookupOffsetInEntry(
+    cache: ?*Cache,
+    allocator: ?std.mem.Allocator,
+    io: std.Io,
+    pack_index: usize,
+    entry: *const Cache.Entry,
+    oid: objects.Oid,
+) !?u64 {
     const bucket: usize = oid[0];
     var low: usize = if (bucket == 0) 0 else entry.fanout[bucket - 1];
     var high: usize = entry.fanout[bucket];
@@ -280,41 +363,25 @@ fn lookupOffsetInEntry(io: std.Io, entry: *const Cache.Entry, oid: objects.Oid) 
         }
         return null;
     }
-    const idx_file = entry.idx_file orelse return error.InvalidIndex;
-    while (high - low > idx_search_buf_entries) {
+    while (low < high) {
         const mid = low + (high - low) / 2;
         const pos = try std.math.add(u64, entry.layout.names_start, try std.math.mul(u64, mid, 20));
         var cand: objects.Oid = undefined;
-        if (try idx_file.readPositionalAll(io, &cand, pos) != 20) return error.InvalidIndex;
+        try readIdxCached(cache, allocator, io, pack_index, entry, pos, &cand);
         switch (std.mem.order(u8, &cand, &oid)) {
             .lt => low = mid + 1,
             .gt => high = mid,
-            .eq => return try entryOffsetFromFile(io, idx_file, entry.idx_len, entry.layout, mid),
-        }
-    }
-    if (low < high) {
-        const count = high - low;
-        const byte_len = count * 20;
-        var buf: [idx_search_buf_entries * 20]u8 = undefined;
-        const base_pos = try std.math.add(u64, entry.layout.names_start, try std.math.mul(u64, low, 20));
-        const got = try idx_file.readPositionalAll(io, buf[0..byte_len], base_pos);
-        if (got != byte_len) return error.InvalidIndex;
-        var rel_low: usize = 0;
-        var rel_high: usize = count;
-        while (rel_low < rel_high) {
-            const rel_mid = rel_low + (rel_high - rel_low) / 2;
-            switch (std.mem.order(u8, buf[rel_mid * 20 ..][0..20], &oid)) {
-                .lt => rel_low = rel_mid + 1,
-                .gt => rel_high = rel_mid,
-                .eq => return try entryOffsetFromFile(io, idx_file, entry.idx_len, entry.layout, low + rel_mid),
-            }
+            .eq => return try entryOffsetInEntry(cache, allocator, io, pack_index, entry, mid),
         }
     }
     return null;
 }
 
 fn findPrefixInEntry(
+    cache: ?*Cache,
+    allocator: ?std.mem.Allocator,
     io: std.Io,
+    pack_index: usize,
     entry: *const Cache.Entry,
     bucket: usize,
     min_oid: objects.Oid,
@@ -349,37 +416,28 @@ fn findPrefixInEntry(
         }
         return;
     }
-    const idx_file = entry.idx_file orelse return error.InvalidIndex;
     while (low < high) {
         const mid = low + (high - low) / 2;
         const pos = try std.math.add(u64, entry.layout.names_start, try std.math.mul(u64, mid, 20));
         var cand: objects.Oid = undefined;
-        if (try idx_file.readPositionalAll(io, &cand, pos) != 20) return error.InvalidIndex;
+        try readIdxCached(cache, allocator, io, pack_index, entry, pos, &cand);
         if (std.mem.order(u8, &cand, &min_oid) == .lt) {
             low = mid + 1;
         } else {
             high = mid;
         }
     }
-    var cursor: usize = low;
-    while (cursor < bucket_high) {
-        const batch: usize = @min(bucket_high - cursor, idx_search_buf_entries);
-        const byte_len = batch * 20;
-        const pos = try std.math.add(u64, entry.layout.names_start, try std.math.mul(u64, cursor, 20));
-        var buf: [idx_search_buf_entries * 20]u8 = undefined;
-        const got = try idx_file.readPositionalAll(io, buf[0..byte_len], pos);
-        if (got != byte_len) return error.InvalidIndex;
-        for (0..batch) |j| {
-            const oid: objects.Oid = buf[j * 20 ..][0..20].*;
-            const hex = objects.formatOid(oid);
-            if (!std.ascii.eqlIgnoreCase(hex[0..prefix_hex.len], prefix_hex)) return;
-            if (found.*) |existing| {
-                if (!std.mem.eql(u8, &existing, &oid)) return error.AmbiguousObject;
-            } else {
-                found.* = oid;
-            }
+    for (low..bucket_high) |i| {
+        const pos = try std.math.add(u64, entry.layout.names_start, try std.math.mul(u64, i, 20));
+        var oid: objects.Oid = undefined;
+        try readIdxCached(cache, allocator, io, pack_index, entry, pos, &oid);
+        const hex = objects.formatOid(oid);
+        if (!std.ascii.eqlIgnoreCase(hex[0..prefix_hex.len], prefix_hex)) return;
+        if (found.*) |existing| {
+            if (!std.mem.eql(u8, &existing, &oid)) return error.AmbiguousObject;
+        } else {
+            found.* = oid;
         }
-        cursor += batch;
     }
 }
 
@@ -431,6 +489,8 @@ pub const Cache = struct {
     loaded: bool,
     obj_cache: [obj_cache_slots]ObjSlot,
     cached_bytes: usize,
+    idx_pages: ?[]u8,
+    idx_page_tags: [idx_page_slots]IdxPageTag,
     packed_refs: ?[]u8,
     packed_refs_loaded: bool,
 
@@ -439,6 +499,8 @@ pub const Cache = struct {
         .loaded = false,
         .obj_cache = @splat(.{}),
         .cached_bytes = 0,
+        .idx_pages = null,
+        .idx_page_tags = @splat(.{}),
         .packed_refs = null,
         .packed_refs_loaded = false,
     };
@@ -578,7 +640,7 @@ pub const Cache = struct {
     pub fn find(self: *Cache, allocator: std.mem.Allocator, io: std.Io, common: std.Io.Dir, oid: objects.Oid) !?FoundObject {
         try self.ensureLoaded(allocator, io, common);
         for (self.entries.items, 0..) |*entry, pack_index| {
-            const offset = try lookupOffsetInEntry(io, entry, oid) orelse continue;
+            const offset = try lookupOffsetInEntry(self, allocator, io, pack_index, entry, oid) orelse continue;
             return try decodeFromCachedPack(self, allocator, io, pack_index, offset, oid);
         }
         return null;
@@ -586,8 +648,8 @@ pub const Cache = struct {
 
     pub fn has(self: *Cache, allocator: std.mem.Allocator, io: std.Io, common: std.Io.Dir, oid: objects.Oid) !bool {
         try self.ensureLoaded(allocator, io, common);
-        for (self.entries.items) |*entry| {
-            if (try lookupOffsetInEntry(io, entry, oid) != null) return true;
+        for (self.entries.items, 0..) |*entry, pack_index| {
+            if (try lookupOffsetInEntry(self, allocator, io, pack_index, entry, oid) != null) return true;
         }
         return false;
     }
@@ -612,8 +674,8 @@ pub const Cache = struct {
         }
         const bucket: usize = min_oid[0];
         try self.ensureLoaded(allocator, io, common);
-        for (self.entries.items) |*entry| {
-            try findPrefixInEntry(io, entry, bucket, min_oid, prefix_hex, found);
+        for (self.entries.items, 0..) |*entry, pack_index| {
+            try findPrefixInEntry(self, allocator, io, pack_index, entry, bucket, min_oid, prefix_hex, found);
         }
     }
 
@@ -673,6 +735,11 @@ pub const Cache = struct {
             }
         }
         self.cached_bytes = 0;
+        if (self.idx_pages) |pages| {
+            allocator.free(pages);
+            self.idx_pages = null;
+        }
+        self.idx_page_tags = @splat(.{});
         for (self.entries.items) |entry| {
             if (entry.window) |win| allocator.free(win);
             entry.file.close(io);
@@ -793,15 +860,17 @@ pub fn find(allocator: std.mem.Allocator, io: std.Io, git: std.Io.Dir, oid: obje
             .file = opened.file,
             .pack_len = opened.pack_len,
         };
-        const offset = try lookupOffsetInEntry(io, &temp_entry, oid) orelse continue;
+        const offset = try lookupOffsetInEntry(null, null, io, 0, &temp_entry, oid) orelse continue;
         return try decodeFromFile(allocator, io, &temp_entry, offset);
     }
     return null;
 }
 
 fn tryReadPackEntryFromSlice(
+    cache: ?*Cache,
     allocator: std.mem.Allocator,
     io: std.Io,
+    pack_index: usize,
     slice: []const u8,
     entry: *const Cache.Entry,
     object_offset: u64,
@@ -847,7 +916,7 @@ fn tryReadPackEntryFromSlice(
         if (slice.len - pos < 20) return if (truncated_is_window_end) null else error.TruncatedPack;
         const base: objects.Oid = slice[pos..][0..20].*;
         pos += 20;
-        base_offset = try lookupOffsetInEntry(io, entry, base) orelse return error.MissingDeltaBase;
+        base_offset = try lookupOffsetInEntry(cache, allocator, io, pack_index, entry, base) orelse return error.MissingDeltaBase;
     }
     const payload = try allocator.alloc(u8, expected_size);
     errdefer allocator.free(payload);
@@ -869,8 +938,10 @@ fn tryReadPackEntryFromSlice(
 }
 
 fn readPackEntryFromFile(
+    cache: ?*Cache,
     allocator: std.mem.Allocator,
     io: std.Io,
+    pack_index: usize,
     entry: *const Cache.Entry,
     pack_end: u64,
     object_offset: u64,
@@ -926,7 +997,7 @@ fn readPackEntryFromFile(
             error.EndOfStream => return error.TruncatedPack,
             else => return err,
         };
-        base_offset = try lookupOffsetInEntry(io, entry, base) orelse return error.MissingDeltaBase;
+        base_offset = try lookupOffsetInEntry(cache, allocator, io, pack_index, entry, base) orelse return error.MissingDeltaBase;
     }
     var inflater = std.compress.flate.Decompress.init(&reader.interface, .zlib, &.{});
     const payload = try inflateExact(allocator, &inflater.reader, expected_size);
@@ -947,8 +1018,10 @@ fn packWindowBytes(pack_len: u64) usize {
 }
 
 fn readPackEntryWindowed(
+    cache: *Cache,
     allocator: std.mem.Allocator,
     io: std.Io,
+    pack_index: usize,
     entry: *Cache.Entry,
     pack_end: u64,
     object_offset: u64,
@@ -976,11 +1049,11 @@ fn readPackEntryWindowed(
         const clamped_end = @min(win_end, pack_end);
         const avail = std.math.cast(usize, clamped_end - object_offset) orelse return error.Overflow;
         const truncated_is_window_end = clamped_end < pack_end;
-        if (try tryReadPackEntryFromSlice(allocator, io, win[rel..][0..avail], entry, object_offset, truncated_is_window_end)) |decoded| {
+        if (try tryReadPackEntryFromSlice(cache, allocator, io, pack_index, win[rel..][0..avail], entry, object_offset, truncated_is_window_end)) |decoded| {
             return decoded;
         }
     }
-    return readPackEntryFromFile(allocator, io, entry, pack_end, object_offset);
+    return readPackEntryFromFile(cache, allocator, io, pack_index, entry, pack_end, object_offset);
 }
 
 fn decodeFromCachedPack(
@@ -1038,7 +1111,7 @@ fn decodeFromCachedPack(
                 };
             }
         }
-        const decoded = try readPackEntryWindowed(allocator, io, entry, pack_end, offset);
+        const decoded = try readPackEntryWindowed(cache, allocator, io, pack_index, entry, pack_end, offset);
         const Owned = struct { data: []u8 };
         var payload: Owned = .{ .data = decoded.payload };
         errdefer allocator.free(payload.data);
@@ -1097,7 +1170,7 @@ fn decodeFromFile(
     var total: usize = 0;
     for (0..max_delta_depth) |_| {
         if (offset < 12 or offset >= pack_end) return error.InvalidPack;
-        const decoded = try readPackEntryFromFile(allocator, io, entry, pack_end, offset);
+        const decoded = try readPackEntryFromFile(null, allocator, io, 0, entry, pack_end, offset);
         const Owned = struct { data: []u8 };
         var payload: Owned = .{ .data = decoded.payload };
         errdefer allocator.free(payload.data);
@@ -1212,12 +1285,21 @@ test "streamed seeked idx lookup, prefix search, collectOids, verifyAll, and 64-
         .pack_len = 0,
     };
 
-    // Lookup first, middle, and 64-bit large-offset last entry.
-    try std.testing.expectEqual(@as(?u64, offsets[0]), try lookupOffsetInEntry(io, &entry, oids[0]));
-    try std.testing.expectEqual(@as(?u64, offsets[225]), try lookupOffsetInEntry(io, &entry, oids[225]));
-    try std.testing.expectEqual(@as(?u64, 0x1_0000_1234), try lookupOffsetInEntry(io, &entry, oids[total_entries - 1]));
+    // Lookup first, middle, and 64-bit large-offset last entry (uncached and page-cached).
+    try std.testing.expectEqual(@as(?u64, offsets[0]), try lookupOffsetInEntry(null, null, io, 0, &entry, oids[0]));
+    try std.testing.expectEqual(@as(?u64, offsets[225]), try lookupOffsetInEntry(null, null, io, 0, &entry, oids[225]));
+    try std.testing.expectEqual(@as(?u64, 0x1_0000_1234), try lookupOffsetInEntry(null, null, io, 0, &entry, oids[total_entries - 1]));
     const missing: objects.Oid = @splat(0xab);
-    try std.testing.expectEqual(@as(?u64, null), try lookupOffsetInEntry(io, &entry, missing));
+    try std.testing.expectEqual(@as(?u64, null), try lookupOffsetInEntry(null, null, io, 0, &entry, missing));
+
+    var cache: Cache = .init;
+    defer cache.deinit(allocator, io);
+    try std.testing.expect(cache.idx_pages == null);
+    try std.testing.expectEqual(@as(?u64, offsets[0]), try lookupOffsetInEntry(&cache, allocator, io, 0, &entry, oids[0]));
+    try std.testing.expect(cache.idx_pages != null);
+    try std.testing.expectEqual(@as(?u64, offsets[225]), try lookupOffsetInEntry(&cache, allocator, io, 0, &entry, oids[225]));
+    try std.testing.expectEqual(@as(?u64, 0x1_0000_1234), try lookupOffsetInEntry(&cache, allocator, io, 0, &entry, oids[total_entries - 1]));
+    try std.testing.expectEqual(@as(?u64, null), try lookupOffsetInEntry(&cache, allocator, io, 0, &entry, missing));
 
     // Unique prefix lookup and ambiguous prefix rejection.
     var found: ?objects.Oid = null;
@@ -1227,7 +1309,7 @@ test "streamed seeked idx lookup, prefix search, collectOids, verifyAll, and 64-
     min_oid_last[0] = last_oid[0];
     min_oid_last[1] = last_oid[1];
     min_oid_last[2] = last_oid[2];
-    try findPrefixInEntry(io, &entry, 0xab, min_oid_last, hex_last[0..6], &found);
+    try findPrefixInEntry(&cache, allocator, io, 0, &entry, 0xab, min_oid_last, hex_last[0..6], &found);
     try std.testing.expectEqual(@as(?objects.Oid, last_oid), found);
 
     var ambig_found: ?objects.Oid = null;
@@ -1235,7 +1317,7 @@ test "streamed seeked idx lookup, prefix search, collectOids, verifyAll, and 64-
     min_ambig[0] = 0xab;
     try std.testing.expectError(
         error.AmbiguousObject,
-        findPrefixInEntry(io, &entry, 0xab, min_ambig, "ab00", &ambig_found),
+        findPrefixInEntry(&cache, allocator, io, 0, &entry, 0xab, min_ambig, "ab00", &ambig_found),
     );
 
     // Streaming checksum verification.

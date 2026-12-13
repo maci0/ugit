@@ -2,6 +2,7 @@
 //! Index/tree decoding and checked worktree access.
 const std = @import("std");
 const Repo = @import("Repo.zig");
+const diff = @import("diff.zig");
 const graph = @import("graph.zig");
 const objects = @import("objects.zig");
 
@@ -56,11 +57,33 @@ pub fn free(repo: Repo, entries: []Entry) void {
     repo.allocator.free(entries);
 }
 
-pub fn validPath(path: []const u8) bool {
-    if (!Repo.validPath(path)) return false;
-    var parts = std.mem.splitScalar(u8, path, '/');
-    while (parts.next()) |part| if (std.ascii.eqlIgnoreCase(part, ".git")) return false;
+fn validSegment(seg: []const u8) bool {
+    if (seg.len == 0) return false;
+    if (seg[0] == '.') {
+        if (seg.len == 1) return false;
+        if (seg.len == 2 and seg[1] == '.') return false;
+        if (seg.len == 4 and
+            (seg[1] | 0x20) == 'g' and
+            (seg[2] | 0x20) == 'i' and
+            (seg[3] | 0x20) == 't')
+        {
+            return false;
+        }
+    }
     return true;
+}
+
+pub fn validPath(path: []const u8) bool {
+    if (path.len == 0 or path.len > 4096 or path[0] == '/') return false;
+    var seg_start: usize = 0;
+    for (path, 0..) |b, i| {
+        if (b == 0 or b == '\\') return false;
+        if (b == '/') {
+            if (!validSegment(path[seg_start..i])) return false;
+            seg_start = i + 1;
+        }
+    }
+    return validSegment(path[seg_start..]);
 }
 
 /// Caller releases the returned entries with free.
@@ -235,7 +258,29 @@ pub fn index(repo: Repo) ![]Entry {
     return data.entries;
 }
 
+/// Verifies the trailing 20-byte SHA-1 checksum of `.git/index`.
+/// Returns cleanly when `.git/index` does not exist.
+pub fn verifyIndexChecksum(repo: Repo) !void {
+    const file = repo.git.openFile(repo.io, "index", .{}) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer file.close(repo.io);
+    var read_buf: [16384]u8 = undefined;
+    var file_reader = file.reader(repo.io, &read_buf);
+    const bytes = try file_reader.interface.allocRemaining(repo.allocator, .limited(Repo.max_file_bytes));
+    defer repo.allocator.free(bytes);
+
+    if (bytes.len < 32 or !std.mem.eql(u8, bytes[0..4], "DIRC")) return error.InvalidIndex;
+    const version = std.mem.readInt(u32, bytes[4..8], .big);
+    if (version != 2 and version != 3) return error.UnsupportedIndexVersion;
+    var digest: objects.Oid = undefined;
+    std.crypto.hash.Sha1.hash(bytes[0 .. bytes.len - 20], &digest, .{});
+    if (!std.mem.eql(u8, &digest, bytes[bytes.len - 20 ..])) return error.InvalidIndex;
+}
+
 /// Reads `.git/index` once and borrows every entry path directly from `backing`.
+/// Skips full-file SHA-1 verification for read-only callers (matching Git's read_index).
 /// Caller releases with `BorrowedIndex.deinit(repo.allocator)`.
 pub fn indexBorrowed(repo: Repo) !BorrowedIndex {
     const file = repo.git.openFile(repo.io, "index", .{}) catch |err| switch (err) {
@@ -257,9 +302,6 @@ pub fn indexBorrowed(repo: Repo) !BorrowedIndex {
     if (backing.len < 32 or !std.mem.eql(u8, backing[0..4], "DIRC")) return error.InvalidIndex;
     const version = std.mem.readInt(u32, backing[4..8], .big);
     if (version != 2 and version != 3) return error.UnsupportedIndexVersion;
-    var digest: objects.Oid = undefined;
-    std.crypto.hash.Sha1.hash(backing[0 .. backing.len - 20], &digest, .{});
-    if (!std.mem.eql(u8, &digest, backing[backing.len - 20 ..])) return error.InvalidIndex;
     const count = std.mem.readInt(u32, backing[8..12], .big);
     if (count > max_entries) return error.TooManyFiles;
 
@@ -325,6 +367,95 @@ pub fn indexBorrowed(repo: Repo) !BorrowedIndex {
         .backing = backing,
         .mtime_ns = stat.mtime.nanoseconds,
     };
+}
+
+fn writeIndexPath(out: *std.Io.Writer, path: []const u8, quote_path: bool) !void {
+    var quoted = false;
+    for (path) |byte| {
+        const high_byte = quote_path and byte >= 128;
+        if (byte < 32 or byte == 127 or high_byte or byte == '\\' or byte == '"') {
+            quoted = true;
+            break;
+        }
+    }
+    if (!quoted) return out.writeAll(path);
+    try out.writeByte('"');
+    for (path) |byte| switch (byte) {
+        '\\' => try out.writeAll("\\\\"),
+        '"' => try out.writeAll("\\\""),
+        7 => try out.writeAll("\\a"),
+        8 => try out.writeAll("\\b"),
+        9 => try out.writeAll("\\t"),
+        10 => try out.writeAll("\\n"),
+        11 => try out.writeAll("\\v"),
+        12 => try out.writeAll("\\f"),
+        13 => try out.writeAll("\\r"),
+        else => if (byte < 32 or byte == 127 or (quote_path and byte >= 128))
+            try out.print("\\{o:0>3}", .{byte})
+        else
+            try out.writeByte(byte),
+    };
+    try out.writeByte('"');
+}
+
+/// Streams tracked paths directly from `.git/index` without allocating an `[]Entry` slice.
+pub fn streamLsFiles(
+    repo: Repo,
+    pathspecs: *const diff.Pathspecs,
+    nul_terminated: bool,
+    quote_path: bool,
+    writer: *std.Io.Writer,
+) !void {
+    const file = repo.git.openFile(repo.io, "index", .{}) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer file.close(repo.io);
+    var read_buf: [16384]u8 = undefined;
+    var file_reader = file.reader(repo.io, &read_buf);
+    const bytes = try file_reader.interface.allocRemaining(repo.allocator, .limited(Repo.max_file_bytes));
+    defer repo.allocator.free(bytes);
+
+    if (bytes.len < 32 or !std.mem.eql(u8, bytes[0..4], "DIRC")) return error.InvalidIndex;
+    const version = std.mem.readInt(u32, bytes[4..8], .big);
+    if (version != 2 and version != 3) return error.UnsupportedIndexVersion;
+    const count = std.mem.readInt(u32, bytes[8..12], .big);
+    if (count > max_entries) return error.TooManyFiles;
+
+    const body_end = bytes.len - 20;
+    var offset: usize = 12;
+    for (0..count) |_| {
+        if (offset > body_end or body_end - offset < 63) return error.InvalidIndex;
+        const header = bytes[offset..][0..62];
+        const flags = std.mem.readInt(u16, header[60..62], .big);
+        const extra: usize = if ((flags & 0x4000) != 0) 2 else 0;
+        const name_start = offset + 62 + extra;
+        if (name_start >= body_end) return error.InvalidIndex;
+
+        const flag_len: usize = flags & 0x0fff;
+        const remaining = body_end - name_start;
+        const length = if (flag_len < 0x0fff) blk: {
+            if (flag_len >= remaining or bytes[name_start + flag_len] != 0) return error.InvalidIndex;
+            break :blk flag_len;
+        } else std.mem.findScalar(u8, bytes[name_start..body_end], 0) orelse return error.InvalidIndex;
+
+        if (length > 4096) return error.UnsafeTreePath;
+        const name = bytes[name_start..][0..length];
+        if (!validPath(name)) return error.UnsafeTreePath;
+
+        const entry_size = 62 + extra + length + 1;
+        offset += (entry_size + 7) & ~@as(usize, 7);
+
+        if (pathspecs.len > 0 and !try pathspecs.matches(name)) continue;
+        if (nul_terminated) {
+            try writer.writeAll(name);
+            try writer.writeByte(0);
+        } else {
+            try writeIndexPath(writer, name, quote_path);
+            try writer.writeByte('\n');
+        }
+    }
+    if (offset > body_end) return error.InvalidIndex;
 }
 
 /// Bounded-stack streaming tree iterator yielding leaf entries in canonical Git tree order
@@ -893,8 +1024,30 @@ pub fn install(repo: Repo, entry: Entry, data: []const u8) !void {
 }
 
 test "tree paths cannot target Git metadata or escape worktree" {
-    for ([_][]const u8{ ".git/config", "a/.GIT/hooks", "../file", "a//b", "/absolute" }) |path| try std.testing.expect(!validPath(path));
-    try std.testing.expect(validPath("src/main.zig"));
+    for ([_][]const u8{
+        "",
+        ".",
+        "..",
+        ".git",
+        ".git/config",
+        "a/.GIT/hooks",
+        "a/.Git",
+        "../file",
+        "a/./b",
+        "a/../b",
+        "a//b",
+        "a/",
+        "/absolute",
+        "a\\b",
+        "a\x00b",
+    }) |path| try std.testing.expect(!validPath(path));
+    for ([_][]const u8{
+        "src/main.zig",
+        ".gitignore",
+        "a/.gitmodules",
+        ".gita",
+        "a/..b",
+    }) |path| try std.testing.expect(validPath(path));
 }
 
 test "stat cache honors racy-git boundary and metadata match" {

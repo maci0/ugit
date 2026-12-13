@@ -538,6 +538,7 @@ const PendingLink = struct {
 
 fn fsck(repo: Repo) !void {
     try repo.verifyPacks();
+    try worktree.verifyIndexChecksum(repo);
     const head_ref = try repo.head();
     defer if (head_ref) |name| repo.allocator.free(name);
     const head_oid = repo.resolve("HEAD") catch |err| switch (err) {
@@ -1141,23 +1142,14 @@ fn lsFilesCommand(repo: Repo, args: []const []const u8, quote_path: bool, output
     if (!saw_dash_dash) pathspec_args = pathspec_buf[0..pathspec_len];
     const pathspecs = try diff.Pathspecs.parse(pathspec_args);
 
+    if (!others) {
+        try worktree.streamLsFiles(repo, &pathspecs, nul_terminated, quote_path, output);
+        return;
+    }
+
     const idx = try worktree.indexBorrowed(repo);
     defer idx.deinit(repo.allocator);
     ensureSorted(idx.entries);
-
-    if (!others) {
-        for (idx.entries) |entry| {
-            if (pathspecs.len > 0 and !try pathspecs.matches(entry.path)) continue;
-            if (nul_terminated) {
-                try output.writeAll(entry.path);
-                try output.writeByte(0);
-            } else {
-                try writePathOpts(output, entry.path, quote_path, false);
-                try output.writeByte('\n');
-            }
-        }
-        return;
-    }
 
     var matcher = try ignore.Matcher.init(repo);
     defer matcher.deinit();
