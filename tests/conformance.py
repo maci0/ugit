@@ -64,8 +64,9 @@ def main():
         git('worktree', 'add', '-b', 'linked', str(worktree_repo), 'main')
         assert checked([binary, '-C', worktree_repo, 'rev-parse', 'HEAD']) == git('rev-parse', 'HEAD')
         assert checked([binary, '-C', worktree_repo, 'rev-parse', '--git-dir']) == checked(['git', '-C', worktree_repo, 'rev-parse', '--git-dir'])
+        assert checked([binary, '-C', worktree_repo, 'rev-parse', '--git-common-dir']) == checked(['git', '-C', worktree_repo, 'rev-parse', '--git-common-dir'])
         assert checked([binary, '-C', worktree_repo, 'status', '--porcelain']) == b''
-        total = 3
+        total = 4
         def compare(*argv, returncode=0, sorted_lines=False):
             nonlocal total
             expected = run(['git', '-C', repo, *argv])
@@ -81,9 +82,18 @@ def main():
         compare('rev-parse', 'origin/main')
         compare('rev-parse', '--show-toplevel')
         compare('rev-parse', '--git-dir')
+        compare('rev-parse', '--git-common-dir')
         compare('rev-parse', '--is-inside-work-tree')
         compare('rev-parse', '--short', 'HEAD')
         compare('rev-parse', '--short=10', 'HEAD')
+        compare('rev-parse', '--verify', 'HEAD')
+        compare('rev-parse', '--verify', '--quiet', '--end-of-options', 'refs/heads/main')
+        compare('rev-parse', '--verify', '--quiet', '--end-of-options', 'refs/heads/nonexistent', returncode=1)
+        compare('symbolic-ref', 'HEAD')
+        compare('symbolic-ref', '-q', 'HEAD')
+        compare('check-ref-format', '--branch', 'feature/x')
+        compare('check-ref-format', '--branch', '-bad', returncode=128)
+        compare('check-ref-format', '--branch', 'a..b', returncode=128)
         compare('branch', '--list', '--no-color')
         compare('branch', '--no-color')
         compare('branch', '-a', '--no-color')
@@ -95,8 +105,15 @@ def main():
         compare('tag', '-l')
         compare('ls-files')
         compare('ls-files', '--', 'src')
+        compare('ls-tree', 'HEAD')
+        compare('ls-tree', '-r', 'HEAD')
+        compare('ls-tree', '--name-only', 'HEAD')
+        compare('ls-tree', '-r', '--name-only', 'HEAD')
+        compare('hash-object', 'tracked')
         compare('rev-list', '--tags', '--max-count=1')
         compare('remote')
+        compare('remote', '-v')
+        compare('remote', '--verbose')
         compare('remote', 'get-url', 'origin')
         compare('config', '--get', 'remote.origin.url')
         compare('config', '--get', 'missing.key', returncode=1)
@@ -105,13 +122,17 @@ def main():
         compare('cat-file', '-e', 'v1.1.0^{commit}')
         compare('rev-list', 'HEAD', '--count')
         compare('rev-list', 'other..HEAD', '--count')
+        compare('rev-list', '--left-right', '--count', 'other...HEAD')
+        compare('rev-list', '--count', '--left-right', 'HEAD...other')
         compare('merge-base', '--is-ancestor', 'other', 'HEAD')
         compare('merge-base', '--is-ancestor', 'HEAD', 'other', returncode=1)
+        compare('merge-base', 'other', 'HEAD')
         compare('cat-file', '-e', 'HEAD^{commit}')
         compare('describe', '--tags', '--always', '--long', '--dirty', '--abbrev=8')
         compare('describe', '--tags', 'other', '--always')
         compare('log', 'other..HEAD', f'--format={LOG_FORMAT}', '--max-count=100')
         compare('for-each-ref', '--count=100', '--sort=-creatordate', '--contains=other', '--merged=HEAD', f'--format={REF_FORMAT}', 'refs/tags')
+        compare('for-each-ref', '--count=100', '--sort=-creatordate', '--contains=HEAD~5', '--merged=HEAD', f'--format={REF_FORMAT}', 'refs/tags')
         compare('status', '--porcelain')
         (repo / 'tracked').write_text('dirty\n')
         compare('status', '--porcelain')
@@ -129,6 +150,9 @@ def main():
         compare('--no-pager', '-c', 'core.quotePath=false', 'status', '--short', '--branch', sorted_lines=True)
         compare('--no-pager', '-c', 'core.quotePath=false', 'status', '--short', '--branch', '--', sorted_lines=True)
         compare('--no-pager', '-c', 'core.quotePath=false', 'status', '--short', '--branch', '--', 'src')
+        compare('ls-files', '--others', '--exclude-standard')
+        compare('ls-files', '--others', '--exclude-standard', '-z')
+        compare('ls-files', '--others', '--exclude-standard', '--', 'new-dir')
         compare('cat-file', '-t', 'HEAD')
         compare('cat-file', '-t', 'v1.1.0')
         head_tree = git('rev-parse', 'HEAD^{tree}').strip().decode()
@@ -146,11 +170,18 @@ def main():
         compare('--no-pager', '-c', 'core.quotePath=false', 'log', '--oneline', '--no-color', '-n', '5')
         compare('--no-pager', '-c', 'core.quotePath=false', 'log', '--oneline', '--no-color', '-n', '5', '--')
         compare('--no-pager', '-c', 'core.quotePath=false', 'log', '--oneline', '--no-color', '-n', '5', 'HEAD~2', '--', 'tracked')
+        compare('--no-pager', '-c', 'core.quotePath=false', 'log', '--oneline', '--stat', '--no-color', '-n', '3')
+        compare('--no-pager', '-c', 'core.quotePath=false', 'log', '--oneline', '--name-only', '--no-color', '-n', '3')
+        compare('--no-pager', '-c', 'core.quotePath=false', 'log', '--oneline', '--name-status', '--no-color', '-n', '3')
         compare('--no-pager', '-c', 'core.quotePath=false', 'diff', '--no-color')
         compare('--no-pager', '-c', 'core.quotePath=false', 'diff', '--no-color', 'HEAD~1..HEAD')
         compare('diff', '--name-only', 'HEAD~1..HEAD')
+        compare('diff', '--name-only', '-z', 'HEAD~1..HEAD')
         compare('diff', '--name-status', 'HEAD~1..HEAD')
         compare('diff', '--stat', 'HEAD~1..HEAD')
+        compare('diff', '--shortstat', 'HEAD~1..HEAD')
+        compare('diff', '--quiet', returncode=1)
+        compare('diff', '--cached', '--quiet', returncode=0)
         compare('--no-pager', '-c', 'core.quotePath=false', 'show', '--no-color', '--stat', '--patch', '--pretty=tformat:%h %ad %s', '--date=iso-strict', initial.decode(), '--')
         compare('--no-pager', '-c', 'core.quotePath=false', 'blame', '-L', '1,5', 'HEAD', '--', 'tracked')
         compare('--no-pager', '-c', 'core.quotePath=false', 'blame', '-L', '1,1', '--', 'src/code.zig')
@@ -204,9 +235,13 @@ def main():
         ma_git('add', 'staged.txt', 'src/code.zig')
         compare_ma('diff', '--cached', '--no-color')
         compare_ma('diff', '--staged', '--stat')
+        compare_ma('diff', '--cached', '--shortstat')
+        compare_ma('diff', '--cached', '--quiet', returncode=1)
         compare_ma('diff', '--cached', '--name-only')
+        compare_ma('diff', '--cached', '--name-only', '-z')
         compare_ma('diff', '--cached', '--name-status')
         ma_git('reset', '--hard', 'HEAD')
+        compare_ma('diff', '--quiet', returncode=0)
         compare_ma('--no-pager', '-c', 'core.quotePath=false', 'blame', '-L', '1,5', '--', 'src/code.zig')
         ma_head = ma_git('rev-parse', 'HEAD')
         checked([binary, '-C', ma_repo, 'checkout', '-q', '-b', 'feature-test'])
@@ -216,7 +251,60 @@ def main():
         checked([binary, '-C', ma_repo, 'checkout', '-q', '-b', 'feature-root', 'HEAD~1'])
         assert checked([binary, '-C', ma_repo, 'rev-parse', '--abbrev-ref', 'HEAD']) == b'feature-root\n'
         assert checked([binary, '-C', ma_repo, 'rev-parse', 'HEAD']).strip().decode() == ma_root
-        total += 6
+        # Forked branch for triple-dot diff, merge-base, rev-list --left-right --count, switch, branch -d/-D/-m, tag, merge --ff-only, hash-object -w, update-ref
+        (ma_repo / 'fork.txt').write_text('fork branch file\n')
+        ma_git('add', 'fork.txt')
+        ma_git('commit', '-m', 'fork commit')
+        compare_ma('merge-base', 'main', 'feature-root')
+        compare_ma('rev-list', '--left-right', '--count', 'main...feature-root')
+        compare_ma('diff', '--no-color', 'main...feature-root')
+        compare_ma('diff', '--stat', 'main...feature-root')
+        checked([binary, '-C', ma_repo, 'switch', 'main'])
+        assert checked([binary, '-C', ma_repo, 'symbolic-ref', 'HEAD']) == b'refs/heads/main\n'
+        # Diverged merge --ff-only must fail
+        assert run([binary, '-C', ma_repo, 'merge', '--ff-only', 'feature-root']).returncode != 0
+        # Unmerged branch -d must fail, -D must succeed
+        assert run([binary, '-C', ma_repo, 'branch', '-d', 'feature-root']).returncode != 0
+        checked([binary, '-C', ma_repo, 'branch', '-D', 'feature-root'])
+        assert run([binary, '-C', ma_repo, 'rev-parse', '--verify', '--quiet', 'refs/heads/feature-root']).returncode == 1
+        # switch -c, branch -m, branch -d (merged), merge --ff-only (fast-forward)
+        checked([binary, '-C', ma_repo, 'switch', '-c', 'ff-branch', 'HEAD~1'])
+        assert checked([binary, '-C', ma_repo, 'rev-parse', 'HEAD']).strip().decode() == ma_root
+        checked([binary, '-C', ma_repo, 'merge', '--ff-only', 'main'])
+        assert checked([binary, '-C', ma_repo, 'rev-parse', 'HEAD']) == ma_head
+        checked([binary, '-C', ma_repo, 'branch', '-m', 'ff-renamed'])
+        assert checked([binary, '-C', ma_repo, 'rev-parse', '--abbrev-ref', 'HEAD']) == b'ff-renamed\n'
+        checked([binary, '-C', ma_repo, 'branch', '-m', 'feature-test', 'feature-renamed'])
+        checked([binary, '-C', ma_repo, 'switch', 'main'])
+        checked([binary, '-C', ma_repo, 'branch', '-d', 'ff-renamed'])
+        checked([binary, '-C', ma_repo, 'branch', '-d', 'feature-renamed'])
+        # Tags: lightweight, annotated, delete
+        checked([binary, '-C', ma_repo, 'tag', 'lw-tag', 'HEAD~1'])
+        assert checked(['git', '-C', ma_repo, 'rev-parse', 'lw-tag']).strip().decode() == ma_root
+        checked([binary, '-C', ma_repo, 'tag', '-a', 'ann-tag', '-m', 'annotated release'])
+        assert checked(['git', '-C', ma_repo, 'cat-file', '-t', 'ann-tag']) == b'tag\n'
+        checked(['git', '-C', ma_repo, 'fsck', '--full'])
+        checked([binary, '-C', ma_repo, 'tag', '-d', 'lw-tag'])
+        checked([binary, '-C', ma_repo, 'tag', '-d', 'ann-tag'])
+        # hash-object -w
+        (ma_repo / 'blob-test.txt').write_text('hash object write test\n')
+        written_oid = checked([binary, '-C', ma_repo, 'hash-object', '-w', 'blob-test.txt']).strip().decode()
+        assert checked(['git', '-C', ma_repo, 'cat-file', '-p', written_oid]) == b'hash object write test\n'
+        # update-ref: create, CAS update, CAS mismatch, delete
+        zero_oid = '0' * 40
+        checked([binary, '-C', ma_repo, 'update-ref', 'refs/heads/ur-test', ma_root, zero_oid])
+        assert checked(['git', '-C', ma_repo, 'rev-parse', 'refs/heads/ur-test']).strip().decode() == ma_root
+        assert run([binary, '-C', ma_repo, 'update-ref', 'refs/heads/ur-test', ma_head.strip().decode(), zero_oid]).returncode != 0
+        checked([binary, '-C', ma_repo, 'update-ref', 'refs/heads/ur-test', ma_head.strip().decode(), ma_root])
+        assert checked(['git', '-C', ma_repo, 'rev-parse', 'refs/heads/ur-test']) == ma_head
+        checked([binary, '-C', ma_repo, 'update-ref', '-d', 'refs/heads/ur-test', ma_head.strip().decode()])
+        assert run([binary, '-C', ma_repo, 'rev-parse', '--verify', '--quiet', 'refs/heads/ur-test']).returncode == 1
+        # Detached HEAD symbolic-ref -q returns 1
+        checked([binary, '-C', ma_repo, 'checkout', ma_root])
+        compare_ma('symbolic-ref', '-q', 'HEAD', returncode=1)
+        compare_ma('symbolic-ref', 'HEAD', returncode=128)
+        checked([binary, '-C', ma_repo, 'switch', 'main'])
+        total += 32
         checked([binary, '-C', repo, 'reset', '--hard', initial.decode()])
         compare('status', '--porcelain')
         compare('rev-parse', 'HEAD')
@@ -311,10 +399,11 @@ def main():
             assert checked(['git', '-C', destination, 'rev-parse', 'HEAD']) == original_head
             assert not (destination / '.git/index.lock').exists()
             assert run([binary, '-C', destination, 'fsck', '--full']).returncode != 0
-            for command in ['init', 'add', 'commit', 'push', 'merge', 'rebase']:
+            for command in ['init', 'add', 'commit', 'push', 'rebase']:
                 assert run([binary, command]).returncode != 0
-            assert run([binary, 'tag', 'v9.9.9']).returncode != 0
-            total += 20
+            assert run([binary, '-C', destination, 'merge', 'main']).returncode != 0
+            assert run([binary, '-C', destination, 'tag', '-f', 'v9.9.9']).returncode != 0
+            total += 21
         finally:
             server.shutdown()
             worker.join()

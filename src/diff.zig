@@ -865,6 +865,7 @@ fn collectTreeChanges(
 pub const DiffMode = enum {
     patch,
     stat,
+    shortstat,
     name_only,
     name_status,
 };
@@ -873,6 +874,8 @@ pub const DiffOptions = struct {
     cached: bool = false,
     mode: DiffMode = .patch,
     quote_path: bool = true,
+    quiet: bool = false,
+    nul_terminated: bool = false,
 };
 
 fn changeStatusChar(old_mode: ?u32, new_mode: ?u32) u8 {
@@ -951,7 +954,7 @@ fn diffEntriesAgainstWorktree(
     pathspecs: *const Pathspecs,
     opts: DiffOptions,
     writer: *std.Io.Writer,
-) !void {
+) !bool {
     var dir_cache = worktree.DirCache.init(repo);
     defer dir_cache.deinit();
 
@@ -964,6 +967,7 @@ fn diffEntriesAgainstWorktree(
     var max_changes: usize = 0;
     var total_ins: usize = 0;
     var total_del: usize = 0;
+    var has_changes = false;
 
     for (entries) |entry| {
         if (!try pathspecs.matches(entry.path)) continue;
@@ -976,21 +980,34 @@ fn diffEntriesAgainstWorktree(
         if (new_mode) |actual_mode| {
             if (actual_mode == entry.mode and std.mem.eql(u8, &new_oid, &entry.oid)) continue;
         }
+        has_changes = true;
+        if (opts.quiet) return true;
 
         switch (opts.mode) {
             .name_only => {
-                try writePath(writer, entry.path, opts.quote_path);
-                try writer.writeByte('\n');
+                if (opts.nul_terminated) {
+                    try writer.writeAll(entry.path);
+                    try writer.writeByte(0);
+                } else {
+                    try writePath(writer, entry.path, opts.quote_path);
+                    try writer.writeByte('\n');
+                }
                 continue;
             },
             .name_status => {
                 try writer.writeByte(changeStatusChar(entry.mode, new_mode));
-                try writer.writeByte('\t');
-                try writePath(writer, entry.path, opts.quote_path);
-                try writer.writeByte('\n');
+                if (opts.nul_terminated) {
+                    try writer.writeByte(0);
+                    try writer.writeAll(entry.path);
+                    try writer.writeByte(0);
+                } else {
+                    try writer.writeByte('\t');
+                    try writePath(writer, entry.path, opts.quote_path);
+                    try writer.writeByte('\n');
+                }
                 continue;
             },
-            .patch, .stat => {},
+            .patch, .stat, .shortstat => {},
         }
 
         const same_oid = new_mode != null and std.mem.eql(u8, &new_oid, &entry.oid);
@@ -1009,7 +1026,7 @@ fn diffEntriesAgainstWorktree(
             try repo.allocator.alloc(u8, 0);
         defer repo.allocator.free(new_data);
 
-        if (opts.mode == .stat) {
+        if (opts.mode == .stat or opts.mode == .shortstat) {
             try appendFileStat(
                 repo.allocator,
                 &stats,
@@ -1036,9 +1053,14 @@ fn diffEntriesAgainstWorktree(
         }
     }
 
-    if (opts.mode == .stat and stats.items.len > 0) {
-        try writeDiffStatEntries(stats.items, max_path_width, max_changes, total_ins, total_del, "", writer);
+    if (stats.items.len > 0) {
+        if (opts.mode == .stat) {
+            try writeDiffStatEntries(stats.items, max_path_width, max_changes, total_ins, total_del, "", writer);
+        } else if (opts.mode == .shortstat) {
+            try writeShortStatSummary(stats.items.len, total_ins, total_del, writer);
+        }
     }
+    return has_changes;
 }
 
 fn emitTreeChangesDiff(
@@ -1078,35 +1100,50 @@ fn emitTreeChanges(
     changes: []const TreeChange,
     opts: DiffOptions,
     writer: *std.Io.Writer,
-) !void {
+) !bool {
+    if (opts.quiet) return changes.len > 0;
     switch (opts.mode) {
         .patch => try emitTreeChangesDiff(repo, changes, opts.quote_path, writer),
-        .stat => try emitDiffStat(repo, changes, opts.quote_path, "", writer),
+        .stat => try emitDiffStat(repo, changes, opts.quote_path, "", false, writer),
+        .shortstat => try emitDiffStat(repo, changes, opts.quote_path, "", true, writer),
         .name_only => {
             for (changes) |ch| {
-                try writePath(writer, ch.path, opts.quote_path);
-                try writer.writeByte('\n');
+                if (opts.nul_terminated) {
+                    try writer.writeAll(ch.path);
+                    try writer.writeByte(0);
+                } else {
+                    try writePath(writer, ch.path, opts.quote_path);
+                    try writer.writeByte('\n');
+                }
             }
         },
         .name_status => {
             for (changes) |ch| {
                 try writer.writeByte(changeStatusChar(ch.old_mode, ch.new_mode));
-                try writer.writeByte('\t');
-                try writePath(writer, ch.path, opts.quote_path);
-                try writer.writeByte('\n');
+                if (opts.nul_terminated) {
+                    try writer.writeByte(0);
+                    try writer.writeAll(ch.path);
+                    try writer.writeByte(0);
+                } else {
+                    try writer.writeByte('\t');
+                    try writePath(writer, ch.path, opts.quote_path);
+                    try writer.writeByte('\n');
+                }
             }
         },
     }
+    return changes.len > 0;
 }
 
-/// Runs `git diff` for index-vs-worktree, `--cached`/`--staged`, `a..b`, or `<rev>`-vs-worktree.
+/// Runs `git diff` for index-vs-worktree, `--cached`/`--staged`, `a...b`, `a..b`, or `<rev>`-vs-worktree.
+/// Returns true iff at least one file differed.
 pub fn runDiff(
     repo: Repo,
     rev_arg: ?[]const u8,
     pathspecs: *const Pathspecs,
     opts: DiffOptions,
     writer: *std.Io.Writer,
-) !void {
+) !bool {
     if (opts.cached) {
         const left_tree = if (rev_arg) |rev| blk: {
             const rev_oid = try graph.resolveRev(repo, rev);
@@ -1137,6 +1174,22 @@ pub fn runDiff(
         defer worktree.free(repo, idx.entries);
         return diffEntriesAgainstWorktree(repo, idx.entries, idx.mtime_ns, pathspecs, opts, writer);
     };
+
+    if (std.mem.find(u8, rev, "...")) |dots| {
+        const left_spec = if (dots == 0) "HEAD" else rev[0..dots];
+        const right_spec = if (dots + 3 >= rev.len) "HEAD" else rev[dots + 3 ..];
+        const left_oid = try graph.resolveRev(repo, left_spec);
+        const right_oid = try graph.resolveRev(repo, right_spec);
+        const lca = try graph.mergeBase(repo, left_oid, right_oid) orelse return error.UnknownRef;
+        const left_tree = try worktree.tree(repo, lca);
+        defer worktree.free(repo, left_tree);
+        const right_tree = try worktree.tree(repo, right_oid);
+        defer worktree.free(repo, right_tree);
+
+        const changes = try collectTreeChanges(repo.allocator, left_tree, right_tree, pathspecs);
+        defer repo.allocator.free(changes);
+        return emitTreeChanges(repo, changes, opts, writer);
+    }
 
     if (std.mem.find(u8, rev, "..")) |dots| {
         const left_spec = if (dots == 0) "HEAD" else rev[0..dots];
@@ -1274,6 +1327,31 @@ const FileStatEntry = struct {
     deletions: usize,
 };
 
+fn writeShortStatSummary(
+    file_count: usize,
+    total_ins: usize,
+    total_del: usize,
+    writer: *std.Io.Writer,
+) !void {
+    try writer.print(" {d} {s} changed", .{
+        file_count,
+        if (file_count == 1) "file" else "files",
+    });
+    if (total_ins > 0) {
+        try writer.print(", {d} {s}(+)", .{
+            total_ins,
+            if (total_ins == 1) "insertion" else "insertions",
+        });
+    }
+    if (total_del > 0) {
+        try writer.print(", {d} {s}(-)", .{
+            total_del,
+            if (total_del == 1) "deletion" else "deletions",
+        });
+    }
+    try writer.writeByte('\n');
+}
+
 fn writeDiffStatEntries(
     stats: []const FileStatEntry,
     max_path_width: usize,
@@ -1322,23 +1400,7 @@ fn writeDiffStatEntries(
         }
     }
 
-    try writer.print(" {d} {s} changed", .{
-        stats.len,
-        if (stats.len == 1) "file" else "files",
-    });
-    if (total_ins > 0) {
-        try writer.print(", {d} {s}(+)", .{
-            total_ins,
-            if (total_ins == 1) "insertion" else "insertions",
-        });
-    }
-    if (total_del > 0) {
-        try writer.print(", {d} {s}(-)", .{
-            total_del,
-            if (total_del == 1) "deletion" else "deletions",
-        });
-    }
-    try writer.writeByte('\n');
+    try writeShortStatSummary(stats.len, total_ins, total_del, writer);
 }
 
 fn emitDiffStat(
@@ -1346,6 +1408,7 @@ fn emitDiffStat(
     changes: []const TreeChange,
     quote_path: bool,
     separator: []const u8,
+    shortstat: bool,
     writer: *std.Io.Writer,
 ) !void {
     if (changes.len == 0) return;
@@ -1390,7 +1453,11 @@ fn emitDiffStat(
         );
     }
 
-    try writeDiffStatEntries(stats.items, max_path_width, max_changes, total_ins, total_del, separator, writer);
+    if (shortstat) {
+        try writeShortStatSummary(stats.items.len, total_ins, total_del, writer);
+    } else {
+        try writeDiffStatEntries(stats.items, max_path_width, max_changes, total_ins, total_del, separator, writer);
+    }
 }
 
 /// Runs `git show` for a commit or `<rev>:<path>` blob.
@@ -1457,7 +1524,7 @@ pub fn runShow(
 
     if (opts.stat) {
         const sep = if (opts.pretty_tformat_short_iso and opts.patch) "---\n" else "\n";
-        try emitDiffStat(repo, changes, opts.quote_path, sep, writer);
+        try emitDiffStat(repo, changes, opts.quote_path, sep, false, writer);
     }
     if (opts.patch and changes.len > 0) {
         try writer.writeByte('\n');
@@ -1802,11 +1869,59 @@ pub fn commitTouchesPathspecs(repo: Repo, commit_oid: objects.Oid, pathspecs: *c
     return false;
 }
 
+pub const LogDiffMode = enum {
+    none,
+    stat,
+    name_only,
+    name_status,
+};
+
+/// Emits a per-commit diff summary (diffstat, name-only, or name-status) comparing
+/// `commit_oid`'s first parent tree (or an empty tree for a root commit) to its tree.
+pub fn writeCommitDiff(
+    repo: Repo,
+    commit_oid: objects.Oid,
+    mode: LogDiffMode,
+    pathspecs: *const Pathspecs,
+    quote_path: bool,
+    writer: *std.Io.Writer,
+) !void {
+    const diff_mode: DiffMode = switch (mode) {
+        .none => return,
+        .stat => .stat,
+        .name_only => .name_only,
+        .name_status => .name_status,
+    };
+
+    const peeled = try graph.peelObject(repo, commit_oid);
+    defer repo.allocator.free(peeled.object.data);
+    var header: graph.CommitHeader = undefined;
+    try graph.parseCommitHeader(peeled.object.data, &header);
+
+    const commit_tree = try worktree.tree(repo, peeled.oid);
+    defer worktree.free(repo, commit_tree);
+    const parent_tree = if (header.parent_count > 0)
+        try worktree.tree(repo, header.parents[0])
+    else
+        try repo.allocator.alloc(worktree.Entry, 0);
+    defer worktree.free(repo, parent_tree);
+
+    const changes = try collectTreeChanges(repo.allocator, parent_tree, commit_tree, pathspecs);
+    defer repo.allocator.free(changes);
+    if (changes.len == 0) return;
+
+    _ = try emitTreeChanges(repo, changes, .{
+        .mode = diff_mode,
+        .quote_path = quote_path,
+    }, writer);
+}
+
 test "Pathspecs supports positive, exclude, icase, and glob semantics" {
     _ = &runDiff;
     _ = &runShow;
     _ = &runBlame;
     _ = &commitTouchesPathspecs;
+    _ = &writeCommitDiff;
 
     const specs = try Pathspecs.parse(&.{
         ":(exclude,icase)*.pem",

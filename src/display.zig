@@ -218,9 +218,10 @@ fn writeCommitOneline(out: *std.Io.Writer, oid: objects.Oid, data: []const u8) !
     try out.writeByte('\n');
 }
 
-pub fn log(repo: Repo, args: []const []const u8, out: *std.Io.Writer) !void {
+pub fn log(repo: Repo, args: []const []const u8, quote_path: bool, out: *std.Io.Writer) !void {
     var expression: []const u8 = "";
     var oneline = false;
+    var log_diff_mode: diff.LogDiffMode = .none;
     var has_limit = false;
     var limit: usize = 100;
     var pathspec_args: []const []const u8 = &.{};
@@ -235,6 +236,12 @@ pub fn log(repo: Repo, args: []const []const u8, out: *std.Io.Writer) !void {
             expression = arg;
         } else if (std.mem.eql(u8, arg, "--oneline")) {
             oneline = true;
+        } else if (std.mem.eql(u8, arg, "--stat")) {
+            log_diff_mode = .stat;
+        } else if (std.mem.eql(u8, arg, "--name-only")) {
+            log_diff_mode = .name_only;
+        } else if (std.mem.eql(u8, arg, "--name-status")) {
+            log_diff_mode = .name_status;
         } else if (std.mem.eql(u8, arg, "--no-color")) {
             continue;
         } else if (std.mem.eql(u8, arg, "-n")) {
@@ -251,8 +258,9 @@ pub fn log(repo: Repo, args: []const []const u8, out: *std.Io.Writer) !void {
             has_limit = true;
         }
     }
-    if (oneline and !has_limit) limit = graph.max_commits;
-    if (oneline and expression.len == 0) expression = "HEAD";
+    const summary_mode = oneline or log_diff_mode != .none;
+    if (summary_mode and !has_limit) limit = graph.max_commits;
+    if (summary_mode and expression.len == 0) expression = "HEAD";
     const pathspecs = try diff.Pathspecs.parse(pathspec_args);
 
     var base_peeled_oid: ?objects.Oid = null;
@@ -267,7 +275,7 @@ pub fn log(repo: Repo, args: []const []const u8, out: *std.Io.Writer) !void {
         const base_peeled = try graph.peelObject(repo, base_raw);
         base_peeled_oid = base_peeled.oid;
         base_data = base_peeled.object.data;
-    } else if (!oneline) {
+    } else if (!summary_mode) {
         return error.InvalidArguments;
     }
 
@@ -417,8 +425,11 @@ pub fn log(repo: Repo, args: []const []const u8, out: *std.Io.Writer) !void {
             else
                 try diff.commitTouchesPathspecs(repo, nodes.items[idx].oid, &pathspecs);
             if (should_emit) {
-                if (oneline) {
+                if (summary_mode) {
                     try writeCommitOneline(out, nodes.items[idx].oid, commit_data);
+                    if (log_diff_mode != .none) {
+                        try diff.writeCommitDiff(repo, nodes.items[idx].oid, log_diff_mode, &pathspecs, quote_path, out);
+                    }
                 } else {
                     try writeCommitLog(out, nodes.items[idx].oid, commit_data);
                 }
@@ -480,8 +491,8 @@ pub fn tags(repo: Repo, args: []const []const u8, out: *std.Io.Writer) !void {
     }
     if (count == 0) count = Repo.max_refs;
     if (count > Repo.max_refs) return error.TooManyRefs;
-    const start = try graph.peel(repo, try repo.resolve(contains));
-    const tip = try repo.resolve(merged);
+    const start = try graph.peel(repo, try graph.resolveRev(repo, contains));
+    const tip = try graph.resolveRev(repo, merged);
     var cg = try graph.CommitGraph.build(repo, tip);
     defer cg.deinit(repo.allocator);
     const descendants = try cg.descendantsOf(repo.allocator, start);

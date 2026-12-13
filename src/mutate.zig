@@ -7,6 +7,7 @@ const graph = @import("graph.zig");
 const objects = @import("objects.zig");
 const worktree = @import("worktree.zig");
 const ignore = @import("ignore.zig");
+const config = @import("config.zig");
 
 fn oidEqual(a: objects.Oid, b: objects.Oid) bool {
     return std.mem.eql(u8, &a, &b);
@@ -304,6 +305,136 @@ pub fn checkoutNewBranch(repo: Repo, new_branch: []const u8, start_ref: ?[]const
     try headLog(repo, previous_oid, target_oid, message);
 }
 
+pub fn deleteBranch(repo: Repo, name: []const u8, force: bool) !void {
+    var ref_buf: [4096]u8 = undefined;
+    const ref_path = std.mem.print(&ref_buf, "refs/heads/{s}", .{name}) catch return error.InvalidRef;
+    if (!Repo.validRef(ref_path)) return error.InvalidRef;
+
+    const current_head = try repo.head();
+    defer if (current_head) |h| repo.allocator.free(h);
+    if (current_head) |h| {
+        if (std.mem.eql(u8, h, ref_path)) return error.InvalidRef;
+    }
+
+    const branch_oid = try repo.resolve(ref_path);
+    if (!force) {
+        const head_oid = try repo.resolve("HEAD");
+        if (!try graph.contains(repo, branch_oid, head_oid)) return error.UnmergedBranch;
+    }
+    try repo.deleteRef(ref_path);
+}
+
+pub fn renameBranch(repo: Repo, old_name: ?[]const u8, new_name: []const u8) !void {
+    const current_head = try repo.head();
+    defer if (current_head) |h| repo.allocator.free(h);
+
+    var old_buf: [4096]u8 = undefined;
+    const old_ref: []const u8 = if (old_name) |name|
+        std.mem.print(&old_buf, "refs/heads/{s}", .{name}) catch return error.InvalidRef
+    else
+        current_head orelse return error.DetachedHead;
+    if (!Repo.validRef(old_ref)) return error.InvalidRef;
+
+    var new_buf: [4096]u8 = undefined;
+    const new_ref = std.mem.print(&new_buf, "refs/heads/{s}", .{new_name}) catch return error.InvalidRef;
+    if (!Repo.validRef(new_ref)) return error.InvalidRef;
+
+    const oid = try repo.resolve(old_ref);
+    if (std.mem.eql(u8, old_ref, new_ref)) return;
+
+    if (repo.resolve(new_ref)) |_| {
+        return error.RefAlreadyExists;
+    } else |err| switch (err) {
+        error.UnknownRef => {},
+        else => return err,
+    }
+
+    var oid_buf: [41]u8 = undefined;
+    try repo.write(new_ref, try std.mem.print(&oid_buf, "{s}\n", .{objects.formatOid(oid)}));
+    if (current_head) |h| {
+        if (std.mem.eql(u8, h, old_ref)) {
+            var head_buf: [4104]u8 = undefined;
+            const head_line = std.mem.print(&head_buf, "ref: {s}\n", .{new_ref}) catch return error.InvalidRef;
+            try repo.write("HEAD", head_line);
+        }
+    }
+    try repo.deleteRef(old_ref);
+}
+
+pub fn createTag(repo: Repo, name: []const u8, target_rev: ?[]const u8, annotated: bool, message: ?[]const u8) !void {
+    var ref_buf: [4096]u8 = undefined;
+    const ref_path = std.mem.print(&ref_buf, "refs/tags/{s}", .{name}) catch return error.InvalidRef;
+    if (!Repo.validRef(ref_path)) return error.InvalidRef;
+
+    if (repo.resolve(ref_path)) |_| {
+        return error.RefAlreadyExists;
+    } else |err| switch (err) {
+        error.UnknownRef => {},
+        else => return err,
+    }
+
+    const target_oid = try graph.resolveRev(repo, target_rev orelse "HEAD");
+    if (!annotated) {
+        var oid_buf: [41]u8 = undefined;
+        try repo.write(ref_path, try std.mem.print(&oid_buf, "{s}\n", .{objects.formatOid(target_oid)}));
+        return;
+    }
+
+    const target_obj = try repo.object(target_oid);
+    defer repo.allocator.free(target_obj.data);
+
+    const config_bytes = repo.read("config") catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    defer if (config_bytes) |bytes| repo.allocator.free(bytes);
+
+    const user_name = if (config_bytes) |bytes|
+        (config.value(bytes, "user", "name") orelse "ugit")
+    else
+        "ugit";
+    const user_email = if (config_bytes) |bytes|
+        (config.value(bytes, "user", "email") orelse "ugit@localhost")
+    else
+        "ugit@localhost";
+
+    const timestamp = std.Io.Timestamp.now(repo.io, .real).toSeconds();
+    const msg = message orelse "";
+
+    var tag_out: std.Io.Writer.Allocating = .init(repo.allocator);
+    defer tag_out.deinit();
+    try tag_out.writer.print(
+        "object {s}\ntype {s}\ntag {s}\ntagger {s} <{s}> {d} +0000\n\n{s}",
+        .{ objects.formatOid(target_oid), @tagName(target_obj.kind), name, user_name, user_email, timestamp, msg },
+    );
+    if (msg.len > 0 and msg[msg.len - 1] != '\n') {
+        try tag_out.writer.writeByte('\n');
+    }
+
+    const tag_oid = try repo.storeObject(.tag, tag_out.written());
+    var oid_buf: [41]u8 = undefined;
+    try repo.write(ref_path, try std.mem.print(&oid_buf, "{s}\n", .{objects.formatOid(tag_oid)}));
+}
+
+pub fn deleteTag(repo: Repo, name: []const u8) !void {
+    var ref_buf: [4096]u8 = undefined;
+    const ref_path = std.mem.print(&ref_buf, "refs/tags/{s}", .{name}) catch return error.InvalidRef;
+    if (!Repo.validRef(ref_path)) return error.InvalidRef;
+    _ = try repo.resolve(ref_path);
+    try repo.deleteRef(ref_path);
+}
+
+pub fn mergeFastForward(repo: Repo, target_rev: []const u8) !void {
+    const target_oid = try graph.resolveRev(repo, target_rev);
+    const head_oid = try repo.resolve("HEAD");
+    const target_commit = try graph.peel(repo, target_oid);
+    const head_commit = try graph.peel(repo, head_oid);
+
+    if (try graph.contains(repo, target_commit, head_commit)) return;
+    if (!try graph.contains(repo, head_commit, target_commit)) return error.NonFastForward;
+    try reset(repo, target_commit, false, true);
+}
+
 pub fn restore(repo: Repo) !void {
     const idx = try worktree.indexWithMeta(repo);
     defer worktree.free(repo, idx.entries);
@@ -417,4 +548,94 @@ fn headLog(repo: Repo, previous: objects.Oid, current: objects.Oid, message: []c
     try output.writer.print("{s} {s} ugit <ugit@localhost> {d} +0000\t{s}\n", .{ objects.formatOid(previous), objects.formatOid(current), timestamp, message });
     if (output.written().len > Repo.max_file_bytes) return error.ReflogTooLarge;
     try repo.write("logs/HEAD", output.written());
+}
+
+test "branch delete/rename, tag create/delete, and mergeFastForward compile and operate cleanly" {
+    const pack = @import("pack.zig");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, ".git", .default_dir);
+
+    const dir = try tmp.dir.openDir(io, ".", .{ .iterate = true });
+    defer dir.close(io);
+    const git = try dir.openDir(io, ".git", .{ .iterate = true });
+    defer git.close(io);
+    const common = try git.openDir(io, ".", .{ .iterate = true });
+    defer common.close(io);
+    const packs = try allocator.create(pack.Cache);
+    packs.* = .init;
+    defer {
+        packs.deinit(allocator, io);
+        allocator.destroy(packs);
+    }
+
+    const repo: Repo = .{
+        .allocator = allocator,
+        .io = io,
+        .dir = dir,
+        .git = git,
+        .common = common,
+        .packs = packs,
+    };
+
+    const empty_tree = try repo.storeObject(.tree, "");
+    var c1_buf: [256]u8 = undefined;
+    const c1_data = try std.mem.print(
+        &c1_buf,
+        "tree {s}\nauthor T <t@e> 100 +0000\ncommitter T <t@e> 100 +0000\n\nc1\n",
+        .{objects.formatOid(empty_tree)},
+    );
+    const c1 = try repo.storeObject(.commit, c1_data);
+
+    var c2_buf: [320]u8 = undefined;
+    const c2_data = try std.mem.print(
+        &c2_buf,
+        "tree {s}\nparent {s}\nauthor T <t@e> 200 +0000\ncommitter T <t@e> 200 +0000\n\nc2\n",
+        .{ objects.formatOid(empty_tree), objects.formatOid(c1) },
+    );
+    const c2 = try repo.storeObject(.commit, c2_data);
+
+    var oid_buf: [41]u8 = undefined;
+    try repo.write("refs/heads/main", try std.mem.print(&oid_buf, "{s}\n", .{objects.formatOid(c1)}));
+    try repo.write("refs/heads/feat", try std.mem.print(&oid_buf, "{s}\n", .{objects.formatOid(c2)}));
+    try repo.write("HEAD", "ref: refs/heads/main\n");
+    try repo.write("config", "[user]\n\tname = Alice\n\temail = alice@example.invalid\n");
+
+    // Unmerged branch delete fails without force.
+    try std.testing.expectError(error.UnmergedBranch, deleteBranch(repo, "feat", false));
+    // Current branch delete fails even with force.
+    try std.testing.expectError(error.InvalidRef, deleteBranch(repo, "main", true));
+
+    // Rename current branch and rename back.
+    try renameBranch(repo, null, "trunk");
+    const head_after = try repo.head();
+    defer if (head_after) |h| allocator.free(h);
+    try std.testing.expectEqualStrings("refs/heads/trunk", head_after.?);
+    try renameBranch(repo, "trunk", "main");
+
+    // Lightweight and annotated tags.
+    try createTag(repo, "v1.0", null, false, null);
+    try std.testing.expectEqual(c1, try repo.resolve("refs/tags/v1.0"));
+    try std.testing.expectError(error.RefAlreadyExists, createTag(repo, "v1.0", null, false, null));
+    try deleteTag(repo, "v1.0");
+    try std.testing.expectError(error.UnknownRef, repo.resolve("refs/tags/v1.0"));
+
+    try createTag(repo, "v1.0-ann", "feat", true, "release 1.0");
+    const tag_oid = try repo.resolve("refs/tags/v1.0-ann");
+    const tag_obj = try repo.object(tag_oid);
+    defer allocator.free(tag_obj.data);
+    try std.testing.expectEqual(objects.Kind.tag, tag_obj.kind);
+    try std.testing.expect(std.mem.find(u8, tag_obj.data, "tagger Alice <alice@example.invalid> ") != null);
+    try std.testing.expect(std.mem.endsWith(u8, tag_obj.data, "\n\nrelease 1.0\n"));
+    try std.testing.expectEqual(c2, try graph.peel(repo, tag_oid));
+    try deleteTag(repo, "v1.0-ann");
+
+    // Fast-forward merge main -> feat, then safe delete of merged branch feat.
+    try mergeFastForward(repo, "feat");
+    try std.testing.expectEqual(c2, try repo.resolve("HEAD"));
+    try deleteBranch(repo, "feat", false);
+    try std.testing.expectError(error.UnknownRef, repo.resolve("refs/heads/feat"));
 }

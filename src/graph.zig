@@ -303,7 +303,7 @@ const WalkNode = struct {
     needs_repaint: bool,
 };
 
-fn heapPush(allocator: std.mem.Allocator, heap: *std.ArrayList(u32), nodes: []const WalkNode, index: u32) !void {
+fn heapPush(comptime NodeType: type, allocator: std.mem.Allocator, heap: *std.ArrayList(u32), nodes: []const NodeType, index: u32) !void {
     try heap.append(allocator, index);
     var i = heap.items.len - 1;
     while (i > 0) {
@@ -314,7 +314,7 @@ fn heapPush(allocator: std.mem.Allocator, heap: *std.ArrayList(u32), nodes: []co
     }
 }
 
-fn heapPop(heap: *std.ArrayList(u32), nodes: []const WalkNode) ?u32 {
+fn heapPop(comptime NodeType: type, heap: *std.ArrayList(u32), nodes: []const NodeType) ?u32 {
     if (heap.items.len == 0) return null;
     const top = heap.items[0];
     const last = heap.pop() orelse return top;
@@ -372,7 +372,7 @@ pub fn aheadBehind(repo: Repo, left: Oid, right: Oid) !AheadBehind {
         .needs_repaint = false,
     });
     try oid_to_idx.put(repo.allocator, left_peeled.oid, 0);
-    try heapPush(repo.allocator, &heap, nodes.items, 0);
+    try heapPush(WalkNode, repo.allocator, &heap, nodes.items, 0);
 
     try parseCommitHeader(right_peeled.object.data, &header);
     const right_parent_start = edges.items.len;
@@ -388,7 +388,7 @@ pub fn aheadBehind(repo: Repo, left: Oid, right: Oid) !AheadBehind {
         .needs_repaint = false,
     });
     try oid_to_idx.put(repo.allocator, right_peeled.oid, 1);
-    try heapPush(repo.allocator, &heap, nodes.items, 1);
+    try heapPush(WalkNode, repo.allocator, &heap, nodes.items, 1);
 
     var non_common_in_heap: usize = 2;
     var repaint_in_heap: usize = 0;
@@ -398,7 +398,7 @@ pub fn aheadBehind(repo: Repo, left: Oid, right: Oid) !AheadBehind {
     while (non_common_in_heap > 0 or repaint_in_heap > 0) {
         if (pops >= max_pops) return error.TooManyCommits;
         pops += 1;
-        const idx = heapPop(&heap, nodes.items) orelse break;
+        const idx = heapPop(WalkNode, &heap, nodes.items) orelse break;
         const color = nodes.items[idx].color;
         const parent_start = nodes.items[idx].parent_start;
         const parent_count: usize = nodes.items[idx].parent_count;
@@ -429,7 +429,7 @@ pub fn aheadBehind(repo: Repo, left: Oid, right: Oid) !AheadBehind {
                             nodes.items[p_idx].in_heap = true;
                             nodes.items[p_idx].needs_repaint = true;
                             repaint_in_heap += 1;
-                            try heapPush(repo.allocator, &heap, nodes.items, p_idx);
+                            try heapPush(WalkNode, repo.allocator, &heap, nodes.items, p_idx);
                         }
                     }
                 }
@@ -454,7 +454,7 @@ pub fn aheadBehind(repo: Repo, left: Oid, right: Oid) !AheadBehind {
                     .needs_repaint = false,
                 });
                 try oid_to_idx.put(repo.allocator, parent_oid, new_idx);
-                try heapPush(repo.allocator, &heap, nodes.items, new_idx);
+                try heapPush(WalkNode, repo.allocator, &heap, nodes.items, new_idx);
                 if (color != 3) non_common_in_heap += 1;
             }
         }
@@ -466,6 +466,196 @@ pub fn aheadBehind(repo: Repo, left: Oid, right: Oid) !AheadBehind {
         if (node.color == 1) ahead += 1 else if (node.color == 2) behind += 1;
     }
     return .{ .ahead = ahead, .behind = behind };
+}
+
+const MergeBaseNode = struct {
+    oid: Oid,
+    time: i64,
+    parent_start: usize,
+    parent_count: u8,
+    flags: u3,
+    in_heap: bool,
+    expanded: bool,
+    needs_repaint: bool,
+};
+
+const MergeBaseCandidate = struct {
+    oid: Oid,
+    time: i64,
+};
+
+fn candidateNewer(_: void, a: MergeBaseCandidate, b: MergeBaseCandidate) bool {
+    if (a.time != b.time) return a.time > b.time;
+    return std.mem.order(u8, &a.oid, &b.oid) == .lt;
+}
+
+/// Computes the best (lowest) common ancestor of `left_input` and `right_input`,
+/// picking the newest `committer_time` on ties, or `null` if their histories are disjoint.
+pub fn mergeBase(repo: Repo, left_input: Oid, right_input: Oid) !?Oid {
+    const left_peeled = try peelObject(repo, left_input);
+    defer repo.allocator.free(left_peeled.object.data);
+    const right_peeled = try peelObject(repo, right_input);
+    defer repo.allocator.free(right_peeled.object.data);
+
+    if (std.mem.eql(u8, &left_peeled.oid, &right_peeled.oid)) {
+        return left_peeled.oid;
+    }
+
+    const flag_left: u3 = 1;
+    const flag_right: u3 = 2;
+    const flag_both: u3 = 3;
+    const flag_stale: u3 = 4;
+
+    var oid_to_idx: std.AutoHashMapUnmanaged(Oid, u32) = .empty;
+    defer oid_to_idx.deinit(repo.allocator);
+    var nodes: std.ArrayList(MergeBaseNode) = .empty;
+    defer nodes.deinit(repo.allocator);
+    var edges: std.ArrayList(Oid) = .empty;
+    defer edges.deinit(repo.allocator);
+    var heap: std.ArrayList(u32) = .empty;
+    defer heap.deinit(repo.allocator);
+
+    var header: CommitHeader = undefined;
+
+    try parseCommitHeader(left_peeled.object.data, &header);
+    const left_parent_start = edges.items.len;
+    try edges.appendSlice(repo.allocator, header.parents[0..header.parent_count]);
+    const left_parent_count = std.math.cast(u8, header.parent_count) orelse return error.TooManyParents;
+    try nodes.append(repo.allocator, .{
+        .oid = left_peeled.oid,
+        .time = header.committer_time,
+        .parent_start = left_parent_start,
+        .parent_count = left_parent_count,
+        .flags = flag_left,
+        .in_heap = true,
+        .expanded = false,
+        .needs_repaint = false,
+    });
+    try oid_to_idx.put(repo.allocator, left_peeled.oid, 0);
+    try heapPush(MergeBaseNode, repo.allocator, &heap, nodes.items, 0);
+
+    try parseCommitHeader(right_peeled.object.data, &header);
+    const right_parent_start = edges.items.len;
+    try edges.appendSlice(repo.allocator, header.parents[0..header.parent_count]);
+    const right_parent_count = std.math.cast(u8, header.parent_count) orelse return error.TooManyParents;
+    try nodes.append(repo.allocator, .{
+        .oid = right_peeled.oid,
+        .time = header.committer_time,
+        .parent_start = right_parent_start,
+        .parent_count = right_parent_count,
+        .flags = flag_right,
+        .in_heap = true,
+        .expanded = false,
+        .needs_repaint = false,
+    });
+    try oid_to_idx.put(repo.allocator, right_peeled.oid, 1);
+    try heapPush(MergeBaseNode, repo.allocator, &heap, nodes.items, 1);
+
+    var active_in_heap: usize = 2;
+    var repaint_in_heap: usize = 0;
+
+    const max_pops = max_commits * 4;
+    var pops: usize = 0;
+    while (active_in_heap > 0 or repaint_in_heap > 0) {
+        if (pops >= max_pops) return error.TooManyCommits;
+        pops += 1;
+        const idx = heapPop(MergeBaseNode, &heap, nodes.items) orelse break;
+        const flags = nodes.items[idx].flags;
+        const parent_start = nodes.items[idx].parent_start;
+        const parent_count: usize = nodes.items[idx].parent_count;
+        nodes.items[idx].in_heap = false;
+        if ((flags & flag_stale) == 0) {
+            active_in_heap -= 1;
+        }
+        if (nodes.items[idx].needs_repaint) {
+            nodes.items[idx].needs_repaint = false;
+            repaint_in_heap -= 1;
+        }
+        nodes.items[idx].expanded = true;
+
+        const prop_flags: u3 = if ((flags & flag_both) == flag_both)
+            (flag_both | flag_stale)
+        else
+            flags;
+
+        for (0..parent_count) |p_i| {
+            const parent_oid = edges.items[parent_start + p_i];
+            if (oid_to_idx.get(parent_oid)) |p_idx| {
+                const old_flags = nodes.items[p_idx].flags;
+                const new_flags = old_flags | prop_flags;
+                if (new_flags != old_flags) {
+                    nodes.items[p_idx].flags = new_flags;
+                    if (nodes.items[p_idx].in_heap) {
+                        if ((old_flags & flag_stale) == 0 and (new_flags & flag_stale) != 0) {
+                            active_in_heap -= 1;
+                        }
+                        if (nodes.items[p_idx].expanded and !nodes.items[p_idx].needs_repaint) {
+                            nodes.items[p_idx].needs_repaint = true;
+                            repaint_in_heap += 1;
+                        }
+                    } else if (nodes.items[p_idx].expanded) {
+                        nodes.items[p_idx].in_heap = true;
+                        if ((new_flags & flag_stale) == 0) {
+                            active_in_heap += 1;
+                        } else {
+                            nodes.items[p_idx].needs_repaint = true;
+                            repaint_in_heap += 1;
+                        }
+                        try heapPush(MergeBaseNode, repo.allocator, &heap, nodes.items, p_idx);
+                    }
+                }
+            } else {
+                if ((prop_flags & flag_stale) != 0 and active_in_heap == 0) continue;
+                if (nodes.items.len >= max_commits) return error.TooManyCommits;
+                const object = try repo.object(parent_oid);
+                defer repo.allocator.free(object.data);
+                if (object.kind != .commit) return error.NotCommit;
+                try parseCommitHeader(object.data, &header);
+                const new_idx = std.math.cast(u32, nodes.items.len) orelse return error.TooManyCommits;
+                const new_parent_start = edges.items.len;
+                try edges.appendSlice(repo.allocator, header.parents[0..header.parent_count]);
+                const new_parent_count = std.math.cast(u8, header.parent_count) orelse return error.TooManyParents;
+                try nodes.append(repo.allocator, .{
+                    .oid = parent_oid,
+                    .time = header.committer_time,
+                    .parent_start = new_parent_start,
+                    .parent_count = new_parent_count,
+                    .flags = prop_flags,
+                    .in_heap = true,
+                    .expanded = false,
+                    .needs_repaint = false,
+                });
+                try oid_to_idx.put(repo.allocator, parent_oid, new_idx);
+                try heapPush(MergeBaseNode, repo.allocator, &heap, nodes.items, new_idx);
+                if ((prop_flags & flag_stale) == 0) active_in_heap += 1;
+            }
+        }
+    }
+
+    var candidates: std.ArrayList(MergeBaseCandidate) = .empty;
+    defer candidates.deinit(repo.allocator);
+    for (nodes.items) |node| {
+        if (node.flags == flag_both) {
+            try candidates.append(repo.allocator, .{ .oid = node.oid, .time = node.time });
+        }
+    }
+
+    if (candidates.items.len == 0) return null;
+    if (candidates.items.len == 1) return candidates.items[0].oid;
+
+    std.mem.sort(MergeBaseCandidate, candidates.items, {}, candidateNewer);
+    for (candidates.items, 0..) |cand, i| {
+        var redundant = false;
+        for (candidates.items, 0..) |other, j| {
+            if (i == j) continue;
+            if (try contains(repo, cand.oid, other.oid)) {
+                redundant = true;
+                break;
+            }
+        }
+        if (!redundant) return cand.oid;
+    }
+    return candidates.items[0].oid;
 }
 
 pub fn differenceCount(repo: Repo, excluded: ?Oid, tip: Oid) !usize {
@@ -741,4 +931,64 @@ test "CommitGraph computes distanceFrom and descendantsOf on a diamond DAG" {
     const desc3 = try cg.descendantsOf(allocator, oid3);
     defer allocator.free(desc3);
     for (desc3) |v| try std.testing.expect(v);
+}
+
+fn storeTestCommit(repo: Repo, parents: []const Oid, time: i64, msg: []const u8) !Oid {
+    var out: std.Io.Writer.Allocating = .init(repo.allocator);
+    defer out.deinit();
+    try out.writer.writeAll("tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n");
+    for (parents) |p| {
+        try out.writer.print("parent {s}\n", .{objects.formatOid(p)});
+    }
+    try out.writer.print("author Test <test@example.invalid> {d} +0000\n", .{time});
+    try out.writer.print("committer Test <test@example.invalid> {d} +0000\n\n{s}\n", .{ time, msg });
+    return repo.storeObject(.commit, out.written());
+}
+
+test "mergeBase finds lowest common ancestor, handles criss-cross and disjoint histories" {
+    const pack = @import("pack.zig");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, ".git", .default_dir);
+
+    const dir = try tmp.dir.openDir(io, ".", .{ .iterate = true });
+    defer dir.close(io);
+    const git = try dir.openDir(io, ".git", .{ .iterate = true });
+    defer git.close(io);
+    const common = try git.openDir(io, ".", .{ .iterate = true });
+    defer common.close(io);
+    const packs = try allocator.create(pack.Cache);
+    packs.* = .init;
+    defer {
+        packs.deinit(allocator, io);
+        allocator.destroy(packs);
+    }
+
+    const repo: Repo = .{
+        .allocator = allocator,
+        .io = io,
+        .dir = dir,
+        .git = git,
+        .common = common,
+        .packs = packs,
+    };
+
+    const root = try storeTestCommit(repo, &.{}, 100, "root");
+    const base = try storeTestCommit(repo, &.{root}, 200, "base");
+    const left = try storeTestCommit(repo, &.{base}, 300, "left");
+    const right = try storeTestCommit(repo, &.{base}, 400, "right");
+    const other_root = try storeTestCommit(repo, &.{}, 500, "other");
+
+    try std.testing.expectEqual(@as(?Oid, left), try mergeBase(repo, left, left));
+    try std.testing.expectEqual(@as(?Oid, base), try mergeBase(repo, left, right));
+    try std.testing.expectEqual(@as(?Oid, base), try mergeBase(repo, base, left));
+    try std.testing.expectEqual(@as(?Oid, null), try mergeBase(repo, left, other_root));
+
+    // Criss-cross merge: m1 and m2 both have parents (left, right); newest common ancestor is right (400 > 300).
+    const m1 = try storeTestCommit(repo, &.{ left, right }, 600, "m1");
+    const m2 = try storeTestCommit(repo, &.{ right, left }, 650, "m2");
+    try std.testing.expectEqual(@as(?Oid, right), try mergeBase(repo, m1, m2));
 }

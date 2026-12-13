@@ -29,6 +29,13 @@ pub const Command = enum {
     ls_files,
     show_ref,
     tag,
+    ls_tree,
+    hash_object,
+    @"switch",
+    merge,
+    symbolic_ref,
+    check_ref_format,
+    update_ref,
 };
 
 pub const Invocation = struct {
@@ -147,7 +154,10 @@ fn operands(args: []const []const u8, flags: []const []const u8, prefixes: []con
 fn validateLog(args: []const []const u8) ParseError!void {
     const split = splitDashDash(args);
     const has_oneline = isOneOf("--oneline", split.head);
-    if (!has_oneline) {
+    const has_stat_mode = isOneOf("--stat", split.head) or
+        isOneOf("--name-only", split.head) or
+        isOneOf("--name-status", split.head);
+    if (!has_oneline and !has_stat_mode) {
         if (split.tail != null) return error.InvalidArguments;
         if (try operands(split.head, &.{}, &.{ "--format=", "--max-count=" }) != 1) {
             return error.InvalidArguments;
@@ -162,7 +172,13 @@ fn validateLog(args: []const []const u8) ParseError!void {
             operand_count += 1;
             continue;
         }
-        if (eq(arg, "--oneline") or eq(arg, "--no-color")) {
+        if (isOneOf(arg, &.{
+            "--oneline",
+            "--no-color",
+            "--stat",
+            "--name-only",
+            "--name-status",
+        })) {
             continue;
         }
         if (eq(arg, "-n")) {
@@ -178,6 +194,75 @@ fn validateLog(args: []const []const u8) ParseError!void {
         return error.InvalidArguments;
     }
     if (operand_count > 1) return error.InvalidArguments;
+}
+
+fn validateRevList(args: []const []const u8) ParseError!void {
+    if (args.len == 2 and eq(args[0], "--tags") and eq(args[1], "--max-count=1")) return;
+    if (isOneOf("--left-right", args)) {
+        if (!isOneOf("--count", args)) return error.InvalidArguments;
+        if (try operands(args, &.{ "--count", "--left-right" }, &.{}) != 1) {
+            return error.InvalidArguments;
+        }
+        for (args) |arg| {
+            if (arg[0] != '-' and std.mem.find(u8, arg, "...") == null) {
+                return error.InvalidArguments;
+            }
+        }
+        return;
+    }
+    if (try operands(args, &.{"--count"}, &.{}) != 1 or !isOneOf("--count", args)) {
+        return error.InvalidArguments;
+    }
+}
+
+fn validateBranch(args: []const []const u8) ParseError!void {
+    if (args.len == 2 and (eq(args[0], "-d") or eq(args[0], "-D")) and args[1][0] != '-') return;
+    if (args.len == 2 and eq(args[0], "-m") and args[1][0] != '-') return;
+    if (args.len == 3 and eq(args[0], "-m") and args[1][0] != '-' and args[2][0] != '-') return;
+    if (try operands(args, &.{ "--list", "--no-color", "-a", "--all", "-r", "--remotes" }, &.{}) != 0) {
+        return error.InvalidArguments;
+    }
+}
+
+fn validateTag(args: []const []const u8) ParseError!void {
+    if (args.len == 0) return;
+    if (args.len == 1 and (eq(args[0], "-l") or eq(args[0], "--list"))) return;
+    if (args.len == 1 and args[0][0] != '-') return;
+    if (args.len == 2 and args[0][0] != '-' and args[1][0] != '-') return;
+    if (args.len == 2 and eq(args[0], "-d") and args[1][0] != '-') return;
+
+    var has_a = false;
+    var has_m = false;
+    var extra_operands: usize = 0;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (eq(arg, "-a")) {
+            if (has_a or i + 1 >= args.len or args[i + 1][0] == '-') return error.InvalidArguments;
+            has_a = true;
+            i += 1;
+            continue;
+        }
+        if (eq(arg, "-m")) {
+            if (has_m or i + 1 >= args.len) return error.InvalidArguments;
+            has_m = true;
+            i += 1;
+            continue;
+        }
+        if (arg[0] != '-') {
+            extra_operands += 1;
+            continue;
+        }
+        return error.InvalidArguments;
+    }
+    if (!has_a or !has_m or extra_operands > 1) return error.InvalidArguments;
+}
+
+fn validateSwitch(args: []const []const u8) ParseError!void {
+    if (args.len == 1 and args[0][0] != '-') return;
+    if (args.len == 2 and eq(args[0], "-c") and args[1][0] != '-') return;
+    if (args.len == 3 and eq(args[0], "-c") and args[1][0] != '-' and args[2][0] != '-') return;
+    return error.InvalidArguments;
 }
 
 fn validateBlame(args: []const []const u8) ParseError!void {
@@ -219,6 +304,72 @@ fn validateCheckout(args: []const []const u8) ParseError!void {
     return error.InvalidArguments;
 }
 
+fn validateRevParse(args: []const []const u8) ParseError!void {
+    if (args.len == 1) {
+        if (args[0][0] != '-') return;
+        if (isOneOf(args[0], &.{
+            "--show-toplevel",
+            "--git-dir",
+            "--git-common-dir",
+            "--is-inside-work-tree",
+        })) return;
+        return error.InvalidArguments;
+    }
+    if (args.len == 2) {
+        if (eq(args[0], "--abbrev-ref") and eq(args[1], "HEAD")) return;
+        if (eq(args[0], "--short") and args[1][0] != '-') return;
+        if (std.mem.startsWith(u8, args[0], "--short=") and isDecimalCount(args[0]["--short=".len..]) and args[1][0] != '-') return;
+    }
+
+    var has_verify = false;
+    var operand_count: usize = 0;
+    for (args, 0..) |arg, i| {
+        if (eq(arg, "--end-of-options")) {
+            if (!has_verify or operand_count != 0) return error.InvalidArguments;
+            if (args.len - (i + 1) != 1) return error.InvalidArguments;
+            return;
+        }
+        if (arg[0] != '-') {
+            operand_count += 1;
+            continue;
+        }
+        if (eq(arg, "--verify")) {
+            has_verify = true;
+            continue;
+        }
+        if (eq(arg, "--quiet") or eq(arg, "-q")) {
+            continue;
+        }
+        return error.InvalidArguments;
+    }
+    if (!has_verify or operand_count != 1) return error.InvalidArguments;
+}
+
+fn validateSymbolicRef(args: []const []const u8) ParseError!void {
+    if (args.len == 1 and args[0][0] != '-') return;
+    if (args.len == 2 and (eq(args[0], "-q") or eq(args[0], "--quiet")) and args[1][0] != '-') return;
+    return error.InvalidArguments;
+}
+
+fn validateUpdateRef(args: []const []const u8) ParseError!void {
+    var rest = args;
+    if (rest.len > 0 and eq(rest[0], "--no-deref")) {
+        rest = rest[1..];
+    }
+    if (rest.len == 0) return error.InvalidArguments;
+    if (eq(rest[0], "-d")) {
+        if (rest.len != 2 and rest.len != 3) return error.InvalidArguments;
+        for (rest[1..]) |arg| {
+            if (arg[0] == '-') return error.InvalidArguments;
+        }
+        return;
+    }
+    if (rest.len != 2 and rest.len != 3) return error.InvalidArguments;
+    for (rest) |arg| {
+        if (arg[0] == '-') return error.InvalidArguments;
+    }
+}
+
 fn validate(command: Command, args: []const []const u8) ParseError!void {
     switch (command) {
         .status => {
@@ -230,24 +381,8 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
                 return error.InvalidArguments;
             }
         },
-        .branch => {
-            if (try operands(args, &.{ "--list", "--no-color", "-a", "--all", "-r", "--remotes" }, &.{}) != 0) {
-                return error.InvalidArguments;
-            }
-        },
-        .rev_parse => {
-            if (args.len == 1) {
-                if (args[0][0] != '-') return;
-                if (isOneOf(args[0], &.{ "--show-toplevel", "--git-dir", "--is-inside-work-tree" })) return;
-                return error.InvalidArguments;
-            }
-            if (args.len == 2) {
-                if (eq(args[0], "--abbrev-ref") and eq(args[1], "HEAD")) return;
-                if (eq(args[0], "--short") and args[1][0] != '-') return;
-                if (std.mem.startsWith(u8, args[0], "--short=") and isDecimalCount(args[0]["--short=".len..]) and args[1][0] != '-') return;
-            }
-            return error.InvalidArguments;
-        },
+        .branch => try validateBranch(args),
+        .rev_parse => try validateRevParse(args),
         .fetch => {
             if (try operands(args, &.{ "--all", "--prune", "--progress", "-p" }, &.{}) > 1) return error.InvalidArguments;
             if (args.len == 0) return error.InvalidArguments;
@@ -255,12 +390,11 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
         .describe => {
             if (try operands(args, &.{ "--tags", "--always", "--long", "--dirty" }, &.{"--abbrev="}) > 1) return error.InvalidArguments;
         },
-        .rev_list => {
-            if (args.len == 2 and eq(args[0], "--tags") and eq(args[1], "--max-count=1")) return;
-            if (try operands(args, &.{"--count"}, &.{}) != 1 or !isOneOf("--count", args)) return error.InvalidArguments;
-        },
+        .rev_list => try validateRevList(args),
         .merge_base => {
-            if (args.len != 3 or !eq(args[0], "--is-ancestor")) return error.InvalidArguments;
+            if (args.len == 3 and eq(args[0], "--is-ancestor") and args[1][0] != '-' and args[2][0] != '-') return;
+            if (args.len == 2 and args[0][0] != '-' and args[1][0] != '-') return;
+            return error.InvalidArguments;
         },
         .reset => {
             if (args.len != 2 or !eq(args[0], "--hard") or args[1][0] == '-') return error.InvalidArguments;
@@ -283,6 +417,7 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
         },
         .remote => {
             if (args.len == 0) return;
+            if (args.len == 1 and (eq(args[0], "-v") or eq(args[0], "--verbose"))) return;
             if (args.len == 2 and eq(args[0], "get-url") and args[1][0] != '-') return;
             if (args.len != 3 or !eq(args[0], "set-url") or args[1][0] == '-') return error.InvalidArguments;
         },
@@ -307,6 +442,9 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
                 "--cached",
                 "--staged",
                 "--stat",
+                "--shortstat",
+                "--quiet",
+                "-z",
                 "--name-only",
                 "--name-status",
             };
@@ -330,20 +468,44 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
         .blame => try validateBlame(args),
         .ls_files => {
             const split = splitDashDash(args);
+            const ls_files_flags: []const []const u8 = &.{
+                "--others",
+                "--exclude-standard",
+                "-z",
+            };
             if (split.tail != null) {
-                if (split.head.len != 0) return error.InvalidArguments;
+                if (try operands(split.head, ls_files_flags, &.{}) != 0) return error.InvalidArguments;
             } else {
-                _ = try operands(split.head, &.{}, &.{});
+                _ = try operands(split.head, ls_files_flags, &.{});
             }
         },
         .show_ref => {
             if (try operands(args, &.{ "--heads", "--tags" }, &.{}) != 0) return error.InvalidArguments;
         },
-        .tag => {
-            if (args.len == 0) return;
-            if (args.len == 1 and (eq(args[0], "-l") or eq(args[0], "--list"))) return;
-            return error.InvalidArguments;
+        .tag => try validateTag(args),
+        .ls_tree => {
+            if (try operands(args, &.{ "-r", "--name-only" }, &.{}) != 1) {
+                return error.InvalidArguments;
+            }
         },
+        .hash_object => {
+            if (try operands(args, &.{"-w"}, &.{}) != 1) {
+                return error.InvalidArguments;
+            }
+        },
+        .@"switch" => try validateSwitch(args),
+        .merge => {
+            if (args.len != 2 or !eq(args[0], "--ff-only") or args[1][0] == '-') {
+                return error.InvalidArguments;
+            }
+        },
+        .symbolic_ref => try validateSymbolicRef(args),
+        .check_ref_format => {
+            if (args.len != 2 or !eq(args[0], "--branch") or args[1].len == 0) {
+                return error.InvalidArguments;
+            }
+        },
+        .update_ref => try validateUpdateRef(args),
     }
 }
 
@@ -356,9 +518,9 @@ test "accept caller commands and reject unrelated Git commands" {
     try std.testing.expectError(error.UnsupportedCommand, parse(&.{ "add", "." }));
     try std.testing.expectError(error.UnsupportedCommand, parse(&.{ "commit", "-m", "msg" }));
     try std.testing.expectError(error.UnsupportedCommand, parse(&.{ "push", "origin" }));
-    try std.testing.expectError(error.UnsupportedCommand, parse(&.{ "merge", "main" }));
+    try std.testing.expectError(error.InvalidArguments, parse(&.{ "merge", "main" }));
     try std.testing.expectError(error.UnsupportedCommand, parse(&.{ "rebase", "main" }));
-    try std.testing.expectError(error.InvalidArguments, parse(&.{ "tag", "v1" }));
+    try std.testing.expectError(error.InvalidArguments, parse(&.{ "tag", "-f", "v1" }));
     try std.testing.expectError(error.InvalidArguments, parse(&.{ "reset", "--soft", "HEAD" }));
     try std.testing.expectError(error.InvalidArguments, parse(&.{ "-C", "/repo" }));
     try std.testing.expectError(error.InvalidArguments, parse(&.{ "status", "--porcelain", "a\x00b" }));
@@ -493,4 +655,164 @@ test "microagent global options and read-only command forms" {
     try std.testing.expectError(error.InvalidArguments, parse(&.{ "checkout", "-b" }));
     try std.testing.expectError(error.InvalidArguments, parse(&.{ "rev-parse", "--short=abc", "HEAD" }));
     try std.testing.expectError(error.InvalidArguments, parse(&.{ "show-ref", "--verify" }));
+}
+
+test "gitflow commands and flags are validated" {
+    try std.testing.expectEqual(Command.ls_tree, (try parse(&.{ "ls-tree", "HEAD" })).command);
+    try std.testing.expectEqual(Command.hash_object, (try parse(&.{ "hash-object", "README.md" })).command);
+    try std.testing.expectEqual(Command.@"switch", (try parse(&.{ "switch", "main" })).command);
+    try std.testing.expectEqual(Command.merge, (try parse(&.{ "merge", "--ff-only", "origin/main" })).command);
+
+    const valid: []const []const []const u8 = &.{
+        &.{ "merge-base", "main", "feature" },
+        &.{ "merge-base", "--is-ancestor", "main", "feature" },
+        &.{ "rev-list", "--left-right", "--count", "main...feature" },
+        &.{ "rev-list", "--count", "--left-right", "HEAD...origin/main" },
+        &.{ "rev-list", "HEAD...origin/main", "--left-right", "--count" },
+        &.{ "remote", "-v" },
+        &.{ "remote", "--verbose" },
+        &.{ "ls-tree", "HEAD" },
+        &.{ "ls-tree", "-r", "HEAD" },
+        &.{ "ls-tree", "--name-only", "HEAD" },
+        &.{ "ls-tree", "-r", "--name-only", "HEAD" },
+        &.{ "ls-tree", "--name-only", "-r", "HEAD" },
+        &.{ "hash-object", "README.md" },
+        &.{ "hash-object", "-w", "README.md" },
+        &.{ "switch", "main" },
+        &.{ "switch", "-c", "feature" },
+        &.{ "switch", "-c", "feature", "main" },
+        &.{ "log", "--stat", "-n", "5" },
+        &.{ "log", "--oneline", "--stat", "--no-color", "-n", "5", "HEAD", "--", "src" },
+        &.{ "log", "--name-only", "--max-count=10", "HEAD" },
+        &.{ "log", "--name-status", "HEAD", "--", "src/cli.zig" },
+        &.{ "branch", "-d", "feature" },
+        &.{ "branch", "-D", "feature" },
+        &.{ "branch", "-m", "new-name" },
+        &.{ "branch", "-m", "old-name", "new-name" },
+        &.{ "tag", "v1.0.0" },
+        &.{ "tag", "v1.0.0", "HEAD~1" },
+        &.{ "tag", "-a", "v1.0.0", "-m", "release 1.0.0" },
+        &.{ "tag", "-a", "v1.0.0", "-m", "release 1.0.0", "HEAD~1" },
+        &.{ "tag", "-m", "release 1.0.0", "-a", "v1.0.0" },
+        &.{ "tag", "-m", "release 1.0.0", "-a", "v1.0.0", "HEAD~1" },
+        &.{ "tag", "-d", "v1.0.0" },
+        &.{ "merge", "--ff-only", "origin/main" },
+    };
+    for (valid) |args| _ = try parse(args);
+
+    const invalid: []const []const []const u8 = &.{
+        &.{ "merge-base", "main" },
+        &.{ "merge-base", "-a", "main" },
+        &.{ "merge-base", "--is-ancestor", "main" },
+        &.{ "rev-list", "--left-right", "main...feature" },
+        &.{ "rev-list", "--left-right", "--count", "main..feature" },
+        &.{ "rev-list", "--left-right", "--count", "a...b", "c...d" },
+        &.{ "remote", "-v", "origin" },
+        &.{ "remote", "--verbose", "origin" },
+        &.{"ls-tree"},
+        &.{ "ls-tree", "-r" },
+        &.{ "ls-tree", "HEAD", "src" },
+        &.{ "ls-tree", "-z", "HEAD" },
+        &.{"hash-object"},
+        &.{ "hash-object", "-w" },
+        &.{ "hash-object", "-w", "a", "b" },
+        &.{ "hash-object", "--stdin", "a" },
+        &.{"switch"},
+        &.{ "switch", "-c" },
+        &.{ "switch", "-c", "-bad" },
+        &.{ "switch", "-c", "feature", "-bad" },
+        &.{ "switch", "-c", "feature", "main", "extra" },
+        &.{ "switch", "--detach", "HEAD" },
+        &.{ "log", "--stat", "a", "b" },
+        &.{ "log", "--stat", "-n" },
+        &.{ "branch", "-d" },
+        &.{ "branch", "-d", "-bad" },
+        &.{ "branch", "-d", "a", "b" },
+        &.{ "branch", "-m" },
+        &.{ "branch", "-m", "a", "b", "c" },
+        &.{ "branch", "feature" },
+        &.{ "tag", "-a", "v1" },
+        &.{ "tag", "-m", "msg" },
+        &.{ "tag", "-a", "v1", "-m" },
+        &.{ "tag", "-a", "-m", "msg" },
+        &.{ "tag", "-a", "v1", "-m", "msg", "HEAD", "extra" },
+        &.{ "tag", "-d" },
+        &.{ "tag", "-d", "v1", "v2" },
+        &.{ "tag", "v1", "HEAD", "extra" },
+        &.{"merge"},
+        &.{ "merge", "main" },
+        &.{ "merge", "--no-ff", "main" },
+        &.{ "merge", "--ff-only" },
+        &.{ "merge", "--ff-only", "-bad" },
+        &.{ "merge", "--ff-only", "a", "b" },
+    };
+    for (invalid) |args| try std.testing.expectError(error.InvalidArguments, parse(args));
+}
+
+test "gauntlet plumbing commands and flags are validated" {
+    try std.testing.expectEqual(Command.symbolic_ref, (try parse(&.{ "symbolic-ref", "HEAD" })).command);
+    try std.testing.expectEqual(Command.check_ref_format, (try parse(&.{ "check-ref-format", "--branch", "feature/x" })).command);
+    try std.testing.expectEqual(Command.update_ref, (try parse(&.{ "update-ref", "refs/heads/main", "0123456789abcdef0123456789abcdef01234567" })).command);
+
+    const valid: []const []const []const u8 = &.{
+        &.{ "symbolic-ref", "HEAD" },
+        &.{ "symbolic-ref", "-q", "HEAD" },
+        &.{ "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD" },
+        &.{ "rev-parse", "--git-common-dir" },
+        &.{ "rev-parse", "--verify", "HEAD" },
+        &.{ "rev-parse", "--verify", "-q", "HEAD" },
+        &.{ "rev-parse", "--verify", "--quiet", "HEAD" },
+        &.{ "rev-parse", "-q", "--verify", "refs/heads/main" },
+        &.{ "rev-parse", "--verify", "--end-of-options", "HEAD" },
+        &.{ "rev-parse", "--verify", "--quiet", "--end-of-options", "-weird-ref" },
+        &.{ "check-ref-format", "--branch", "main" },
+        &.{ "check-ref-format", "--branch", "-bad" },
+        &.{ "update-ref", "refs/heads/main", "1111111111111111111111111111111111111111" },
+        &.{ "update-ref", "refs/heads/main", "1111111111111111111111111111111111111111", "0000000000000000000000000000000000000000" },
+        &.{ "update-ref", "--no-deref", "HEAD", "1111111111111111111111111111111111111111" },
+        &.{ "update-ref", "--no-deref", "refs/heads/main", "1111111111111111111111111111111111111111", "0000000000000000000000000000000000000000" },
+        &.{ "update-ref", "-d", "refs/heads/old" },
+        &.{ "update-ref", "-d", "refs/heads/old", "1111111111111111111111111111111111111111" },
+        &.{ "update-ref", "--no-deref", "-d", "refs/heads/old" },
+        &.{ "update-ref", "--no-deref", "-d", "refs/heads/old", "1111111111111111111111111111111111111111" },
+        &.{ "diff", "--shortstat" },
+        &.{ "diff", "--cached", "--shortstat", "HEAD" },
+        &.{ "diff", "--quiet" },
+        &.{ "diff", "--cached", "--quiet", "--", "src/cli.zig" },
+        &.{ "diff", "--name-only", "-z", "HEAD~1..HEAD" },
+        &.{ "diff", "--name-status", "-z", "--", "src" },
+        &.{ "ls-files", "--others", "--exclude-standard" },
+        &.{ "ls-files", "--others", "--exclude-standard", "-z" },
+        &.{ "ls-files", "--others", "--exclude-standard", "-z", "--", "src" },
+        &.{ "ls-files", "-z" },
+    };
+    for (valid) |args| _ = try parse(args);
+
+    const invalid: []const []const []const u8 = &.{
+        &.{"symbolic-ref"},
+        &.{ "symbolic-ref", "-q" },
+        &.{ "symbolic-ref", "--short", "HEAD" },
+        &.{ "symbolic-ref", "HEAD", "refs/heads/main" },
+        &.{ "rev-parse", "--verify" },
+        &.{ "rev-parse", "--verify", "-q" },
+        &.{ "rev-parse", "--verify", "--end-of-options" },
+        &.{ "rev-parse", "--verify", "--end-of-options", "a", "b" },
+        &.{ "rev-parse", "--verify", "a", "b" },
+        &.{ "rev-parse", "--quiet", "--end-of-options", "HEAD" },
+        &.{ "rev-parse", "--verify", "--bad", "HEAD" },
+        &.{"check-ref-format"},
+        &.{ "check-ref-format", "--branch" },
+        &.{ "check-ref-format", "--branch", "a", "b" },
+        &.{ "check-ref-format", "refs/heads/main" },
+        &.{"update-ref"},
+        &.{ "update-ref", "--no-deref" },
+        &.{ "update-ref", "refs/heads/main" },
+        &.{ "update-ref", "-d" },
+        &.{ "update-ref", "-d", "a", "b", "c" },
+        &.{ "update-ref", "a", "b", "c", "d" },
+        &.{ "update-ref", "--stdin", "a", "b" },
+        &.{ "ls-files", "--cached" },
+        &.{ "ls-files", "a", "--", "b" },
+    };
+    for (invalid) |args| try std.testing.expectError(error.InvalidArguments, parse(args));
 }
