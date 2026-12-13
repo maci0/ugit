@@ -309,8 +309,18 @@ pub fn hasObject(self: Repo, oid: objects.Oid) !bool {
     }
 }
 
-/// Caller frees object.data.
+/// Caller frees object.data. Loose objects are SHA-1 verified; packed objects
+/// rely on zlib Adler-32 and pack/idx integrity (use `objectVerified` in `fsck`).
 pub fn object(self: Repo, oid: objects.Oid) !Object {
+    if (try self.packs.find(self.allocator, self.io, self.common, oid)) |packed_object| {
+        return .{ .kind = packed_object.kind, .data = packed_object.data };
+    }
+    return self.looseObject(oid);
+}
+
+/// Caller frees object.data. Always verifies the canonical SHA-1 object ID,
+/// including for packed objects (used by `fsck`).
+pub fn objectVerified(self: Repo, oid: objects.Oid) !Object {
     if (try self.packs.find(self.allocator, self.io, self.common, oid)) |packed_object| {
         errdefer self.allocator.free(packed_object.data);
         if (!packed_object.verified) {
@@ -320,6 +330,10 @@ pub fn object(self: Repo, oid: objects.Oid) !Object {
         }
         return .{ .kind = packed_object.kind, .data = packed_object.data };
     }
+    return self.looseObject(oid);
+}
+
+fn looseObject(self: Repo, oid: objects.Oid) !Object {
     const hex = objects.formatOid(oid);
     var path_buf: [64]u8 = undefined;
     const path = try std.mem.print(&path_buf, "objects/{s}/{s}", .{ hex[0..2], hex[2..] });

@@ -1249,7 +1249,9 @@ fn decodeFromCachedPack(
                     const next = try objects.applyDelta(allocator, payload.data, delta);
                     allocator.free(payload.data);
                     payload.data = next;
-                    cache.storeObjCache(allocator, pack_index, delta_offset, object_kind, payload.data, null);
+                    if (depth > 0) {
+                        cache.storeObjCache(allocator, pack_index, delta_offset, object_kind, payload.data, null);
+                    }
                 }
                 return .{
                     .kind = object_kind,
@@ -1281,7 +1283,9 @@ fn decodeFromCachedPack(
             4 => .tag,
             else => return error.InvalidPack,
         };
-        cache.storeObjCache(allocator, pack_index, offset, object_kind, payload.data, null);
+        if (depth > 0) {
+            cache.storeObjCache(allocator, pack_index, offset, object_kind, payload.data, null);
+        }
         while (depth > 0) {
             depth -= 1;
             const delta = chain[depth];
@@ -1290,7 +1294,9 @@ fn decodeFromCachedPack(
             const next = try objects.applyDelta(allocator, payload.data, delta);
             allocator.free(payload.data);
             payload.data = next;
-            cache.storeObjCache(allocator, pack_index, delta_offset, object_kind, payload.data, null);
+            if (depth > 0) {
+                cache.storeObjCache(allocator, pack_index, delta_offset, object_kind, payload.data, null);
+            }
         }
         return .{
             .kind = object_kind,

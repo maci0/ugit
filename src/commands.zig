@@ -825,7 +825,7 @@ fn fsck(repo: Repo) !void {
 
     // Pass 1: verify every object once and record its kind + outgoing links.
     for (oids) |oid| {
-        const object = try repo.object(oid);
+        const object = try repo.objectVerified(oid);
         defer repo.allocator.free(object.data);
         kind_map.putAssumeCapacity(oid, object.kind);
         switch (object.kind) {

@@ -168,7 +168,7 @@ fn TwoLevelTable(comptime primary_bits: u4, comptime secondary_cap: usize) type 
 const PrecodeTable = DirectTable(7);
 const FixedLitTable = DirectTable(9);
 const FixedDstTable = DirectTable(5);
-const DynLitTable = TwoLevelTable(9, 512);
+const DynLitTable = TwoLevelTable(8, 512);
 const DynDstTable = TwoLevelTable(7, 256);
 
 fn buildDirectTable(
@@ -480,7 +480,7 @@ fn decodeDynamicBlock(br: *BitReader, output: []u8, out_pos: *usize) InflateErro
     if (code_lengths[256] == 0) return error.InvalidHuffmanTree;
 
     var lit_table: DynLitTable = undefined;
-    try buildTwoLevelTable(9, 512, &lit_table, code_lengths[0..hlit], false, true);
+    try buildTwoLevelTable(8, 512, &lit_table, code_lengths[0..hlit], false, true);
     var dst_table: DynDstTable = undefined;
     try buildTwoLevelTable(7, 256, &dst_table, code_lengths[hlit .. hlit + hdist], true, true);
     try decodeHuffmanBlock(DynLitTable, DynDstTable, br, &lit_table, &dst_table, output, out_pos);
