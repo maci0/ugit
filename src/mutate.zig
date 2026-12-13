@@ -271,6 +271,39 @@ pub fn checkout(repo: Repo, name: []const u8) !void {
     try headLog(repo, previous_oid, oid, message);
 }
 
+pub fn checkoutNewBranch(repo: Repo, new_branch: []const u8, start_ref: ?[]const u8) !void {
+    var branch_buf: [4096]u8 = undefined;
+    const branch_path = std.mem.print(&branch_buf, "refs/heads/{s}", .{new_branch}) catch return error.InvalidRef;
+    if (!Repo.validRef(branch_path)) return error.InvalidRef;
+    if (repo.resolve(branch_path)) |_| {
+        return error.RefAlreadyExists;
+    } else |err| switch (err) {
+        error.UnknownRef => {},
+        else => return err,
+    }
+    const target_oid = try graph.peel(repo, try graph.resolveRev(repo, start_ref orelse "HEAD"));
+    const previous_oid = repo.resolve("HEAD") catch |err| switch (err) {
+        error.UnknownRef => @as(objects.Oid, @splat(0)),
+        else => return err,
+    };
+    const previous_name = try repo.head();
+    defer if (previous_name) |value| repo.allocator.free(value);
+    const message = try repo.allocator.print("checkout: moving from {s} to {s}", .{
+        if (previous_name) |value| value[11..] else "HEAD",
+        new_branch,
+    });
+    defer repo.allocator.free(message);
+    if (!oidEqual(previous_oid, target_oid)) {
+        try reset(repo, target_oid, false, false);
+    }
+    var oid_buf: [41]u8 = undefined;
+    try repo.write(branch_path, try std.mem.print(&oid_buf, "{s}\n", .{objects.formatOid(target_oid)}));
+    var head_buf: [4104]u8 = undefined;
+    const head_line = std.mem.print(&head_buf, "ref: {s}\n", .{branch_path}) catch return error.InvalidRef;
+    try repo.write("HEAD", head_line);
+    try headLog(repo, previous_oid, target_oid, message);
+}
+
 pub fn restore(repo: Repo) !void {
     const idx = try worktree.indexWithMeta(repo);
     defer worktree.free(repo, idx.entries);

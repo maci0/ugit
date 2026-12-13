@@ -18,32 +18,35 @@ used only to create test fixtures:
 
 ugit accepts repeatable global options `-C <directory>`, `--no-pager`, and
 `-c core.quotePath={false,true}` before a command. No shell is used.
-There are 21 command families (18 Moonraker/Phobos updater families plus
-`diff`, `show`, and `blame` for `maci0/microagent`'s read-only Git surface):
+There are 24 command families (18 Moonraker/Phobos updater families plus
+`diff`, `show`, `blame`, `ls-files`, `show-ref`, and read-only `tag`):
 
 | Command | Caller forms |
 | --- | --- |
 | `status` | `--porcelain [-b] [--ignored]`; `--short [--branch] [-- <pathspecs...>]` |
-| `branch` | `--list --no-color`; `--no-color` |
+| `branch` | `[--list] [--no-color] [-a\|--all] [-r\|--remotes]` |
 | `config` | `--get <key>` |
 | `remote` | no arguments; `get-url <remote>`; `set-url <remote> <url>` |
 | `fetch` | `<remote> --prune [--progress]`; `--all -p` |
-| `rev-parse` | `HEAD`; `<ref>` (including `~[N]`/`^[N]`/`^{commit}`); `--abbrev-ref HEAD` |
+| `rev-parse` | `HEAD`; `<ref>` (including `~[N]`/`^[N]`/`^{commit}`); `--abbrev-ref HEAD`; `--show-toplevel`; `--git-dir`; `--is-inside-work-tree`; `--short[=<N>] <rev>` |
 | `describe` | caller combinations of `--always --tags --long --dirty --abbrev=8` and an optional ref |
 | `rev-list` | `<ref> --count`; `<base>..<tip> --count`; `--tags --max-count=1` |
 | `merge-base` | `--is-ancestor <base> <tip>` |
 | `log` | `<base>..<tip> --format=<Moonraker format> --max-count=100`; `--oneline [--no-color] [-n <count>] [--max-count=<count>] [<rev>] [-- <pathspecs...>]` |
 | `for-each-ref` | optional `--count=100`, `--sort=-creatordate --contains=HEAD --merged=<remote/branch> --format=<Moonraker format> refs/tags` |
 | `pull` | `--progress [--rebase] [<remote> <commit>]` |
-| `checkout` | `[-q] <branch-or-ref>`; `-q -- .` |
+| `checkout` | `[-q] <branch-or-ref>`; `[-q] -b <new-branch> [<start>]`; `-q -- .` |
 | `reset` | `--hard <ref>` |
 | `clone` | `--branch <branch> --filter=blob:none <url> <destination>` |
-| `cat-file` | `-e <commit>^{commit}`; `-t <rev>` |
+| `cat-file` | `-e <commit>^{commit}`; `-t <rev>`; `-s <rev>`; `-p <rev>` |
 | `fsck` | `--full` |
 | `clean` | `-fd`; `-d -f` |
-| `diff` | `[--no-color] [<rev-or-range>] [-- <pathspecs...>]` |
-| `show` | `[--no-color] [--stat] [--patch] [--pretty=tformat:%h %ad %s] [--date=iso-strict] [<rev>] [-- <pathspecs...>]` |
+| `diff` | `[--no-color] [--cached\|--staged] [--stat\|--name-only\|--name-status] [<rev-or-range>] [-- <pathspecs...>]` |
+| `show` | `[--no-color] [--stat] [--patch] [--pretty=tformat:%h %ad %s] [--date=iso-strict] [<rev>\|<rev>:<path>] [-- <pathspecs...>]` |
 | `blame` | `[-L <start>,<end>] [<rev>] [-- <path>]` (or `[-L <start>,<end>] [<rev>] <path>`) |
+| `ls-files` | `[-- <pathspecs...>]` |
+| `show-ref` | `[--heads] [--tags]` |
+| `tag` | `[-l\|--list]` (read-only list only) |
 
 Pathspecs after `--` support literal prefixes, globs (`*`, `**/`, `?`, `[...]`),
 and exclusion/case-insensitive magic (`:(exclude)`, `:(exclude,icase)`, `:(top)`,

@@ -862,59 +862,182 @@ fn collectTreeChanges(
     return changes.toOwnedSlice(allocator);
 }
 
+pub const DiffMode = enum {
+    patch,
+    stat,
+    name_only,
+    name_status,
+};
+
+pub const DiffOptions = struct {
+    cached: bool = false,
+    mode: DiffMode = .patch,
+    quote_path: bool = true,
+};
+
+fn changeStatusChar(old_mode: ?u32, new_mode: ?u32) u8 {
+    const om = old_mode orelse return 'A';
+    const nm = new_mode orelse return 'D';
+    if ((om & 0o170000) != (nm & 0o170000)) return 'T';
+    return 'M';
+}
+
+fn ensureEntriesSorted(entries: []worktree.Entry) void {
+    if (entries.len < 2) return;
+    for (1..entries.len) |i| {
+        if (std.mem.order(u8, entries[i - 1].path, entries[i].path) == .gt) {
+            std.mem.sort(worktree.Entry, entries, {}, struct {
+                fn less(_: void, a: worktree.Entry, b: worktree.Entry) bool {
+                    return std.mem.order(u8, a.path, b.path) == .lt;
+                }
+            }.less);
+            return;
+        }
+    }
+}
+
+fn appendFileStat(
+    allocator: std.mem.Allocator,
+    stats: *std.ArrayList(FileStatEntry),
+    path: []const u8,
+    quote_path: bool,
+    same_oid: bool,
+    old_data: []const u8,
+    new_data: []const u8,
+    max_path_width: *usize,
+    max_changes: *usize,
+    total_ins: *usize,
+    total_del: *usize,
+) !void {
+    var path_out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer path_out.deinit();
+    try writePath(&path_out.writer, path, quote_path);
+    const display_path = try path_out.toOwnedSlice();
+    errdefer allocator.free(display_path);
+    if (display_path.len > max_path_width.*) max_path_width.* = display_path.len;
+
+    const binary = !same_oid and (isBinary(old_data) or isBinary(new_data));
+    var ins: usize = 0;
+    var del: usize = 0;
+    if (!same_oid and !binary) {
+        const old_lines = try splitLines(allocator, old_data);
+        defer allocator.free(old_lines);
+        const new_lines = try splitLines(allocator, new_data);
+        defer allocator.free(new_lines);
+        var ld = try diffLines(allocator, old_lines, new_lines);
+        defer ld.deinit(allocator);
+        ins = ld.insertions;
+        del = ld.deletions;
+    }
+    total_ins.* = try std.math.add(usize, total_ins.*, ins);
+    total_del.* = try std.math.add(usize, total_del.*, del);
+    const ch_total = try std.math.add(usize, ins, del);
+    if (ch_total > max_changes.*) max_changes.* = ch_total;
+
+    try stats.append(allocator, .{
+        .display_path = display_path,
+        .is_binary = binary,
+        .old_bytes = old_data.len,
+        .new_bytes = new_data.len,
+        .insertions = ins,
+        .deletions = del,
+    });
+}
+
 fn diffEntriesAgainstWorktree(
     repo: Repo,
     entries: []const worktree.Entry,
     index_mtime_ns: ?i96,
     pathspecs: *const Pathspecs,
-    quote_path: bool,
+    opts: DiffOptions,
     writer: *std.Io.Writer,
 ) !void {
     var dir_cache = worktree.DirCache.init(repo);
     defer dir_cache.deinit();
 
+    var stats: std.ArrayList(FileStatEntry) = .empty;
+    defer {
+        for (stats.items) |entry| repo.allocator.free(entry.display_path);
+        stats.deinit(repo.allocator);
+    }
+    var max_path_width: usize = 0;
+    var max_changes: usize = 0;
+    var total_ins: usize = 0;
+    var total_del: usize = 0;
+
     for (entries) |entry| {
         if (!try pathspecs.matches(entry.path)) continue;
         const inspected = try worktree.inspectEntry(repo, &dir_cache, entry, index_mtime_ns);
-        if (inspected.mode) |actual_mode| {
-            const actual_oid = inspected.oid orelse continue;
-            if (actual_mode == entry.mode and std.mem.eql(u8, &actual_oid, &entry.oid)) continue;
+        const new_mode: ?u32 = inspected.mode;
+        const new_oid: objects.Oid = if (new_mode != null)
+            (inspected.oid orelse continue)
+        else
+            zero_oid;
+        if (new_mode) |actual_mode| {
+            if (actual_mode == entry.mode and std.mem.eql(u8, &new_oid, &entry.oid)) continue;
+        }
 
-            const old_data = if (std.mem.eql(u8, &actual_oid, &entry.oid))
+        switch (opts.mode) {
+            .name_only => {
+                try writePath(writer, entry.path, opts.quote_path);
+                try writer.writeByte('\n');
+                continue;
+            },
+            .name_status => {
+                try writer.writeByte(changeStatusChar(entry.mode, new_mode));
+                try writer.writeByte('\t');
+                try writePath(writer, entry.path, opts.quote_path);
+                try writer.writeByte('\n');
+                continue;
+            },
+            .patch, .stat => {},
+        }
+
+        const same_oid = new_mode != null and std.mem.eql(u8, &new_oid, &entry.oid);
+        const old_data = if (same_oid)
+            try repo.allocator.alloc(u8, 0)
+        else
+            try loadBlobBytes(repo, entry.oid);
+        defer repo.allocator.free(old_data);
+
+        const new_data = if (new_mode) |actual_mode|
+            if (same_oid)
                 try repo.allocator.alloc(u8, 0)
             else
-                try loadBlobBytes(repo, entry.oid);
-            defer repo.allocator.free(old_data);
+                try readWorktreeBytes(repo, &dir_cache, entry.path, actual_mode)
+        else
+            try repo.allocator.alloc(u8, 0);
+        defer repo.allocator.free(new_data);
 
-            const new_data = if (std.mem.eql(u8, &actual_oid, &entry.oid))
-                try repo.allocator.alloc(u8, 0)
-            else
-                try readWorktreeBytes(repo, &dir_cache, entry.path, actual_mode);
-            defer repo.allocator.free(new_data);
-
+        if (opts.mode == .stat) {
+            try appendFileStat(
+                repo.allocator,
+                &stats,
+                entry.path,
+                opts.quote_path,
+                same_oid,
+                old_data,
+                new_data,
+                &max_path_width,
+                &max_changes,
+                &total_ins,
+                &total_del,
+            );
+        } else {
             try writeFileDiff(repo.allocator, .{
                 .path = entry.path,
                 .old_mode = entry.mode,
-                .new_mode = actual_mode,
+                .new_mode = new_mode,
                 .old_oid = entry.oid,
-                .new_oid = actual_oid,
+                .new_oid = new_oid,
                 .old_data = old_data,
                 .new_data = new_data,
-            }, quote_path, writer);
-        } else {
-            const old_data = try loadBlobBytes(repo, entry.oid);
-            defer repo.allocator.free(old_data);
-
-            try writeFileDiff(repo.allocator, .{
-                .path = entry.path,
-                .old_mode = entry.mode,
-                .new_mode = null,
-                .old_oid = entry.oid,
-                .new_oid = zero_oid,
-                .old_data = old_data,
-                .new_data = "",
-            }, quote_path, writer);
+            }, opts.quote_path, writer);
         }
+    }
+
+    if (opts.mode == .stat and stats.items.len > 0) {
+        try writeDiffStatEntries(stats.items, max_path_width, max_changes, total_ins, total_del, "", writer);
     }
 }
 
@@ -950,18 +1073,69 @@ fn emitTreeChangesDiff(
     }
 }
 
-/// Runs `git diff` for index-vs-worktree (`rev_arg == null`), `a..b` tree-vs-tree, or `<rev>`-vs-worktree.
+fn emitTreeChanges(
+    repo: Repo,
+    changes: []const TreeChange,
+    opts: DiffOptions,
+    writer: *std.Io.Writer,
+) !void {
+    switch (opts.mode) {
+        .patch => try emitTreeChangesDiff(repo, changes, opts.quote_path, writer),
+        .stat => try emitDiffStat(repo, changes, opts.quote_path, "", writer),
+        .name_only => {
+            for (changes) |ch| {
+                try writePath(writer, ch.path, opts.quote_path);
+                try writer.writeByte('\n');
+            }
+        },
+        .name_status => {
+            for (changes) |ch| {
+                try writer.writeByte(changeStatusChar(ch.old_mode, ch.new_mode));
+                try writer.writeByte('\t');
+                try writePath(writer, ch.path, opts.quote_path);
+                try writer.writeByte('\n');
+            }
+        },
+    }
+}
+
+/// Runs `git diff` for index-vs-worktree, `--cached`/`--staged`, `a..b`, or `<rev>`-vs-worktree.
 pub fn runDiff(
     repo: Repo,
     rev_arg: ?[]const u8,
     pathspecs: *const Pathspecs,
-    quote_path: bool,
+    opts: DiffOptions,
     writer: *std.Io.Writer,
 ) !void {
+    if (opts.cached) {
+        const left_tree = if (rev_arg) |rev| blk: {
+            const rev_oid = try graph.resolveRev(repo, rev);
+            break :blk try worktree.tree(repo, rev_oid);
+        } else blk: {
+            const maybe_head = graph.resolveRev(repo, "HEAD") catch |err| switch (err) {
+                error.UnknownRef => null,
+                else => return err,
+            };
+            if (maybe_head) |head_oid| {
+                break :blk try worktree.tree(repo, head_oid);
+            }
+            break :blk try repo.allocator.alloc(worktree.Entry, 0);
+        };
+        defer worktree.free(repo, left_tree);
+
+        const idx = try worktree.indexWithMeta(repo);
+        defer worktree.free(repo, idx.entries);
+        ensureEntriesSorted(idx.entries);
+
+        const changes = try collectTreeChanges(repo.allocator, left_tree, idx.entries, pathspecs);
+        defer repo.allocator.free(changes);
+        return emitTreeChanges(repo, changes, opts, writer);
+    }
+
     const rev = rev_arg orelse {
         const idx = try worktree.indexWithMeta(repo);
         defer worktree.free(repo, idx.entries);
-        return diffEntriesAgainstWorktree(repo, idx.entries, idx.mtime_ns, pathspecs, quote_path, writer);
+        return diffEntriesAgainstWorktree(repo, idx.entries, idx.mtime_ns, pathspecs, opts, writer);
     };
 
     if (std.mem.find(u8, rev, "..")) |dots| {
@@ -976,13 +1150,13 @@ pub fn runDiff(
 
         const changes = try collectTreeChanges(repo.allocator, left_tree, right_tree, pathspecs);
         defer repo.allocator.free(changes);
-        return emitTreeChangesDiff(repo, changes, quote_path, writer);
+        return emitTreeChanges(repo, changes, opts, writer);
     }
 
     const rev_oid = try graph.resolveRev(repo, rev);
     const rev_tree = try worktree.tree(repo, rev_oid);
     defer worktree.free(repo, rev_tree);
-    return diffEntriesAgainstWorktree(repo, rev_tree, null, pathspecs, quote_path, writer);
+    return diffEntriesAgainstWorktree(repo, rev_tree, null, pathspecs, opts, writer);
 }
 
 pub const CivilDateTime = struct {
@@ -1100,6 +1274,73 @@ const FileStatEntry = struct {
     deletions: usize,
 };
 
+fn writeDiffStatEntries(
+    stats: []const FileStatEntry,
+    max_path_width: usize,
+    max_changes: usize,
+    total_ins: usize,
+    total_del: usize,
+    separator: []const u8,
+    writer: *std.Io.Writer,
+) !void {
+    const count_width = decimalWidth(max_changes);
+    try writer.writeAll(separator);
+    for (stats) |st| {
+        try writer.writeByte(' ');
+        try writer.writeAll(st.display_path);
+        const pad = max_path_width - st.display_path.len;
+        for (0..pad) |_| try writer.writeByte(' ');
+        try writer.writeAll(" | ");
+        if (st.is_binary) {
+            try writer.print("Bin {d} -> {d} bytes\n", .{ st.old_bytes, st.new_bytes });
+        } else {
+            const count = st.insertions + st.deletions;
+            const num_w = decimalWidth(count);
+            for (0..count_width - num_w) |_| try writer.writeByte(' ');
+            try writer.print("{d}", .{count});
+            if (count > 0) {
+                try writer.writeByte(' ');
+                var plus_bars: usize = st.insertions;
+                var minus_bars: usize = st.deletions;
+                if (max_changes != 0 and max_changes > max_stat_graph_width) {
+                    const scaled_total = @max(@as(usize, 1), (count * max_stat_graph_width) / max_changes);
+                    plus_bars = (st.insertions * scaled_total) / count;
+                    minus_bars = scaled_total - plus_bars;
+                    if (st.insertions > 0 and plus_bars == 0) {
+                        plus_bars = 1;
+                        if (minus_bars > 0) minus_bars -= 1;
+                    }
+                    if (st.deletions > 0 and minus_bars == 0) {
+                        minus_bars = 1;
+                        if (plus_bars > 0) plus_bars -= 1;
+                    }
+                }
+                for (0..plus_bars) |_| try writer.writeByte('+');
+                for (0..minus_bars) |_| try writer.writeByte('-');
+            }
+            try writer.writeByte('\n');
+        }
+    }
+
+    try writer.print(" {d} {s} changed", .{
+        stats.len,
+        if (stats.len == 1) "file" else "files",
+    });
+    if (total_ins > 0) {
+        try writer.print(", {d} {s}(+)", .{
+            total_ins,
+            if (total_ins == 1) "insertion" else "insertions",
+        });
+    }
+    if (total_del > 0) {
+        try writer.print(", {d} {s}(-)", .{
+            total_del,
+            if (total_del == 1) "deletion" else "deletions",
+        });
+    }
+    try writer.writeByte('\n');
+}
+
 fn emitDiffStat(
     repo: Repo,
     changes: []const TreeChange,
@@ -1121,13 +1362,6 @@ fn emitDiffStat(
     var total_del: usize = 0;
 
     for (changes) |ch| {
-        var path_out: std.Io.Writer.Allocating = .init(repo.allocator);
-        errdefer path_out.deinit();
-        try writePath(&path_out.writer, ch.path, quote_path);
-        const display_path = try path_out.toOwnedSlice();
-        errdefer repo.allocator.free(display_path);
-        if (display_path.len > max_path_width) max_path_width = display_path.len;
-
         const same_oid = std.mem.eql(u8, &ch.old_oid, &ch.new_oid);
         const old_data = if (ch.old_mode == null or same_oid)
             try repo.allocator.alloc(u8, 0)
@@ -1141,93 +1375,25 @@ fn emitDiffStat(
             try loadBlobBytes(repo, ch.new_oid);
         defer repo.allocator.free(new_data);
 
-        const binary = !same_oid and (isBinary(old_data) or isBinary(new_data));
-        var ins: usize = 0;
-        var del: usize = 0;
-        if (!same_oid and !binary) {
-            const old_lines = try splitLines(repo.allocator, old_data);
-            defer repo.allocator.free(old_lines);
-            const new_lines = try splitLines(repo.allocator, new_data);
-            defer repo.allocator.free(new_lines);
-            var ld = try diffLines(repo.allocator, old_lines, new_lines);
-            defer ld.deinit(repo.allocator);
-            ins = ld.insertions;
-            del = ld.deletions;
-        }
-        total_ins = try std.math.add(usize, total_ins, ins);
-        total_del = try std.math.add(usize, total_del, del);
-        const ch_total = try std.math.add(usize, ins, del);
-        if (ch_total > max_changes) max_changes = ch_total;
-
-        try stats.append(repo.allocator, .{
-            .display_path = display_path,
-            .is_binary = binary,
-            .old_bytes = old_data.len,
-            .new_bytes = new_data.len,
-            .insertions = ins,
-            .deletions = del,
-        });
+        try appendFileStat(
+            repo.allocator,
+            &stats,
+            ch.path,
+            quote_path,
+            same_oid,
+            old_data,
+            new_data,
+            &max_path_width,
+            &max_changes,
+            &total_ins,
+            &total_del,
+        );
     }
 
-    const count_width = decimalWidth(max_changes);
-    try writer.writeAll(separator);
-    for (stats.items) |st| {
-        try writer.writeByte(' ');
-        try writer.writeAll(st.display_path);
-        const pad = max_path_width - st.display_path.len;
-        for (0..pad) |_| try writer.writeByte(' ');
-        try writer.writeAll(" | ");
-        if (st.is_binary) {
-            try writer.print("Bin {d} -> {d} bytes\n", .{ st.old_bytes, st.new_bytes });
-        } else {
-            const count = st.insertions + st.deletions;
-            const num_w = decimalWidth(count);
-            for (0..count_width - num_w) |_| try writer.writeByte(' ');
-            try writer.print("{d}", .{count});
-            if (count > 0) {
-                try writer.writeByte(' ');
-                var plus_bars: usize = st.insertions;
-                var minus_bars: usize = st.deletions;
-                if (max_changes > max_stat_graph_width) {
-                    const scaled_total = @max(@as(usize, 1), (count * max_stat_graph_width) / max_changes);
-                    plus_bars = (st.insertions * scaled_total) / count;
-                    minus_bars = scaled_total - plus_bars;
-                    if (st.insertions > 0 and plus_bars == 0) {
-                        plus_bars = 1;
-                        if (minus_bars > 0) minus_bars -= 1;
-                    }
-                    if (st.deletions > 0 and minus_bars == 0) {
-                        minus_bars = 1;
-                        if (plus_bars > 0) plus_bars -= 1;
-                    }
-                }
-                for (0..plus_bars) |_| try writer.writeByte('+');
-                for (0..minus_bars) |_| try writer.writeByte('-');
-            }
-            try writer.writeByte('\n');
-        }
-    }
-
-    try writer.print(" {d} {s} changed", .{
-        stats.items.len,
-        if (stats.items.len == 1) "file" else "files",
-    });
-    if (total_ins > 0) {
-        try writer.print(", {d} {s}(+)", .{
-            total_ins,
-            if (total_ins == 1) "insertion" else "insertions",
-        });
-    }
-    if (total_del > 0) {
-        try writer.print(", {d} {s}(-)", .{
-            total_del,
-            if (total_del == 1) "deletion" else "deletions",
-        });
-    }
-    try writer.writeByte('\n');
+    try writeDiffStatEntries(stats.items, max_path_width, max_changes, total_ins, total_del, separator, writer);
 }
 
-/// Runs `git show` for a commit with optional `--stat`, `--patch`, and `--pretty=tformat:%h %ad %s --date=iso-strict`.
+/// Runs `git show` for a commit or `<rev>:<path>` blob.
 pub fn runShow(
     repo: Repo,
     rev_arg: ?[]const u8,
@@ -1236,6 +1402,20 @@ pub fn runShow(
     writer: *std.Io.Writer,
 ) !void {
     const rev = rev_arg orelse "HEAD";
+    if (std.mem.findScalar(u8, rev, ':')) |colon| {
+        const rev_part = if (colon == 0) "HEAD" else rev[0..colon];
+        const path_part = rev[colon + 1 ..];
+        const resolved = try graph.resolveRev(repo, rev_part);
+        const peeled = try graph.peelObject(repo, resolved);
+        defer repo.allocator.free(peeled.object.data);
+        var header: graph.CommitHeader = undefined;
+        try graph.parseCommitHeader(peeled.object.data, &header);
+        const blob_oid = (try treeBlobAt(repo, header.tree, path_part)) orelse return error.FileNotFound;
+        const blob_obj = try repo.object(blob_oid);
+        defer repo.allocator.free(blob_obj.data);
+        try writer.writeAll(blob_obj.data);
+        return;
+    }
     const resolved = try graph.resolveRev(repo, rev);
     const peeled = try graph.peelObject(repo, resolved);
     defer repo.allocator.free(peeled.object.data);

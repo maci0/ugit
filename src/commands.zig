@@ -77,7 +77,24 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                     const name = if (std.mem.startsWith(u8, value, "refs/heads/")) value[11..] else value;
                     try output.print("{s}\n", .{name});
                 } else try output.writeAll("HEAD\n");
-            } else try output.print("{s}\n", .{objects.formatOid(try graph.resolveRev(repo, args[0]))});
+            } else if (std.mem.eql(u8, args[0], "--is-inside-work-tree")) {
+                try output.writeAll("true\n");
+            } else if (std.mem.eql(u8, args[0], "--show-toplevel")) {
+                var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+                const len = try repo.dir.realPath(io, &path_buf);
+                try output.print("{s}\n", .{path_buf[0..len]});
+            } else if (std.mem.eql(u8, args[0], "--git-dir")) {
+                try writeGitDir(repo, output);
+            } else if (std.mem.eql(u8, args[0], "--short") or std.mem.startsWith(u8, args[0], "--short=")) {
+                const short_len: usize = if (std.mem.startsWith(u8, args[0], "--short=")) blk: {
+                    const parsed = try std.fmt.parseInt(usize, args[0]["--short=".len..], 10);
+                    break :blk @min(@max(parsed, 4), 40);
+                } else 7;
+                const hex = objects.formatOid(try graph.resolveRev(repo, args[1]));
+                try output.print("{s}\n", .{hex[0..short_len]});
+            } else {
+                try output.print("{s}\n", .{objects.formatOid(try graph.resolveRev(repo, args[0]))});
+            }
         },
         .remote => {
             const config = try repo.read("config");
@@ -105,6 +122,19 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                 const obj = try repo.object(oid);
                 defer allocator.free(obj.data);
                 try output.print("{s}\n", .{@tagName(obj.kind)});
+            } else if (std.mem.eql(u8, invocation.args[0], "-s")) {
+                const oid = try graph.resolveRev(repo, invocation.args[1]);
+                const obj = try repo.object(oid);
+                defer allocator.free(obj.data);
+                try output.print("{d}\n", .{obj.data.len});
+            } else if (std.mem.eql(u8, invocation.args[0], "-p")) {
+                const oid = try graph.resolveRev(repo, invocation.args[1]);
+                const obj = try repo.object(oid);
+                defer allocator.free(obj.data);
+                switch (obj.kind) {
+                    .blob, .commit, .tag => try output.writeAll(obj.data),
+                    .tree => try writePrettyTree(obj.data, output),
+                }
             } else {
                 _ = try graph.peel(repo, try graph.resolveRev(repo, invocation.args[1]));
             }
@@ -126,27 +156,66 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
             try output.print("{d}\n", .{count});
         },
         .branch => {
-            const current = try repo.head();
-            defer if (current) |name| allocator.free(name);
+            var show_all = false;
+            var show_remotes = false;
+            for (invocation.args) |arg| {
+                if (std.mem.eql(u8, arg, "-a") or std.mem.eql(u8, arg, "--all")) show_all = true;
+                if (std.mem.eql(u8, arg, "-r") or std.mem.eql(u8, arg, "--remotes")) show_remotes = true;
+            }
             const refs = try repo.refs();
             defer repo.freeRefs(refs);
-            std.mem.sort(Repo.Ref, refs, {}, struct {
-                fn less(_: void, a: Repo.Ref, b: Repo.Ref) bool {
-                    return std.mem.order(u8, a.name, b.name) == .lt;
+            sortRefsByName(refs);
+            if (!show_remotes or show_all) {
+                const current = try repo.head();
+                defer if (current) |name| allocator.free(name);
+                var worktree_heads = try collectWorktreeHeads(repo);
+                defer freeWorktreeHeads(allocator, &worktree_heads);
+                if (current == null) {
+                    const label = try detachedLabel(repo);
+                    defer allocator.free(label.name);
+                    try output.print("* (HEAD detached {s} {s})\n", .{ if (label.at) "at" else "from", label.name });
                 }
-            }.less);
-            var worktree_heads = try collectWorktreeHeads(repo);
-            defer freeWorktreeHeads(allocator, &worktree_heads);
-            if (current == null) {
-                const label = try detachedLabel(repo);
-                defer allocator.free(label.name);
-                try output.print("* (HEAD detached {s} {s})\n", .{ if (label.at) "at" else "from", label.name });
+                for (refs) |ref| {
+                    if (!std.mem.startsWith(u8, ref.name, "refs/heads/")) continue;
+                    const selected = if (current) |name| std.mem.eql(u8, name, ref.name) else false;
+                    const prefix: []const u8 = if (selected) "* " else if (worktree_heads.contains(ref.name)) "+ " else "  ";
+                    try output.print("{s}{s}\n", .{ prefix, ref.name[11..] });
+                }
             }
-            for (refs) |ref| {
-                if (!std.mem.startsWith(u8, ref.name, "refs/heads/")) continue;
-                const selected = if (current) |name| std.mem.eql(u8, name, ref.name) else false;
-                const prefix: []const u8 = if (selected) "* " else if (worktree_heads.contains(ref.name)) "+ " else "  ";
-                try output.print("{s}{s}\n", .{ prefix, ref.name[11..] });
+            if (show_all or show_remotes) {
+                const symrefs = try collectSymRefs(repo);
+                defer freeSymRefs(allocator, symrefs);
+                var ri: usize = 0;
+                var si: usize = 0;
+                while (ri < refs.len or si < symrefs.len) {
+                    while (ri < refs.len and !std.mem.startsWith(u8, refs[ri].name, "refs/remotes/")) ri += 1;
+                    while (si < symrefs.len and !std.mem.startsWith(u8, symrefs[si].name, "refs/remotes/")) si += 1;
+                    if (ri >= refs.len and si >= symrefs.len) break;
+                    const take_sym = if (ri >= refs.len)
+                        true
+                    else if (si >= symrefs.len)
+                        false
+                    else
+                        std.mem.order(u8, symrefs[si].name, refs[ri].name) == .lt;
+                    if (take_sym) {
+                        const sr = symrefs[si];
+                        si += 1;
+                        const target = if (std.mem.startsWith(u8, sr.target, "refs/remotes/")) sr.target[13..] else sr.target;
+                        if (show_all) {
+                            try output.print("  remotes/{s} -> {s}\n", .{ sr.name[13..], target });
+                        } else {
+                            try output.print("  {s} -> {s}\n", .{ sr.name[13..], target });
+                        }
+                    } else {
+                        const ref = refs[ri];
+                        ri += 1;
+                        if (show_all) {
+                            try output.print("  remotes/{s}\n", .{ref.name[13..]});
+                        } else {
+                            try output.print("  {s}\n", .{ref.name[13..]});
+                        }
+                    }
+                }
             }
         },
         .status => {
@@ -326,7 +395,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
         .reset => try mutate.reset(repo, try repo.resolve(invocation.args[1]), true, true),
         .checkout => {
             const args = invocation.args;
-            if (args.len == 3) try mutate.restore(repo) else {
+            if (args.len == 3 and std.mem.eql(u8, args[0], "-q") and std.mem.eql(u8, args[1], "--") and std.mem.eql(u8, args[2], ".")) {
+                try mutate.restore(repo);
+            } else if (findCheckoutNewBranch(args)) |new_branch| {
+                try mutate.checkoutNewBranch(repo, new_branch.name, new_branch.start);
+            } else {
                 const target_name = args[args.len - 1];
                 var branch_buf: [4096]u8 = undefined;
                 const target_branch = std.mem.print(&branch_buf, "refs/heads/{s}", .{target_name}) catch return error.InvalidRef;
@@ -377,15 +450,26 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
         .diff => {
             var rev_arg: ?[]const u8 = null;
             var pathspec_args: []const []const u8 = &.{};
+            var opts: diff.DiffOptions = .{ .quote_path = invocation.quote_path };
             for (invocation.args, 0..) |arg, i| {
                 if (std.mem.eql(u8, arg, "--")) {
                     pathspec_args = invocation.args[i + 1 ..];
                     break;
                 }
-                if (arg[0] != '-') rev_arg = arg;
+                if (std.mem.eql(u8, arg, "--cached") or std.mem.eql(u8, arg, "--staged")) {
+                    opts.cached = true;
+                } else if (std.mem.eql(u8, arg, "--stat")) {
+                    opts.mode = .stat;
+                } else if (std.mem.eql(u8, arg, "--name-only")) {
+                    opts.mode = .name_only;
+                } else if (std.mem.eql(u8, arg, "--name-status")) {
+                    opts.mode = .name_status;
+                } else if (arg[0] != '-') {
+                    rev_arg = arg;
+                }
             }
             const pathspecs = try diff.Pathspecs.parse(pathspec_args);
-            try diff.runDiff(repo, rev_arg, &pathspecs, invocation.quote_path, output);
+            try diff.runDiff(repo, rev_arg, &pathspecs, opts, output);
         },
         .show => {
             var rev_arg: ?[]const u8 = null;
@@ -462,6 +546,74 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                 }
             }
             try diff.runBlame(repo, rev_arg, path, start_line, end_line, output);
+        },
+        .ls_files => {
+            var pathspec_args: []const []const u8 = invocation.args;
+            for (invocation.args, 0..) |arg, i| {
+                if (std.mem.eql(u8, arg, "--")) {
+                    pathspec_args = invocation.args[i + 1 ..];
+                    break;
+                }
+            }
+            const pathspecs = try diff.Pathspecs.parse(pathspec_args);
+            const idx = try worktree.indexWithMeta(repo);
+            defer worktree.free(repo, idx.entries);
+            ensureSorted(idx.entries);
+            for (idx.entries) |entry| {
+                if (pathspecs.len > 0 and !try pathspecs.matches(entry.path)) continue;
+                try writePath(output, entry.path, invocation.quote_path);
+                try output.writeByte('\n');
+            }
+        },
+        .show_ref => {
+            var heads_only = false;
+            var tags_only = false;
+            for (invocation.args) |arg| {
+                if (std.mem.eql(u8, arg, "--heads")) heads_only = true;
+                if (std.mem.eql(u8, arg, "--tags")) tags_only = true;
+            }
+            const refs = try repo.refs();
+            defer repo.freeRefs(refs);
+            sortRefsByName(refs);
+            const symrefs = try collectSymRefs(repo);
+            defer freeSymRefs(allocator, symrefs);
+            var matched: usize = 0;
+            var ri: usize = 0;
+            var si: usize = 0;
+            while (ri < refs.len or si < symrefs.len) {
+                while (si < symrefs.len and symrefs[si].oid == null) si += 1;
+                if (ri >= refs.len and si >= symrefs.len) break;
+                const take_sym = if (ri >= refs.len)
+                    true
+                else if (si >= symrefs.len)
+                    false
+                else
+                    std.mem.order(u8, symrefs[si].name, refs[ri].name) == .lt;
+                const name = if (take_sym) symrefs[si].name else refs[ri].name;
+                const oid = if (take_sym) (symrefs[si].oid orelse {
+                    si += 1;
+                    continue;
+                }) else refs[ri].oid;
+                if (take_sym) si += 1 else ri += 1;
+                if (heads_only or tags_only) {
+                    const keep = (heads_only and std.mem.startsWith(u8, name, "refs/heads/")) or
+                        (tags_only and std.mem.startsWith(u8, name, "refs/tags/"));
+                    if (!keep) continue;
+                }
+                const hex = objects.formatOid(oid);
+                try output.print("{s} {s}\n", .{ &hex, name });
+                matched += 1;
+            }
+            return if (matched == 0) 1 else 0;
+        },
+        .tag => {
+            const refs = try repo.refs();
+            defer repo.freeRefs(refs);
+            sortRefsByName(refs);
+            for (refs) |ref| {
+                if (!std.mem.startsWith(u8, ref.name, "refs/tags/")) continue;
+                try output.print("{s}\n", .{ref.name[10..]});
+            }
         },
     }
     return 0;
@@ -872,4 +1024,125 @@ fn latestTaggedCommit(repo: Repo, out: *std.Io.Writer) !void {
         }
     }
     if (selected) |oid| try out.print("{s}\n", .{objects.formatOid(oid)});
+}
+
+fn sortRefsByName(refs: []Repo.Ref) void {
+    std.mem.sort(Repo.Ref, refs, {}, struct {
+        fn less(_: void, a: Repo.Ref, b: Repo.Ref) bool {
+            return std.mem.order(u8, a.name, b.name) == .lt;
+        }
+    }.less);
+}
+
+fn writeGitDir(repo: Repo, out: *std.Io.Writer) !void {
+    const pointer = repo.dir.readFileAlloc(repo.io, ".git", repo.allocator, .limited(4096)) catch |err| switch (err) {
+        error.IsDir => {
+            try out.writeAll(".git\n");
+            return;
+        },
+        else => return err,
+    };
+    defer repo.allocator.free(pointer);
+    if (!std.mem.startsWith(u8, pointer, "gitdir: ")) return error.InvalidGitDirectory;
+    const target = std.mem.trimEnd(u8, pointer[8..], "\r\n");
+    // misra-lint: allow deprecated_api std.fs.path.isAbsolute is current; this is not deprecated std.Io.Dir.path.
+    if (std.fs.path.isAbsolute(target)) {
+        try out.print("{s}\n", .{target});
+    } else {
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const len = try repo.git.realPath(repo.io, &path_buf);
+        try out.print("{s}\n", .{path_buf[0..len]});
+    }
+}
+
+fn writePrettyTree(data: []const u8, out: *std.Io.Writer) !void {
+    var offset: usize = 0;
+    while (offset < data.len) {
+        const rest = data[offset..];
+        const space = std.mem.findScalar(u8, rest, ' ') orelse return error.InvalidTree;
+        const zero = std.mem.findScalar(u8, rest, 0) orelse return error.InvalidTree;
+        if (zero <= space or rest.len - zero - 1 < 20) return error.InvalidTree;
+        const mode = try std.fmt.parseInt(u32, rest[0..space], 8);
+        const name = rest[space + 1 .. zero];
+        const oid: objects.Oid = rest[zero + 1 ..][0..20].*;
+        const kind_str: []const u8 = switch (mode) {
+            0o40000 => "tree",
+            0o100644, 0o100755, 0o120000 => "blob",
+            0o160000 => "commit",
+            else => return error.InvalidTree,
+        };
+        const hex = objects.formatOid(oid);
+        try out.print("{o:0>6} {s} {s}\t{s}\n", .{ mode, kind_str, &hex, name });
+        offset += zero + 21;
+    }
+}
+
+fn findCheckoutNewBranch(args: []const []const u8) ?struct { name: []const u8, start: ?[]const u8 } {
+    var i: usize = 0;
+    if (i < args.len and std.mem.eql(u8, args[i], "-q")) i += 1;
+    if (i + 1 < args.len and std.mem.eql(u8, args[i], "-b")) {
+        const start: ?[]const u8 = if (i + 2 < args.len) args[i + 2] else null;
+        return .{ .name = args[i + 1], .start = start };
+    }
+    return null;
+}
+
+const SymRef = struct {
+    name: []u8,
+    target: []u8,
+    oid: ?objects.Oid,
+};
+
+fn freeSymRefs(allocator: std.mem.Allocator, list: []SymRef) void {
+    for (list) |item| {
+        allocator.free(item.name);
+        allocator.free(item.target);
+    }
+    allocator.free(list);
+}
+
+fn collectSymRefs(repo: Repo) ![]SymRef {
+    var list: std.ArrayList(SymRef) = .empty;
+    errdefer {
+        for (list.items) |item| {
+            repo.allocator.free(item.name);
+            repo.allocator.free(item.target);
+        }
+        list.deinit(repo.allocator);
+    }
+    const refs_dir = repo.common.openDir(repo.io, "refs", .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return list.toOwnedSlice(repo.allocator),
+        else => return err,
+    };
+    defer refs_dir.close(repo.io);
+    var walker = try refs_dir.walk(repo.allocator);
+    defer Repo.finishWalk(&walker, repo.io);
+    var visits: usize = 0;
+    var path_buf: [4096]u8 = undefined;
+    while (try walker.next(repo.io)) |entry| {
+        visits += 1;
+        if (visits > Repo.max_refs) return error.TooManyRefs;
+        if (entry.kind != .file) continue;
+        const path = try std.mem.print(&path_buf, "refs/{s}", .{entry.path});
+        const bytes = try repo.read(path);
+        defer repo.allocator.free(bytes);
+        if (!std.mem.startsWith(u8, bytes, "ref: ")) continue;
+        const target = std.mem.trim(u8, bytes[5..], "\r\n");
+        const oid = repo.resolve(target) catch |err| switch (err) {
+            error.UnknownRef => null,
+            else => return err,
+        };
+        if (list.items.len >= Repo.max_refs) return error.TooManyRefs;
+        try list.ensureUnusedCapacity(repo.allocator, 1);
+        const owned_name = try repo.allocator.dupe(u8, path);
+        errdefer repo.allocator.free(owned_name);
+        const owned_target = try repo.allocator.dupe(u8, target);
+        list.appendAssumeCapacity(.{ .name = owned_name, .target = owned_target, .oid = oid });
+    }
+    std.mem.sort(SymRef, list.items, {}, struct {
+        fn less(_: void, a: SymRef, b: SymRef) bool {
+            return std.mem.order(u8, a.name, b.name) == .lt;
+        }
+    }.less);
+    return list.toOwnedSlice(repo.allocator);
 }

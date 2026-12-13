@@ -26,6 +26,9 @@ pub const Command = enum {
     diff,
     show,
     blame,
+    ls_files,
+    show_ref,
+    tag,
 };
 
 pub const Invocation = struct {
@@ -202,6 +205,20 @@ fn validateBlame(args: []const []const u8) ParseError!void {
     }
 }
 
+fn validateCheckout(args: []const []const u8) ParseError!void {
+    if (args.len == 1 and args[0][0] != '-') return;
+    if (args.len == 2 and eq(args[0], "-q") and args[1][0] != '-') return;
+    if (args.len == 3 and eq(args[0], "-q") and eq(args[1], "--") and eq(args[2], ".")) return;
+    var i: usize = 0;
+    if (i < args.len and eq(args[i], "-q")) i += 1;
+    if (i + 1 < args.len and eq(args[i], "-b") and args[i + 1][0] != '-') {
+        const rest = args[i + 2 ..];
+        if (rest.len == 0) return;
+        if (rest.len == 1 and rest[0][0] != '-') return;
+    }
+    return error.InvalidArguments;
+}
+
 fn validate(command: Command, args: []const []const u8) ParseError!void {
     switch (command) {
         .status => {
@@ -214,12 +231,22 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
             }
         },
         .branch => {
-            if (args.len == 1 and eq(args[0], "--no-color")) return;
-            if (args.len != 2 or !eq(args[0], "--list") or !eq(args[1], "--no-color")) return error.InvalidArguments;
+            if (try operands(args, &.{ "--list", "--no-color", "-a", "--all", "-r", "--remotes" }, &.{}) != 0) {
+                return error.InvalidArguments;
+            }
         },
         .rev_parse => {
-            if (args.len == 1 and args[0][0] != '-') return;
-            if (args.len != 2 or !eq(args[0], "--abbrev-ref") or !eq(args[1], "HEAD")) return error.InvalidArguments;
+            if (args.len == 1) {
+                if (args[0][0] != '-') return;
+                if (isOneOf(args[0], &.{ "--show-toplevel", "--git-dir", "--is-inside-work-tree" })) return;
+                return error.InvalidArguments;
+            }
+            if (args.len == 2) {
+                if (eq(args[0], "--abbrev-ref") and eq(args[1], "HEAD")) return;
+                if (eq(args[0], "--short") and args[1][0] != '-') return;
+                if (std.mem.startsWith(u8, args[0], "--short=") and isDecimalCount(args[0]["--short=".len..]) and args[1][0] != '-') return;
+            }
+            return error.InvalidArguments;
         },
         .fetch => {
             if (try operands(args, &.{ "--all", "--prune", "--progress", "-p" }, &.{}) > 1) return error.InvalidArguments;
@@ -238,11 +265,7 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
         .reset => {
             if (args.len != 2 or !eq(args[0], "--hard") or args[1][0] == '-') return error.InvalidArguments;
         },
-        .checkout => {
-            if (args.len == 1 and args[0][0] != '-') return;
-            if (args.len == 2 and eq(args[0], "-q") and args[1][0] != '-') return;
-            if (args.len != 3 or !eq(args[0], "-q") or !eq(args[1], "--") or !eq(args[2], ".")) return error.InvalidArguments;
-        },
+        .checkout => try validateCheckout(args),
         .clean => {
             if (args.len == 1 and eq(args[0], "-fd")) return;
             if (args.len != 2 or !eq(args[0], "-d") or !eq(args[1], "-f")) return error.InvalidArguments;
@@ -254,7 +277,9 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
             if (args.len != 2) return error.InvalidArguments;
             const is_exists = eq(args[0], "-e") and std.mem.endsWith(u8, args[1], "^{commit}");
             const is_type = eq(args[0], "-t") and args[1][0] != '-';
-            if (!is_exists and !is_type) return error.InvalidArguments;
+            const is_size = eq(args[0], "-s") and args[1][0] != '-';
+            const is_pretty = eq(args[0], "-p") and args[1][0] != '-';
+            if (!is_exists and !is_type and !is_size and !is_pretty) return error.InvalidArguments;
         },
         .remote => {
             if (args.len == 0) return;
@@ -277,7 +302,15 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
         },
         .diff => {
             const split = splitDashDash(args);
-            if (try operands(split.head, &.{"--no-color"}, &.{}) > 1) {
+            const diff_flags: []const []const u8 = &.{
+                "--no-color",
+                "--cached",
+                "--staged",
+                "--stat",
+                "--name-only",
+                "--name-status",
+            };
+            if (try operands(split.head, diff_flags, &.{}) > 1) {
                 return error.InvalidArguments;
             }
         },
@@ -295,6 +328,22 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
             }
         },
         .blame => try validateBlame(args),
+        .ls_files => {
+            const split = splitDashDash(args);
+            if (split.tail != null) {
+                if (split.head.len != 0) return error.InvalidArguments;
+            } else {
+                _ = try operands(split.head, &.{}, &.{});
+            }
+        },
+        .show_ref => {
+            if (try operands(args, &.{ "--heads", "--tags" }, &.{}) != 0) return error.InvalidArguments;
+        },
+        .tag => {
+            if (args.len == 0) return;
+            if (args.len == 1 and (eq(args[0], "-l") or eq(args[0], "--list"))) return;
+            return error.InvalidArguments;
+        },
     }
 }
 
@@ -309,7 +358,7 @@ test "accept caller commands and reject unrelated Git commands" {
     try std.testing.expectError(error.UnsupportedCommand, parse(&.{ "push", "origin" }));
     try std.testing.expectError(error.UnsupportedCommand, parse(&.{ "merge", "main" }));
     try std.testing.expectError(error.UnsupportedCommand, parse(&.{ "rebase", "main" }));
-    try std.testing.expectError(error.UnsupportedCommand, parse(&.{ "tag", "v1" }));
+    try std.testing.expectError(error.InvalidArguments, parse(&.{ "tag", "v1" }));
     try std.testing.expectError(error.InvalidArguments, parse(&.{ "reset", "--soft", "HEAD" }));
     try std.testing.expectError(error.InvalidArguments, parse(&.{ "-C", "/repo" }));
     try std.testing.expectError(error.InvalidArguments, parse(&.{ "status", "--porcelain", "a\x00b" }));
@@ -379,6 +428,10 @@ test "microagent global options and read-only command forms" {
         &.{ "log", "--oneline", "--no-color", "--max-count=50", "HEAD", "--", ":(exclude,icase).env" },
         &.{ "diff", "--no-color", "--", ":(exclude,icase).env" },
         &.{ "diff", "--no-color", "HEAD", "--", "src/main.zig" },
+        &.{ "diff", "--cached", "--no-color" },
+        &.{ "diff", "--staged", "--stat" },
+        &.{ "diff", "--name-only", "HEAD~1..HEAD" },
+        &.{ "diff", "--name-status", "HEAD~1..HEAD" },
         &.{"diff"},
         &.{
             "show",
@@ -391,10 +444,29 @@ test "microagent global options and read-only command forms" {
             "--",
             ":(exclude,icase)*.pem",
         },
+        &.{ "show", "HEAD:src/main.zig" },
         &.{ "blame", "-L", "1,100", "HEAD", "--", "src/main.zig" },
         &.{ "blame", "-L", "1,100", "src/main.zig" },
         &.{ "blame", "HEAD", "src/main.zig" },
         &.{ "blame", "--", "src/main.zig" },
+        &.{ "rev-parse", "--show-toplevel" },
+        &.{ "rev-parse", "--git-dir" },
+        &.{ "rev-parse", "--is-inside-work-tree" },
+        &.{ "rev-parse", "--short", "HEAD" },
+        &.{ "rev-parse", "--short=10", "HEAD" },
+        &.{"ls-files"},
+        &.{ "ls-files", "--", "src" },
+        &.{ "cat-file", "-s", "HEAD" },
+        &.{ "cat-file", "-p", "HEAD" },
+        &.{"show-ref"},
+        &.{ "show-ref", "--heads" },
+        &.{ "show-ref", "--tags" },
+        &.{ "branch", "-a", "--no-color" },
+        &.{ "branch", "-r", "--no-color" },
+        &.{"tag"},
+        &.{ "tag", "-l" },
+        &.{ "checkout", "-b", "feature" },
+        &.{ "checkout", "-q", "-b", "feature", "HEAD~1" },
     };
     for (examples) |args| _ = try parse(args);
 
@@ -407,7 +479,7 @@ test "microagent global options and read-only command forms" {
     try std.testing.expectError(error.InvalidArguments, parse(&.{ "log", "--oneline", "-n" }));
     try std.testing.expectError(error.InvalidArguments, parse(&.{ "log", "--oneline", "-n", "abc" }));
     try std.testing.expectError(error.InvalidArguments, parse(&.{ "log", "--oneline", "a", "b" }));
-    try std.testing.expectError(error.InvalidArguments, parse(&.{ "diff", "--cached" }));
+    try std.testing.expectError(error.InvalidArguments, parse(&.{ "diff", "--word-diff" }));
     try std.testing.expectError(error.InvalidArguments, parse(&.{ "diff", "a", "b" }));
     try std.testing.expectError(error.InvalidArguments, parse(&.{ "show", "--pretty=raw", "HEAD" }));
     try std.testing.expectError(error.InvalidArguments, parse(&.{ "show", "a", "b" }));
@@ -418,4 +490,7 @@ test "microagent global options and read-only command forms" {
     try std.testing.expectError(error.InvalidArguments, parse(&.{ "blame", "HEAD", "--", "a", "b" }));
     try std.testing.expectError(error.InvalidArguments, parse(&.{ "blame", "a", "b", "--", "c" }));
     try std.testing.expectError(error.InvalidArguments, parse(&.{ "blame", "a", "b", "c" }));
+    try std.testing.expectError(error.InvalidArguments, parse(&.{ "checkout", "-b" }));
+    try std.testing.expectError(error.InvalidArguments, parse(&.{ "rev-parse", "--short=abc", "HEAD" }));
+    try std.testing.expectError(error.InvalidArguments, parse(&.{ "show-ref", "--verify" }));
 }

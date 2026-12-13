@@ -63,8 +63,9 @@ def main():
         worktree_repo = directory / 'linked-worktree'
         git('worktree', 'add', '-b', 'linked', str(worktree_repo), 'main')
         assert checked([binary, '-C', worktree_repo, 'rev-parse', 'HEAD']) == git('rev-parse', 'HEAD')
+        assert checked([binary, '-C', worktree_repo, 'rev-parse', '--git-dir']) == checked(['git', '-C', worktree_repo, 'rev-parse', '--git-dir'])
         assert checked([binary, '-C', worktree_repo, 'status', '--porcelain']) == b''
-        total = 2
+        total = 3
         def compare(*argv, returncode=0, sorted_lines=False):
             nonlocal total
             expected = run(['git', '-C', repo, *argv])
@@ -78,8 +79,22 @@ def main():
         compare('rev-parse', 'HEAD')
         compare('rev-parse', '--abbrev-ref', 'HEAD')
         compare('rev-parse', 'origin/main')
+        compare('rev-parse', '--show-toplevel')
+        compare('rev-parse', '--git-dir')
+        compare('rev-parse', '--is-inside-work-tree')
+        compare('rev-parse', '--short', 'HEAD')
+        compare('rev-parse', '--short=10', 'HEAD')
         compare('branch', '--list', '--no-color')
         compare('branch', '--no-color')
+        compare('branch', '-a', '--no-color')
+        compare('branch', '-r', '--no-color')
+        compare('show-ref')
+        compare('show-ref', '--heads')
+        compare('show-ref', '--tags')
+        compare('tag')
+        compare('tag', '-l')
+        compare('ls-files')
+        compare('ls-files', '--', 'src')
         compare('rev-list', '--tags', '--max-count=1')
         compare('remote')
         compare('remote', 'get-url', 'origin')
@@ -120,11 +135,22 @@ def main():
         head_blob = git('rev-parse', 'HEAD:tracked').strip().decode()
         compare('cat-file', '-t', head_tree)
         compare('cat-file', '-t', head_blob)
+        compare('cat-file', '-s', 'HEAD')
+        compare('cat-file', '-s', head_blob)
+        compare('cat-file', '-p', 'HEAD')
+        compare('cat-file', '-p', head_tree)
+        compare('cat-file', '-p', head_blob)
+        compare('cat-file', '-p', 'v1.1.0')
+        compare('show', 'HEAD:tracked')
+        compare('show', 'HEAD~1:src/code.zig')
         compare('--no-pager', '-c', 'core.quotePath=false', 'log', '--oneline', '--no-color', '-n', '5')
         compare('--no-pager', '-c', 'core.quotePath=false', 'log', '--oneline', '--no-color', '-n', '5', '--')
         compare('--no-pager', '-c', 'core.quotePath=false', 'log', '--oneline', '--no-color', '-n', '5', 'HEAD~2', '--', 'tracked')
         compare('--no-pager', '-c', 'core.quotePath=false', 'diff', '--no-color')
         compare('--no-pager', '-c', 'core.quotePath=false', 'diff', '--no-color', 'HEAD~1..HEAD')
+        compare('diff', '--name-only', 'HEAD~1..HEAD')
+        compare('diff', '--name-status', 'HEAD~1..HEAD')
+        compare('diff', '--stat', 'HEAD~1..HEAD')
         compare('--no-pager', '-c', 'core.quotePath=false', 'show', '--no-color', '--stat', '--patch', '--pretty=tformat:%h %ad %s', '--date=iso-strict', initial.decode(), '--')
         compare('--no-pager', '-c', 'core.quotePath=false', 'blame', '-L', '1,5', 'HEAD', '--', 'tracked')
         compare('--no-pager', '-c', 'core.quotePath=false', 'blame', '-L', '1,1', '--', 'src/code.zig')
@@ -162,13 +188,35 @@ def main():
             assert expected.stdout == actual.stdout, (argv, expected.stdout, actual.stdout, actual.stderr)
             total += 1
         compare_ma('--no-pager', '-c', 'core.quotePath=false', 'diff', '--no-color')
+        compare_ma('--no-pager', '-c', 'core.quotePath=false', 'diff', '--stat')
+        compare_ma('--no-pager', '-c', 'core.quotePath=false', 'diff', '--name-only')
+        compare_ma('--no-pager', '-c', 'core.quotePath=false', 'diff', '--name-status')
         compare_ma('--no-pager', '-c', 'core.quotePath=false', 'diff', '--no-color', 'HEAD~1..HEAD')
+        compare_ma('--no-pager', '-c', 'core.quotePath=false', 'diff', '--name-only', 'HEAD~1..HEAD')
+        compare_ma('--no-pager', '-c', 'core.quotePath=false', 'diff', '--name-status', 'HEAD~1..HEAD')
         compare_ma('--no-pager', '-c', 'core.quotePath=false', 'diff', '--no-color', 'HEAD~1', '--', ':(exclude,icase).env', ':(exclude,icase)**/.env', ':(exclude,icase)*.pem')
         compare_ma('--no-pager', '-c', 'core.quotePath=false', 'show', '--no-color', '--stat', '--patch', '--pretty=tformat:%h %ad %s', '--date=iso-strict', 'HEAD', '--', ':(exclude,icase).env', ':(exclude,icase)*.pem')
         compare_ma('--no-pager', '-c', 'core.quotePath=false', 'show', '--no-color', '--stat', '--patch', '--pretty=tformat:%h %ad %s', '--date=iso-strict', ma_root, '--')
+        compare_ma('show', 'HEAD:src/code.zig')
+        compare_ma('show', 'HEAD~1:src/code.zig')
         compare_ma('--no-pager', '-c', 'core.quotePath=false', 'blame', '-L', '1,5', 'HEAD', '--', 'src/code.zig')
-        ma_git('checkout', '--', '.')
+        (ma_repo / 'staged.txt').write_text('staged line 1\nstaged line 2\n')
+        ma_git('add', 'staged.txt', 'src/code.zig')
+        compare_ma('diff', '--cached', '--no-color')
+        compare_ma('diff', '--staged', '--stat')
+        compare_ma('diff', '--cached', '--name-only')
+        compare_ma('diff', '--cached', '--name-status')
+        ma_git('reset', '--hard', 'HEAD')
         compare_ma('--no-pager', '-c', 'core.quotePath=false', 'blame', '-L', '1,5', '--', 'src/code.zig')
+        ma_head = ma_git('rev-parse', 'HEAD')
+        checked([binary, '-C', ma_repo, 'checkout', '-q', '-b', 'feature-test'])
+        assert checked([binary, '-C', ma_repo, 'rev-parse', '--abbrev-ref', 'HEAD']) == b'feature-test\n'
+        assert checked([binary, '-C', ma_repo, 'rev-parse', 'HEAD']) == ma_head
+        assert run([binary, '-C', ma_repo, 'checkout', '-q', '-b', 'feature-test']).returncode != 0
+        checked([binary, '-C', ma_repo, 'checkout', '-q', '-b', 'feature-root', 'HEAD~1'])
+        assert checked([binary, '-C', ma_repo, 'rev-parse', '--abbrev-ref', 'HEAD']) == b'feature-root\n'
+        assert checked([binary, '-C', ma_repo, 'rev-parse', 'HEAD']).strip().decode() == ma_root
+        total += 6
         checked([binary, '-C', repo, 'reset', '--hard', initial.decode()])
         compare('status', '--porcelain')
         compare('rev-parse', 'HEAD')
@@ -263,8 +311,9 @@ def main():
             assert checked(['git', '-C', destination, 'rev-parse', 'HEAD']) == original_head
             assert not (destination / '.git/index.lock').exists()
             assert run([binary, '-C', destination, 'fsck', '--full']).returncode != 0
-            for command in ['init', 'add', 'commit', 'push', 'merge', 'rebase', 'tag']:
+            for command in ['init', 'add', 'commit', 'push', 'merge', 'rebase']:
                 assert run([binary, command]).returncode != 0
+            assert run([binary, 'tag', 'v9.9.9']).returncode != 0
             total += 20
         finally:
             server.shutdown()
