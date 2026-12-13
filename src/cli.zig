@@ -372,8 +372,10 @@ test "microagent global options and read-only command forms" {
     const examples: []const []const []const u8 = &.{
         &.{ "cat-file", "-t", "HEAD" },
         &.{ "status", "--short", "--branch" },
+        &.{ "status", "--short", "--branch", "--" },
         &.{ "status", "--short", "--", ":(exclude,icase).env" },
         &.{ "log", "--oneline", "--no-color", "-n", "50" },
+        &.{ "log", "--oneline", "--no-color", "-n", "5", "--" },
         &.{ "log", "--oneline", "--no-color", "--max-count=50", "HEAD", "--", ":(exclude,icase).env" },
         &.{ "diff", "--no-color", "--", ":(exclude,icase).env" },
         &.{ "diff", "--no-color", "HEAD", "--", "src/main.zig" },

@@ -58,20 +58,17 @@ const BitReader = struct {
     }
 
     inline fn refill(self: *BitReader) void {
-        if (self.input.len - self.pos >= 8) {
-            const word = std.mem.readInt(u64, self.input[self.pos..][0..8], .little);
-            const bytes_loaded: u6 = (63 - self.nbits) >> 3;
-            const new_nbits: u6 = self.nbits + (bytes_loaded << 3);
-            const mask: u64 = (@as(u64, 1) << new_nbits) - 1;
-            self.bits = (self.bits | (word << self.nbits)) & mask;
-            self.nbits = new_nbits;
-            self.pos += bytes_loaded;
-        } else {
-            while (self.nbits <= 55 and self.pos < self.input.len) {
-                self.bits |= @as(u64, self.input[self.pos]) << self.nbits;
-                self.nbits += 8;
-                self.pos += 1;
-            }
+        if (self.nbits <= 31 and self.input.len - self.pos >= 4) {
+            const word: u64 = std.mem.readInt(u32, self.input[self.pos..][0..4], .little);
+            self.bits |= word << self.nbits;
+            self.nbits += 32;
+            self.pos += 4;
+            return;
+        }
+        while (self.nbits <= 55 and self.pos < self.input.len) {
+            self.bits |= @as(u64, self.input[self.pos]) << self.nbits;
+            self.nbits += 8;
+            self.pos += 1;
         }
     }
 
@@ -172,14 +169,14 @@ const PrecodeTable = DirectTable(7);
 const FixedLitTable = DirectTable(9);
 const FixedDstTable = DirectTable(5);
 const DynLitTable = TwoLevelTable(9, 512);
-const DynDstTable = TwoLevelTable(9, 512);
+const DynDstTable = TwoLevelTable(7, 256);
 
 fn buildDirectTable(
     comptime table_bits: u4,
+    out: *DirectTable(table_bits),
     lengths: []const u4,
-) InflateError!DirectTable(table_bits) {
+) InflateError!void {
     const table_size: usize = @as(usize, 1) << table_bits;
-    var table: DirectTable(table_bits) = .{ .lut = @splat(0) };
 
     var bl_count: [max_code_bits + 1]u16 = @splat(0);
     var max_len: usize = 0;
@@ -218,25 +215,21 @@ fn buildDirectTable(
         const entry: u16 = (sym_u16 << 4) | @as(u16, len);
         var idx: usize = rev;
         while (idx < table_size) : (idx += step) {
-            table.lut[idx] = entry;
+            out.lut[idx] = entry;
         }
     }
-    return table;
 }
 
 fn buildTwoLevelTable(
     comptime primary_bits: u4,
     comptime secondary_cap: usize,
+    out: *TwoLevelTable(primary_bits, secondary_cap),
     lengths: []const u4,
     allow_empty: bool,
     allow_single: bool,
-) InflateError!TwoLevelTable(primary_bits, secondary_cap) {
+) InflateError!void {
     const primary_size: usize = @as(usize, 1) << primary_bits;
     const primary_mask: usize = primary_size - 1;
-    var table: TwoLevelTable(primary_bits, secondary_cap) = .{
-        .primary = @splat(0),
-        .secondary = @splat(0),
-    };
 
     var bl_count: [max_code_bits + 1]u16 = @splat(0);
     var max_len: usize = 0;
@@ -248,7 +241,10 @@ fn buildTwoLevelTable(
         }
     }
     if (max_len == 0) {
-        if (allow_empty) return table;
+        if (allow_empty) {
+            out.primary = @splat(0);
+            return;
+        }
         return error.InvalidHuffmanTree;
     }
 
@@ -262,6 +258,7 @@ fn buildTwoLevelTable(
         if (!(allow_single and max_len == 1 and bl_count[1] == 1)) {
             return error.InvalidHuffmanTree;
         }
+        out.primary = @splat(0);
     }
 
     var next_code: [max_code_bits + 1]u16 = @splat(0);
@@ -283,10 +280,10 @@ fn buildTwoLevelTable(
             const entry: u16 = (sym_u16 << 4) | @as(u16, len);
             var idx: usize = rev;
             while (idx < primary_size) : (idx += step) {
-                table.primary[idx] = entry;
+                out.primary[idx] = entry;
             }
         }
-        return table;
+        return;
     }
 
     // Pass 1: fill primary direct entries and record required subtable bit-widths.
@@ -304,7 +301,7 @@ fn buildTwoLevelTable(
             const entry: u16 = (sym_u16 << 4) | @as(u16, len);
             var idx: usize = rev;
             while (idx < primary_size) : (idx += step) {
-                table.primary[idx] = entry;
+                out.primary[idx] = entry;
             }
         } else {
             const prefix = rev & primary_mask;
@@ -323,7 +320,7 @@ fn buildTwoLevelTable(
         if (sub_size > secondary_cap - sub_used) return error.InvalidHuffmanTree;
         const off_u16 = std.math.cast(u16, sub_used) orelse return error.InvalidHuffmanTree;
         if (off_u16 > 0x7ff) return error.InvalidHuffmanTree;
-        table.primary[prefix] = 0x8000 | (off_u16 << 4) | @as(u16, sb);
+        out.primary[prefix] = 0x8000 | (off_u16 << 4) | @as(u16, sb);
         sub_used += sub_size;
     }
 
@@ -335,7 +332,7 @@ fn buildTwoLevelTable(
         const shift: u4 = @truncate(16 - @as(u5, len));
         const rev: usize = @bitReverse(c) >> shift;
         const prefix = rev & primary_mask;
-        const prim = table.primary[prefix];
+        const prim = out.primary[prefix];
         const sb: u4 = @truncate(prim & 0x0f);
         const sub_off: usize = (prim >> 4) & 0x7ff;
         const sub_size: usize = @as(usize, 1) << sb;
@@ -346,11 +343,9 @@ fn buildTwoLevelTable(
         const entry: u16 = (sym_u16 << 4) | @as(u16, sub_len);
         var idx: usize = sub_rev;
         while (idx < sub_size) : (idx += step) {
-            table.secondary[sub_off + idx] = entry;
+            out.secondary[sub_off + idx] = entry;
         }
     }
-
-    return table;
 }
 
 const fixed_lit_table: FixedLitTable = blk: {
@@ -360,13 +355,17 @@ const fixed_lit_table: FixedLitTable = blk: {
     for (144..256) |i| lengths[i] = 9;
     for (256..280) |i| lengths[i] = 7;
     for (280..288) |i| lengths[i] = 8;
-    break :blk buildDirectTable(9, &lengths) catch @compileError("invalid fixed literal table");
+    var table: FixedLitTable = undefined;
+    buildDirectTable(9, &table, &lengths) catch @compileError("invalid fixed literal table");
+    break :blk table;
 };
 
 const fixed_dst_table: FixedDstTable = blk: {
     @setEvalBranchQuota(4000);
     const lengths: [32]u4 = @splat(5);
-    break :blk buildDirectTable(5, &lengths) catch @compileError("invalid fixed distance table");
+    var table: FixedDstTable = undefined;
+    buildDirectTable(5, &table, &lengths) catch @compileError("invalid fixed distance table");
+    break :blk table;
 };
 
 fn decodeHuffmanBlock(
@@ -383,7 +382,7 @@ fn decodeHuffmanBlock(
     const max_remaining = output.len - pos;
     var step: usize = 0;
     while (step <= max_remaining) : (step += 1) {
-        if (br.nbits < 48) br.refill();
+        if (br.nbits < 20) br.refill();
         const sym = try lit_table.decode(br);
         if (sym < 256) {
             if (pos >= output.len) return error.OutputTooLarge;
@@ -407,6 +406,7 @@ fn decodeHuffmanBlock(
         const length: usize = @as(usize, len_base[len_idx]) + extra_len;
         if (length > output.len - pos) return error.OutputTooLarge;
 
+        if (br.nbits < 28) br.refill();
         const dist_sym = try dst_table.decode(br);
         if (dist_sym >= 30) return error.InvalidDistance;
         const extra_dist_bits: u6 = dist_extra[dist_sym];
@@ -443,7 +443,8 @@ fn decodeDynamicBlock(br: *BitReader, output: []u8, out_pos: *usize) InflateErro
     for (0..hclen) |i| {
         cl_lengths[code_len_order[i]] = @truncate(try br.takeBits(3));
     }
-    const precode = try buildDirectTable(7, &cl_lengths);
+    var precode: PrecodeTable = undefined;
+    try buildDirectTable(7, &precode, &cl_lengths);
 
     const total_codes = hlit + hdist;
     var code_lengths: [286 + 30]u4 = @splat(0);
@@ -478,8 +479,10 @@ fn decodeDynamicBlock(br: *BitReader, output: []u8, out_pos: *usize) InflateErro
 
     if (code_lengths[256] == 0) return error.InvalidHuffmanTree;
 
-    const lit_table = try buildTwoLevelTable(9, 512, code_lengths[0..hlit], false, true);
-    const dst_table = try buildTwoLevelTable(9, 512, code_lengths[hlit .. hlit + hdist], true, true);
+    var lit_table: DynLitTable = undefined;
+    try buildTwoLevelTable(9, 512, &lit_table, code_lengths[0..hlit], false, true);
+    var dst_table: DynDstTable = undefined;
+    try buildTwoLevelTable(7, 256, &dst_table, code_lengths[hlit .. hlit + hdist], true, true);
     try decodeHuffmanBlock(DynLitTable, DynDstTable, br, &lit_table, &dst_table, output, out_pos);
 }
 
@@ -489,8 +492,29 @@ fn adler32(bytes: []const u8) u32 {
     var offset: usize = 0;
     while (offset < bytes.len) {
         const chunk_len = @min(bytes.len - offset, 5552);
-        for (bytes[offset..][0..chunk_len]) |byte| {
-            a += byte;
+        const chunk = bytes[offset..][0..chunk_len];
+        var i: usize = 0;
+        while (i + 8 <= chunk_len) : (i += 8) {
+            const w = chunk[i..][0..8];
+            a += w[0];
+            b += a;
+            a += w[1];
+            b += a;
+            a += w[2];
+            b += a;
+            a += w[3];
+            b += a;
+            a += w[4];
+            b += a;
+            a += w[5];
+            b += a;
+            a += w[6];
+            b += a;
+            a += w[7];
+            b += a;
+        }
+        while (i < chunk_len) : (i += 1) {
+            a += chunk[i];
             b += a;
         }
         a %= 65521;
