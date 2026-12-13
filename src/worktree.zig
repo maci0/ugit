@@ -547,10 +547,10 @@ pub const TreeIter = struct {
             if (self.visited > max_entries) return error.TooManyFiles;
 
             const rest = top.data[top.offset..];
-            const space = std.mem.findScalar(u8, rest, ' ') orelse return error.InvalidTree;
-            const zero = std.mem.findScalar(u8, rest, 0) orelse return error.InvalidTree;
-            if (zero <= space or rest.len - zero - 1 < 20) return error.InvalidTree;
-            const mode = try std.fmt.parseInt(u32, rest[0..space], 8);
+            const space = findTreeSpace(rest) orelse return error.InvalidTree;
+            const zero = std.mem.findScalarPos(u8, rest, space + 1, 0) orelse return error.InvalidTree;
+            if (rest.len - zero - 1 < 20) return error.InvalidTree;
+            const mode = try parseOctalMode(rest[0..space]);
             const name = rest[space + 1 .. zero];
             if (std.mem.findScalar(u8, name, '/') != null or !validPath(name)) return error.UnsafeTreePath;
             const oid: objects.Oid = rest[zero + 1 ..][0..20].*;
@@ -585,17 +585,66 @@ pub const TreeIter = struct {
     }
 };
 
-fn writeQuotedPath(out: *std.Io.Writer, path: []const u8, quote_path: bool, quote_space: bool) !void {
-    var quoted = false;
-    for (path) |byte| {
-        const high_byte = quote_path and byte >= 128;
-        const space_quote = quote_space and byte == 32;
-        if (byte < 32 or space_quote or byte == 127 or high_byte or byte == '\\' or byte == '"') {
-            quoted = true;
-            break;
-        }
+fn findTreeSpace(rest: []const u8) ?usize {
+    const limit = @min(rest.len, 8);
+    var i: usize = 0;
+    while (i < limit) : (i += 1) {
+        if (rest[i] == ' ') return i;
     }
-    if (!quoted) return out.writeAll(path);
+    return null;
+}
+
+fn parseOctalMode(bytes: []const u8) !u32 {
+    if (bytes.len == 6) {
+        if (std.mem.eql(u8, bytes, "100644")) return 0o100644;
+        if (std.mem.eql(u8, bytes, "100755")) return 0o100755;
+        if (std.mem.eql(u8, bytes, "120000")) return 0o120000;
+        if (std.mem.eql(u8, bytes, "160000")) return 0o160000;
+    } else if (bytes.len == 5 and std.mem.eql(u8, bytes, "40000")) {
+        return 0o40000;
+    }
+    if (bytes.len == 0 or bytes.len > 7) return error.InvalidTree;
+    var val: u32 = 0;
+    for (bytes) |ch| {
+        if (ch < '0' or ch > '7') return error.InvalidTree;
+        val = (val << 3) | @as(u32, ch - '0');
+    }
+    return val;
+}
+
+const quote_lut_ascii: [256]u8 = blk: {
+    var t: [256]u8 = @splat(0);
+    for (0..256) |i| {
+        if (i < 32 or i == 127 or i >= 128 or i == '\\' or i == '"') t[i] = 1;
+    }
+    break :blk t;
+};
+
+const quote_lut_utf8: [256]u8 = blk: {
+    var t: [256]u8 = @splat(0);
+    for (0..256) |i| {
+        if (i < 32 or i == 127 or i == '\\' or i == '"') t[i] = 1;
+    }
+    break :blk t;
+};
+
+fn pathNeedsQuote(path: []const u8, quote_path: bool, quote_space: bool) bool {
+    const lut = if (quote_path) &quote_lut_ascii else &quote_lut_utf8;
+    if (!quote_space) {
+        var mask: u8 = 0;
+        for (path) |byte| {
+            mask |= lut[byte];
+        }
+        return mask != 0;
+    }
+    for (path) |byte| {
+        if (lut[byte] != 0 or byte == 32) return true;
+    }
+    return false;
+}
+
+fn writeQuotedPath(out: *std.Io.Writer, path: []const u8, quote_path: bool, quote_space: bool) !void {
+    if (!pathNeedsQuote(path, quote_path, quote_space)) return out.writeAll(path);
     try out.writeByte('"');
     for (path) |byte| switch (byte) {
         '\\' => try out.writeAll("\\\\"),
@@ -629,6 +678,7 @@ pub fn streamLsTree(
         data: []u8,
         offset: usize,
         prefix_len: usize,
+        prefix_needs_quote: bool,
     };
 
     var frames: [DirCache.max_depth]Frame = undefined;
@@ -645,10 +695,10 @@ pub fn streamLsTree(
         repo.allocator.free(root_obj.data);
         return error.InvalidTree;
     }
-    frames[0] = .{ .data = root_obj.data, .offset = 0, .prefix_len = 0 };
+    frames[0] = .{ .data = root_obj.data, .offset = 0, .prefix_len = 0, .prefix_needs_quote = false };
     depth = 1;
 
-    var path_buf: [4096]u8 = @splat(0);
+    var path_buf: [4097]u8 = @splat(0);
     var visited: usize = 0;
     while (depth > 0) {
         const top = &frames[depth - 1];
@@ -661,10 +711,10 @@ pub fn streamLsTree(
         if (visited > max_entries) return error.TooManyFiles;
 
         const rest = top.data[top.offset..];
-        const space = std.mem.findScalar(u8, rest, ' ') orelse return error.InvalidTree;
-        const zero = std.mem.findScalar(u8, rest, 0) orelse return error.InvalidTree;
-        if (zero <= space or rest.len - zero - 1 < 20) return error.InvalidTree;
-        const mode = try std.fmt.parseInt(u32, rest[0..space], 8);
+        const space = findTreeSpace(rest) orelse return error.InvalidTree;
+        const zero = std.mem.findScalarPos(u8, rest, space + 1, 0) orelse return error.InvalidTree;
+        if (rest.len - zero - 1 < 20) return error.InvalidTree;
+        const mode = try parseOctalMode(rest[0..space]);
         const name = rest[space + 1 .. zero];
         const oid: objects.Oid = rest[zero + 1 ..][0..20].*;
         top.offset += zero + 21;
@@ -672,10 +722,11 @@ pub fn streamLsTree(
         const extra_slash: usize = if (top.prefix_len > 0) 1 else 0;
         const name_part = try std.math.add(usize, extra_slash, name.len);
         const full_len = try std.math.add(usize, top.prefix_len, name_part);
-        if (full_len > path_buf.len) return error.UnsafeTreePath;
+        if (full_len > 4096) return error.UnsafeTreePath;
         if (extra_slash == 1) path_buf[top.prefix_len] = '/';
         @memcpy(path_buf[top.prefix_len + extra_slash ..][0..name.len], name);
         const full_path = path_buf[0..full_len];
+        const entry_needs_quote = top.prefix_needs_quote or pathNeedsQuote(name, quote_path, false);
 
         if (recursive and mode == 0o40000) {
             if (depth >= DirCache.max_depth) return error.PathTooDeep;
@@ -684,7 +735,12 @@ pub fn streamLsTree(
                 repo.allocator.free(child_obj.data);
                 return error.InvalidTree;
             }
-            frames[depth] = .{ .data = child_obj.data, .offset = 0, .prefix_len = full_len };
+            frames[depth] = .{
+                .data = child_obj.data,
+                .offset = 0,
+                .prefix_len = full_len,
+                .prefix_needs_quote = entry_needs_quote,
+            };
             depth += 1;
             continue;
         }
@@ -696,13 +752,23 @@ pub fn streamLsTree(
             else => return error.InvalidTree,
         };
         if (name_only) {
-            try writeQuotedPath(writer, full_path, quote_path, false);
-            try writer.writeByte('\n');
+            if (!entry_needs_quote) {
+                path_buf[full_len] = '\n';
+                try writer.writeAll(path_buf[0 .. full_len + 1]);
+            } else {
+                try writeQuotedPath(writer, full_path, quote_path, false);
+                try writer.writeByte('\n');
+            }
         } else {
             const hex = objects.formatOid(oid);
             try writer.print("{o:0>6} {s} {s}\t", .{ mode, kind_str, &hex });
-            try writeQuotedPath(writer, full_path, quote_path, false);
-            try writer.writeByte('\n');
+            if (!entry_needs_quote) {
+                path_buf[full_len] = '\n';
+                try writer.writeAll(path_buf[0 .. full_len + 1]);
+            } else {
+                try writeQuotedPath(writer, full_path, quote_path, false);
+                try writer.writeByte('\n');
+            }
         }
     }
 }

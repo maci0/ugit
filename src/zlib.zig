@@ -513,8 +513,8 @@ fn adler32(bytes: []const u8) u32 {
             while (i < vec_end) : (i += 16) {
                 const v: @Vector(16, u8) = chunk[i..][0..16].*;
                 const vu: @Vector(16, u32) = v;
-                v_prev += v_sum;
-                v_sum += vu;
+                v_prev +%= v_sum;
+                v_sum +%= vu;
             }
             a += @reduce(.Add, v_sum);
             b += @reduce(.Add, v_prev) * 16 + @reduce(.Add, v_sum * weights);
