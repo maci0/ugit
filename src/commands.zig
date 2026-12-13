@@ -175,8 +175,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                 }
             }
             const pathspecs = try diff.Pathspecs.parse(pathspec_args);
-            const idx = try worktree.indexWithMeta(repo);
-            defer worktree.free(repo, idx.entries);
+            const idx = try worktree.indexBorrowed(repo);
+            defer idx.deinit(repo.allocator);
             const entries = idx.entries;
             ensureSorted(entries);
             const head_oid = try repo.resolve("HEAD");
@@ -185,19 +185,17 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                 defer if (current) |name| allocator.free(name);
                 try branchStatus(repo, current, head_oid, output);
             }
-            const head_entries = try worktree.tree(repo, head_oid);
-            defer worktree.free(repo, head_entries);
+            var head_iter = try worktree.TreeIter.init(repo, head_oid);
+            defer head_iter.deinit();
+            var head_cur = try head_iter.next();
             var dir_cache = worktree.DirCache.init(repo);
             defer dir_cache.deinit();
             var ei: usize = 0;
-            var hi: usize = 0;
-            while (ei < entries.len or hi < head_entries.len) {
-                const cmp: std.math.Order = if (ei == entries.len)
-                    .gt
-                else if (hi == head_entries.len)
-                    .lt
+            while (ei < entries.len or head_cur != null) {
+                const cmp: std.math.Order = if (head_cur) |he|
+                    (if (ei == entries.len) .gt else std.mem.order(u8, entries[ei].path, he.path))
                 else
-                    std.mem.order(u8, entries[ei].path, head_entries[hi].path);
+                    .lt;
 
                 switch (cmp) {
                     .lt => {
@@ -211,27 +209,29 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                         try output.writeByte('\n');
                     },
                     .gt => {
-                        const head_entry = head_entries[hi];
-                        hi += 1;
-                        if (pathspecs.len > 0 and !try pathspecs.matches(head_entry.path)) continue;
-                        try output.writeAll("D  ");
-                        try writePath(output, head_entry.path, invocation.quote_path);
-                        try output.writeByte('\n');
+                        const head_entry = head_cur orelse break;
+                        if (pathspecs.len == 0 or try pathspecs.matches(head_entry.path)) {
+                            try output.writeAll("D  ");
+                            try writePath(output, head_entry.path, invocation.quote_path);
+                            try output.writeByte('\n');
+                        }
+                        head_cur = try head_iter.next();
                     },
                     .eq => {
                         const entry = entries[ei];
-                        const head_entry = head_entries[hi];
+                        const head_entry = head_cur orelse break;
                         ei += 1;
-                        hi += 1;
-                        if (pathspecs.len > 0 and !try pathspecs.matches(entry.path)) continue;
-                        const stage_marker: u8 = if (std.mem.eql(u8, &entry.oid, &head_entry.oid) and entry.mode == head_entry.mode) ' ' else 'M';
-                        const inspected = try worktree.inspectEntry(repo, &dir_cache, entry, idx.mtime_ns);
-                        const marker = worktreeMarker(entry, inspected);
-                        if (marker != ' ' or stage_marker != ' ') {
-                            try output.print("{c}{c} ", .{ stage_marker, marker });
-                            try writePath(output, entry.path, invocation.quote_path);
-                            try output.writeByte('\n');
+                        if (pathspecs.len == 0 or try pathspecs.matches(entry.path)) {
+                            const stage_marker: u8 = if (std.mem.eql(u8, &entry.oid, &head_entry.oid) and entry.mode == head_entry.mode) ' ' else 'M';
+                            const inspected = try worktree.inspectEntry(repo, &dir_cache, entry, idx.mtime_ns);
+                            const marker = worktreeMarker(entry, inspected);
+                            if (marker != ' ' or stage_marker != ' ') {
+                                try output.print("{c}{c} ", .{ stage_marker, marker });
+                                try writePath(output, entry.path, invocation.quote_path);
+                                try output.writeByte('\n');
+                            }
                         }
+                        head_cur = try head_iter.next();
                     },
                 }
             }
@@ -1141,8 +1141,8 @@ fn lsFilesCommand(repo: Repo, args: []const []const u8, quote_path: bool, output
     if (!saw_dash_dash) pathspec_args = pathspec_buf[0..pathspec_len];
     const pathspecs = try diff.Pathspecs.parse(pathspec_args);
 
-    const idx = try worktree.indexWithMeta(repo);
-    defer worktree.free(repo, idx.entries);
+    const idx = try worktree.indexBorrowed(repo);
+    defer idx.deinit(repo.allocator);
     ensureSorted(idx.entries);
 
     if (!others) {
@@ -1178,6 +1178,7 @@ fn lsFilesCommand(repo: Repo, args: []const []const u8, quote_path: bool, output
             if (entry.kind == .directory) walker.leave(repo.io);
             continue;
         }
+        if (entry.kind != .directory and isTracked(idx.entries, entry.path)) continue;
         if (entry.kind == .directory) {
             if (std.mem.print(&nested_buf, "{s}/.git", .{entry.path})) |nested_git| {
                 if (repo.dir.statFile(repo.io, nested_git, .{ .follow_symlinks = false })) |_| {
@@ -1191,7 +1192,6 @@ fn lsFilesCommand(repo: Repo, args: []const []const u8, quote_path: bool, output
             continue;
         }
         if (entry.kind == .directory) continue;
-        if (isTracked(idx.entries, entry.path)) continue;
         if (pathspecs.len > 0 and !try pathspecs.matches(entry.path)) continue;
         if (untracked.items.len >= worktree.max_entries) return error.TooManyFiles;
         try untracked.ensureUnusedCapacity(repo.allocator, 1);
@@ -1292,113 +1292,7 @@ fn lsTreeCommand(repo: Repo, args: []const []const u8, quote_path: bool, output:
     }
 
     const root_tree = try resolveTreeOid(repo, rev);
-    if (!recursive) {
-        const obj = try repo.object(root_tree);
-        defer repo.allocator.free(obj.data);
-        if (obj.kind != .tree) return error.InvalidTree;
-        var offset: usize = 0;
-        while (offset < obj.data.len) {
-            const rest = obj.data[offset..];
-            const space = std.mem.findScalar(u8, rest, ' ') orelse return error.InvalidTree;
-            const zero = std.mem.findScalar(u8, rest, 0) orelse return error.InvalidTree;
-            if (zero <= space or rest.len - zero - 1 < 20) return error.InvalidTree;
-            const mode = try std.fmt.parseInt(u32, rest[0..space], 8);
-            const name = rest[space + 1 .. zero];
-            const oid: objects.Oid = rest[zero + 1 ..][0..20].*;
-            const kind_str: []const u8 = switch (mode) {
-                0o40000 => "tree",
-                0o100644, 0o100755, 0o120000 => "blob",
-                0o160000 => "commit",
-                else => return error.InvalidTree,
-            };
-            if (name_only) {
-                try writePathOpts(output, name, quote_path, false);
-                try output.writeByte('\n');
-            } else {
-                const hex = objects.formatOid(oid);
-                try output.print("{o:0>6} {s} {s}\t", .{ mode, kind_str, &hex });
-                try writePathOpts(output, name, quote_path, false);
-                try output.writeByte('\n');
-            }
-            offset += zero + 21;
-        }
-        return;
-    }
-
-    const Frame = struct {
-        data: []u8,
-        offset: usize,
-        prefix: []u8,
-    };
-    var stack: std.ArrayList(Frame) = .empty;
-    defer {
-        for (stack.items) |frame| {
-            repo.allocator.free(frame.data);
-            repo.allocator.free(frame.prefix);
-        }
-        stack.deinit(repo.allocator);
-    }
-
-    const root_obj = try repo.object(root_tree);
-    errdefer repo.allocator.free(root_obj.data);
-    if (root_obj.kind != .tree) return error.InvalidTree;
-    const root_prefix = try repo.allocator.dupe(u8, "");
-    errdefer repo.allocator.free(root_prefix);
-    try stack.append(repo.allocator, .{ .data = root_obj.data, .offset = 0, .prefix = root_prefix });
-
-    var visited: usize = 0;
-    var path_buf: [4096]u8 = undefined;
-    while (stack.items.len > 0) {
-        const top_idx = stack.items.len - 1;
-        if (stack.items[top_idx].offset >= stack.items[top_idx].data.len) {
-            const done = stack.pop() orelse break;
-            repo.allocator.free(done.data);
-            repo.allocator.free(done.prefix);
-            continue;
-        }
-        visited += 1;
-        if (visited > worktree.max_entries) return error.TooManyFiles;
-
-        const rest = stack.items[top_idx].data[stack.items[top_idx].offset..];
-        const space = std.mem.findScalar(u8, rest, ' ') orelse return error.InvalidTree;
-        const zero = std.mem.findScalar(u8, rest, 0) orelse return error.InvalidTree;
-        if (zero <= space or rest.len - zero - 1 < 20) return error.InvalidTree;
-        const mode = try std.fmt.parseInt(u32, rest[0..space], 8);
-        const name = rest[space + 1 .. zero];
-        const oid: objects.Oid = rest[zero + 1 ..][0..20].*;
-        stack.items[top_idx].offset += zero + 21;
-
-        const full_path = if (stack.items[top_idx].prefix.len == 0)
-            name
-        else
-            std.mem.print(&path_buf, "{s}/{s}", .{ stack.items[top_idx].prefix, name }) catch return error.UnsafeTreePath;
-
-        if (mode == 0o40000) {
-            if (stack.items.len >= worktree.DirCache.max_depth) return error.PathTooDeep;
-            const child_obj = try repo.object(oid);
-            errdefer repo.allocator.free(child_obj.data);
-            if (child_obj.kind != .tree) return error.InvalidTree;
-            try stack.ensureUnusedCapacity(repo.allocator, 1);
-            const owned_prefix = try repo.allocator.dupe(u8, full_path);
-            stack.appendAssumeCapacity(.{ .data = child_obj.data, .offset = 0, .prefix = owned_prefix });
-            continue;
-        }
-
-        const kind_str: []const u8 = switch (mode) {
-            0o100644, 0o100755, 0o120000 => "blob",
-            0o160000 => "commit",
-            else => return error.InvalidTree,
-        };
-        if (name_only) {
-            try writePathOpts(output, full_path, quote_path, false);
-            try output.writeByte('\n');
-        } else {
-            const hex = objects.formatOid(oid);
-            try output.print("{o:0>6} {s} {s}\t", .{ mode, kind_str, &hex });
-            try writePathOpts(output, full_path, quote_path, false);
-            try output.writeByte('\n');
-        }
-    }
+    try worktree.streamLsTree(repo, root_tree, recursive, name_only, quote_path, output);
 }
 
 fn hashObjectCommand(repo: Repo, args: []const []const u8, output: *std.Io.Writer) !void {

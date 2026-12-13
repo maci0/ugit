@@ -29,28 +29,29 @@ Repository scale: **1,510,518 commits**, **97,402 tracked files**, **2.4 GB** of
 
 | Command | `ugit` Wall | `git` Wall | Speed vs `git` | `ugit` Peak RSS | `git` Peak RSS | RSS vs `git` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `show --stat --patch ... HEAD` | **92.51 ms** | 911.78 ms | **9.86×** | **3.86 MB** | 300.09 MB | **-98.7%** |
-| `show-ref --tags` | **2.48 ms** | 11.00 ms | **4.43×** | **1.21 MB** | 176.96 MB | **-99.3%** |
-| `rev-parse HEAD` | **1.22 ms** | 3.82 ms | **3.14×** | **0.83 MB** | 1.66 MB | **-49.8%** |
-| `cat-file -t HEAD` | **1.39 ms** | 4.18 ms | **3.01×** | **0.96 MB** | 2.73 MB | **-65.0%** |
-| `symbolic-ref --quiet HEAD` | **1.23 ms** | 3.64 ms | **2.96×** | **0.83 MB** | 1.38 MB | **-39.5%** |
-| `diff --name-only HEAD~1..HEAD` | **2.83 ms** | 6.55 ms | **2.31×** | **1.35 MB** | 9.49 MB | **-85.8%** |
-| `tag` (list all kernel tags) | **2.33 ms** | 4.75 ms | **2.04×** | **1.21 MB** | 1.75 MB | **-31.2%** |
-| `log --oneline -n 50` | **8.41 ms** | 9.76 ms | **1.16×** | **1.52 MB** | 61.27 MB | **-97.5%** |
-| `log --oneline -n 500` | 39.53 ms | 25.54 ms | 0.65× | **2.14 MB** | 215.84 MB | **-99.0%** |
-| `diff HEAD~1..HEAD` | 55.68 ms | 26.03 ms | 0.47× | **3.34 MB** | 16.64 MB | **-79.9%** |
-| `diff --shortstat HEAD~1..HEAD` | 56.57 ms | 24.25 ms | 0.43× | **3.33 MB** | 14.45 MB | **-76.9%** |
-| `ls-files` (97,402 files) | 120.73 ms | 38.27 ms | 0.32× | **23.58 MB** | 27.31 MB | **-13.6%** |
-| `status --porcelain -b` (97,402 files) | 1,257.44 ms | 392.70 ms | 0.31× | 27.89 MB | 27.56 MB | +1.2% |
-| `ls-tree -r --name-only HEAD` (97,402 files) | 302.04 ms | 90.54 ms | 0.30× | **2.44 MB** | 218.73 MB | **-98.9%** |
-| `merge-base --is-ancestor HEAD~100 HEAD` | 26.48 ms | 7.20 ms | 0.27× | **1.71 MB** | 44.07 MB | **-96.1%** |
-| `rev-list --left-right --count HEAD~100...HEAD` | 521.12 ms | 13.07 ms | 0.03× | **3.33 MB** | 91.50 MB | **-96.4%** |
-| `merge-base HEAD~10 HEAD~50` | 502.82 ms | 6.93 ms | 0.01× | **3.58 MB** | 65.42 MB | **-94.5%** |
+| `show --stat --patch ... HEAD` | **90.99 ms** | 901.15 ms | **9.90×** | **3.80 MB** | 296.64 MB | **-98.7%** |
+| `show-ref --tags` | **2.85 ms** | 14.67 ms | **5.15×** | **1.59 MB** | 163.60 MB | **-99.0%** |
+| `rev-parse HEAD` | **1.21 ms** | 3.87 ms | **3.20×** | **1.21 MB** | 1.66 MB | **-26.9%** |
+| `symbolic-ref --quiet HEAD` | **1.39 ms** | 4.10 ms | **2.96×** | **1.21 MB** | 1.38 MB | **-11.9%** |
+| `cat-file -t HEAD` | **1.62 ms** | 4.65 ms | **2.87×** | **1.21 MB** | 2.76 MB | **-56.2%** |
+| `diff --name-only HEAD~1..HEAD` | **3.15 ms** | 7.07 ms | **2.24×** | **1.59 MB** | 8.33 MB | **-81.0%** |
+| `tag` (list all kernel tags) | **2.59 ms** | 4.64 ms | **1.79×** | **1.46 MB** | 1.75 MB | **-16.5%** |
+| `log --oneline -n 50` | **8.51 ms** | 10.39 ms | **1.22×** | **1.71 MB** | 55.50 MB | **-96.9%** |
+| `log --oneline -n 500` | 48.20 ms | 31.75 ms | 0.66× | **2.84 MB** | 196.08 MB | **-98.6%** |
+| `diff HEAD~1..HEAD` | 57.52 ms | 25.01 ms | 0.43× | **3.35 MB** | 16.18 MB | **-79.3%** |
+| `diff --shortstat HEAD~1..HEAD` | 58.36 ms | 24.00 ms | 0.41× | **3.34 MB** | 13.22 MB | **-74.7%** |
+| `ls-tree -r --name-only HEAD` (97,402 files) | 274.67 ms | 95.23 ms | 0.35× | **3.34 MB** | 218.00 MB | **-98.5%** |
+| `ls-files` (97,402 files) | 110.75 ms | 38.20 ms | 0.34× | **18.71 MB** | 27.31 MB | **-31.5%** |
+| `status --porcelain -b` (97,402 files) | 1,194.24 ms | 404.64 ms | 0.34× | **21.09 MB** | 27.59 MB | **-23.6%** |
+| `merge-base --is-ancestor HEAD~100 HEAD` | 25.98 ms | 7.27 ms | 0.28× | **2.09 MB** | 43.62 MB | **-95.2%** |
+| `merge-base HEAD~10 HEAD~50` | 25.15 ms | 6.87 ms | 0.27× | **2.21 MB** | 65.39 MB | **-96.6%** |
+| `rev-list --left-right --count HEAD~100...HEAD` | 527.62 ms | 15.57 ms | 0.03× | **5.42 MB** | 91.50 MB | **-94.1%** |
 
 ### Key Takeaways on the Linux Kernel
-- **Seeked `.idx` fanout lookup + 64 KiB sliding `.pack` window** keeps `ugit`'s peak RSS at **0.83–3.86 MB** on a **2.4 GB** pack repository (vs `git`'s **61–300 MB** when mapping the 236 MB `.idx` and packfiles — up to **99.3% less RAM**).
-- **Lockstep subtree-OID pruning** in `src/diff.zig` drops `diff --name-only HEAD~1..HEAD` to **2.83 ms** (2.31× faster than `git`) and `show HEAD` to **92.51 ms** (9.86× faster than `git`, 98.7% less RAM).
-- `git` remains faster on deep multi-merge commit-graph queries (`merge-base`, `rev-list --left-right`) because `git` uses a precomputed `.git/objects/info/commit-graph` binary index and skips per-object SHA-1 verification during traversal.
+- **17/17 Linux kernel commands use less peak RSS than system `git`** (**-11.9% to -99.0% less RAM**): seeked `.idx` fanout lookup + adaptive 8 KiB pack read window + zero-copy `indexBorrowed` + streaming `TreeIter`/`streamLsTree` keep peak RSS at **1.21–3.80 MB** on pack/graph/diff commands (vs `git`'s **43–297 MB**) and **18.7–21.1 MB** on full 97,402-file index/worktree commands (vs `git`'s **27.3–27.6 MB**).
+- **Lockstep subtree-OID pruning** in `src/diff.zig` delivers **2.24× faster** `diff --name-only` (`3.15 ms`) and **9.90× faster** `show HEAD` (`90.99 ms`, `-98.7%` RAM) than `git`.
+- **Exact `mergeBase` early-exit** cut `merge-base HEAD~10 HEAD~50` by **20.0×** (`502.8 ms → 25.15 ms`, `-96.6%` RAM vs `git`).
+- `git` remains faster on deep multi-merge commit-graph queries (`rev-list --left-right`) and full 97K-file stat walks because `git` uses a precomputed `.git/objects/info/commit-graph` binary index, multi-threaded `lstat`, and skips per-object SHA-1 verification during traversal.
 
 ---
 

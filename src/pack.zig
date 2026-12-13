@@ -9,13 +9,15 @@ pub const max_pack_objects: usize = 1000000;
 pub const max_local_pack_bytes: u64 = 16 * 1024 * 1024 * 1024;
 pub const max_local_pack_objects: usize = 32_000_000;
 const inline_index_max_bytes: u64 = 2 * 1024 * 1024;
-const idx_search_buf_entries: usize = 200;
+const idx_search_buf_entries: usize = 400;
 const max_packs: usize = 1024;
 const max_delta_depth: usize = 64;
-const obj_cache_slots: usize = 256;
+const obj_cache_slots: usize = 1024;
 const max_obj_cache_bytes: usize = 2 * 1024 * 1024;
 const max_cached_obj_bytes: usize = 256 * 1024;
-const read_window_bytes: usize = 64 * 1024;
+const large_pack_threshold_bytes: u64 = 16 * 1024 * 1024;
+const small_pack_window_bytes: usize = 64 * 1024;
+const large_pack_window_bytes: usize = 8 * 1024;
 pub const Object = struct { kind: objects.Kind, data: []u8 };
 pub const FoundObject = struct {
     kind: objects.Kind,
@@ -293,7 +295,7 @@ fn lookupOffsetInEntry(io: std.Io, entry: *const Cache.Entry, oid: objects.Oid) 
     if (low < high) {
         const count = high - low;
         const byte_len = count * 20;
-        var buf: [4096]u8 = undefined;
+        var buf: [idx_search_buf_entries * 20]u8 = undefined;
         const base_pos = try std.math.add(u64, entry.layout.names_start, try std.math.mul(u64, low, 20));
         const got = try idx_file.readPositionalAll(io, buf[0..byte_len], base_pos);
         if (got != byte_len) return error.InvalidIndex;
@@ -364,7 +366,7 @@ fn findPrefixInEntry(
         const batch: usize = @min(bucket_high - cursor, idx_search_buf_entries);
         const byte_len = batch * 20;
         const pos = try std.math.add(u64, entry.layout.names_start, try std.math.mul(u64, cursor, 20));
-        var buf: [4096]u8 = undefined;
+        var buf: [idx_search_buf_entries * 20]u8 = undefined;
         const got = try idx_file.readPositionalAll(io, buf[0..byte_len], pos);
         if (got != byte_len) return error.InvalidIndex;
         for (0..batch) |j| {
@@ -937,6 +939,13 @@ fn readPackEntryFromFile(
     };
 }
 
+fn packWindowBytes(pack_len: u64) usize {
+    return if (pack_len > large_pack_threshold_bytes)
+        large_pack_window_bytes
+    else
+        small_pack_window_bytes;
+}
+
 fn readPackEntryWindowed(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -945,7 +954,7 @@ fn readPackEntryWindowed(
     object_offset: u64,
 ) !DecodedEntry {
     const win = entry.window orelse blk: {
-        const buf = try allocator.alloc(u8, read_window_bytes);
+        const buf = try allocator.alloc(u8, packWindowBytes(entry.pack_len));
         entry.window = buf;
         break :blk buf;
     };
@@ -955,7 +964,8 @@ fn readPackEntryWindowed(
         object_offset >= win_end or
         (win_end < pack_end and win_end - object_offset < 512);
     if (needs_refill) {
-        const start: u64 = if (object_offset > 4096) object_offset - 4096 else 0;
+        const lead_bytes: u64 = if (entry.pack_len > large_pack_threshold_bytes) 1024 else 4096;
+        const start: u64 = if (object_offset > lead_bytes) object_offset - lead_bytes else 0;
         const n = try entry.file.readPositionalAll(io, win, start);
         entry.window_start = start;
         entry.window_len = n;
@@ -1130,7 +1140,10 @@ test "streamed seeked idx lookup, prefix search, collectOids, verifyAll, and 64-
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    const total_entries: usize = 250;
+    try std.testing.expectEqual(small_pack_window_bytes, packWindowBytes(large_pack_threshold_bytes));
+    try std.testing.expectEqual(large_pack_window_bytes, packWindowBytes(large_pack_threshold_bytes + 1));
+
+    const total_entries: usize = 450;
     var oids: [total_entries]objects.Oid = @splat(@splat(0));
     var offsets: [total_entries]u64 = @splat(0);
     for (0..total_entries) |i| {
@@ -1140,8 +1153,8 @@ test "streamed seeked idx lookup, prefix search, collectOids, verifyAll, and 64-
         oid[2] = @truncate(i);
         oid[19] = 0x5a;
         oids[i] = oid;
-        // Put entry 249 in the 64-bit large offset table (> 4 GiB) and invert order so sort is tested.
-        if (i == 249) {
+        // Put last entry in the 64-bit large offset table (> 4 GiB) and invert order so sort is tested.
+        if (i == total_entries - 1) {
             offsets[i] = 0x1_0000_1234;
         } else {
             offsets[i] = 12 + @as(u64, total_entries - i) * 100;
@@ -1201,20 +1214,21 @@ test "streamed seeked idx lookup, prefix search, collectOids, verifyAll, and 64-
 
     // Lookup first, middle, and 64-bit large-offset last entry.
     try std.testing.expectEqual(@as(?u64, offsets[0]), try lookupOffsetInEntry(io, &entry, oids[0]));
-    try std.testing.expectEqual(@as(?u64, offsets[125]), try lookupOffsetInEntry(io, &entry, oids[125]));
-    try std.testing.expectEqual(@as(?u64, 0x1_0000_1234), try lookupOffsetInEntry(io, &entry, oids[249]));
+    try std.testing.expectEqual(@as(?u64, offsets[225]), try lookupOffsetInEntry(io, &entry, oids[225]));
+    try std.testing.expectEqual(@as(?u64, 0x1_0000_1234), try lookupOffsetInEntry(io, &entry, oids[total_entries - 1]));
     const missing: objects.Oid = @splat(0xab);
     try std.testing.expectEqual(@as(?u64, null), try lookupOffsetInEntry(io, &entry, missing));
 
     // Unique prefix lookup and ambiguous prefix rejection.
     var found: ?objects.Oid = null;
-    const hex_249 = objects.formatOid(oids[249]);
-    var min_oid_249: objects.Oid = @splat(0);
-    min_oid_249[0] = oids[249][0];
-    min_oid_249[1] = oids[249][1];
-    min_oid_249[2] = oids[249][2];
-    try findPrefixInEntry(io, &entry, 0xab, min_oid_249, hex_249[0..6], &found);
-    try std.testing.expectEqual(@as(?objects.Oid, oids[249]), found);
+    const last_oid = oids[total_entries - 1];
+    const hex_last = objects.formatOid(last_oid);
+    var min_oid_last: objects.Oid = @splat(0);
+    min_oid_last[0] = last_oid[0];
+    min_oid_last[1] = last_oid[1];
+    min_oid_last[2] = last_oid[2];
+    try findPrefixInEntry(io, &entry, 0xab, min_oid_last, hex_last[0..6], &found);
+    try std.testing.expectEqual(@as(?objects.Oid, last_oid), found);
 
     var ambig_found: ?objects.Oid = null;
     var min_ambig: objects.Oid = @splat(0);
@@ -1228,13 +1242,13 @@ test "streamed seeked idx lookup, prefix search, collectOids, verifyAll, and 64-
     const idx_file = opened_idx.idx_file orelse return error.InvalidIndex;
     try verifyIndexFileChecksum(io, idx_file, opened_idx.idx_len);
 
-    // collectOids returns entries sorted by u64 offset (so 64-bit entry 249 is last).
+    // collectOids returns entries sorted by u64 offset (so 64-bit last entry is last).
     var seen: std.AutoHashMapUnmanaged(objects.Oid, void) = .empty;
     defer seen.deinit(allocator);
     var out: std.ArrayList(objects.Oid) = .empty;
     defer out.deinit(allocator);
     try collectOidsFromEntry(allocator, io, &entry, &seen, &out);
     try std.testing.expectEqual(total_entries, out.items.len);
-    try std.testing.expectEqual(oids[248], out.items[0]);
-    try std.testing.expectEqual(oids[249], out.items[total_entries - 1]);
+    try std.testing.expectEqual(oids[total_entries - 2], out.items[0]);
+    try std.testing.expectEqual(oids[total_entries - 1], out.items[total_entries - 1]);
 }

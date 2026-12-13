@@ -29,6 +29,23 @@ pub const IndexData = struct {
     mtime_ns: i96,
 };
 
+pub const BorrowedIndex = struct {
+    entries: []Entry,
+    backing: []u8,
+    mtime_ns: i96,
+
+    pub fn deinit(self: BorrowedIndex, allocator: std.mem.Allocator) void {
+        allocator.free(self.entries);
+        allocator.free(self.backing);
+    }
+};
+
+pub const TreeEntry = struct {
+    path: []const u8,
+    oid: objects.Oid,
+    mode: u32,
+};
+
 pub const EntryInspection = struct {
     mode: ?u32,
     oid: ?objects.Oid,
@@ -216,6 +233,313 @@ pub fn indexWithMeta(repo: Repo) !IndexData {
 pub fn index(repo: Repo) ![]Entry {
     const data = try indexWithMeta(repo);
     return data.entries;
+}
+
+/// Reads `.git/index` once and borrows every entry path directly from `backing`.
+/// Caller releases with `BorrowedIndex.deinit(repo.allocator)`.
+pub fn indexBorrowed(repo: Repo) !BorrowedIndex {
+    const file = repo.git.openFile(repo.io, "index", .{}) catch |err| switch (err) {
+        error.FileNotFound => {
+            const empty_entries = try repo.allocator.alloc(Entry, 0);
+            errdefer repo.allocator.free(empty_entries);
+            const empty_backing = try repo.allocator.alloc(u8, 0);
+            return .{ .entries = empty_entries, .backing = empty_backing, .mtime_ns = 0 };
+        },
+        else => return err,
+    };
+    defer file.close(repo.io);
+    const stat = try file.stat(repo.io);
+    var read_buf: [16384]u8 = undefined;
+    var file_reader = file.reader(repo.io, &read_buf);
+    const backing = try file_reader.interface.allocRemaining(repo.allocator, .limited(Repo.max_file_bytes));
+    errdefer repo.allocator.free(backing);
+
+    if (backing.len < 32 or !std.mem.eql(u8, backing[0..4], "DIRC")) return error.InvalidIndex;
+    const version = std.mem.readInt(u32, backing[4..8], .big);
+    if (version != 2 and version != 3) return error.UnsupportedIndexVersion;
+    var digest: objects.Oid = undefined;
+    std.crypto.hash.Sha1.hash(backing[0 .. backing.len - 20], &digest, .{});
+    if (!std.mem.eql(u8, &digest, backing[backing.len - 20 ..])) return error.InvalidIndex;
+    const count = std.mem.readInt(u32, backing[8..12], .big);
+    if (count > max_entries) return error.TooManyFiles;
+
+    var entries = try std.ArrayList(Entry).initCapacity(repo.allocator, count);
+    errdefer entries.deinit(repo.allocator);
+
+    const body_end = backing.len - 20;
+    var offset: usize = 12;
+    for (0..count) |_| {
+        if (offset > body_end or body_end - offset < 63) return error.InvalidIndex;
+        const header = backing[offset..][0..62];
+        const flags = std.mem.readInt(u16, header[60..62], .big);
+        const stage: u2 = @truncate((flags >> 12) & 3);
+        const extra: usize = if ((flags & 0x4000) != 0) 2 else 0;
+        const name_start = offset + 62 + extra;
+        if (name_start >= body_end) return error.InvalidIndex;
+
+        const flag_len: usize = flags & 0x0fff;
+        const remaining = body_end - name_start;
+        const length = if (flag_len < 0x0fff) blk: {
+            if (flag_len >= remaining or backing[name_start + flag_len] != 0) return error.InvalidIndex;
+            break :blk flag_len;
+        } else std.mem.findScalar(u8, backing[name_start..body_end], 0) orelse return error.InvalidIndex;
+
+        if (length > 4096) return error.UnsafeTreePath;
+        const name = backing[name_start..][0..length];
+        if (!validPath(name)) return error.UnsafeTreePath;
+
+        const ctime_sec = std.mem.readInt(u32, header[0..4], .big);
+        const ctime_nsec = std.mem.readInt(u32, header[4..8], .big);
+        const mtime_sec = std.mem.readInt(u32, header[8..12], .big);
+        const mtime_nsec = std.mem.readInt(u32, header[12..16], .big);
+        const dev = std.mem.readInt(u32, header[16..20], .big);
+        const ino = std.mem.readInt(u32, header[20..24], .big);
+        const mode = std.mem.readInt(u32, header[24..28], .big);
+        const uid = std.mem.readInt(u32, header[28..32], .big);
+        const gid = std.mem.readInt(u32, header[32..36], .big);
+        const file_size = std.mem.readInt(u32, header[36..40], .big);
+        const has_stat = (mtime_sec != 0 or file_size != 0 or ino != 0);
+
+        entries.appendAssumeCapacity(.{
+            .path = name,
+            .oid = header[40..60].*,
+            .mode = mode,
+            .ctime_sec = ctime_sec,
+            .ctime_nsec = ctime_nsec,
+            .mtime_sec = mtime_sec,
+            .mtime_nsec = mtime_nsec,
+            .dev = dev,
+            .ino = ino,
+            .uid = uid,
+            .gid = gid,
+            .file_size = file_size,
+            .has_stat = has_stat,
+            .stage = stage,
+        });
+        const entry_size = 62 + extra + length + 1;
+        offset += (entry_size + 7) & ~@as(usize, 7);
+    }
+    if (offset > body_end) return error.InvalidIndex;
+    return .{
+        .entries = try entries.toOwnedSlice(repo.allocator),
+        .backing = backing,
+        .mtime_ns = stat.mtime.nanoseconds,
+    };
+}
+
+/// Bounded-stack streaming tree iterator yielding leaf entries in canonical Git tree order
+/// without per-entry heap allocations.
+pub const TreeIter = struct {
+    const Frame = struct {
+        data: []u8,
+        offset: usize,
+        prefix_len: usize,
+    };
+
+    repo: Repo,
+    frames: [DirCache.max_depth]Frame = undefined,
+    depth: usize = 0,
+    path_buf: [4096]u8 = undefined,
+    visited: usize = 0,
+
+    pub fn init(repo: Repo, commit_oid: objects.Oid) !TreeIter {
+        const peeled = try graph.peelObject(repo, commit_oid);
+        defer repo.allocator.free(peeled.object.data);
+        var header: graph.CommitHeader = undefined;
+        try graph.parseCommitHeader(peeled.object.data, &header);
+        return initTree(repo, header.tree);
+    }
+
+    pub fn initTree(repo: Repo, tree_oid: objects.Oid) !TreeIter {
+        const root_obj = try repo.object(tree_oid);
+        if (root_obj.kind != .tree) {
+            repo.allocator.free(root_obj.data);
+            return error.InvalidTree;
+        }
+        var self: TreeIter = .{ .repo = repo };
+        self.frames[0] = .{ .data = root_obj.data, .offset = 0, .prefix_len = 0 };
+        self.depth = 1;
+        return self;
+    }
+
+    pub fn deinit(self: *TreeIter) void {
+        while (self.depth > 0) {
+            self.depth -= 1;
+            self.repo.allocator.free(self.frames[self.depth].data);
+        }
+    }
+
+    /// Returns the next leaf entry. `entry.path` is borrowed until the next `next` or `deinit` call.
+    pub fn next(self: *TreeIter) !?TreeEntry {
+        while (self.depth > 0) {
+            const top = &self.frames[self.depth - 1];
+            if (top.offset >= top.data.len) {
+                self.repo.allocator.free(top.data);
+                self.depth -= 1;
+                continue;
+            }
+            self.visited += 1;
+            if (self.visited > max_entries) return error.TooManyFiles;
+
+            const rest = top.data[top.offset..];
+            const space = std.mem.findScalar(u8, rest, ' ') orelse return error.InvalidTree;
+            const zero = std.mem.findScalar(u8, rest, 0) orelse return error.InvalidTree;
+            if (zero <= space or rest.len - zero - 1 < 20) return error.InvalidTree;
+            const mode = try std.fmt.parseInt(u32, rest[0..space], 8);
+            const name = rest[space + 1 .. zero];
+            if (std.mem.findScalar(u8, name, '/') != null or !validPath(name)) return error.UnsafeTreePath;
+            const oid: objects.Oid = rest[zero + 1 ..][0..20].*;
+            top.offset += zero + 21;
+
+            const extra_slash: usize = if (top.prefix_len > 0) 1 else 0;
+            const name_part = try std.math.add(usize, extra_slash, name.len);
+            const full_len = try std.math.add(usize, top.prefix_len, name_part);
+            if (full_len > self.path_buf.len) return error.UnsafeTreePath;
+            if (extra_slash == 1) self.path_buf[top.prefix_len] = '/';
+            @memcpy(self.path_buf[top.prefix_len + extra_slash ..][0..name.len], name);
+
+            if (mode == 0o40000) {
+                if (self.depth >= DirCache.max_depth) return error.PathTooDeep;
+                const child_obj = try self.repo.object(oid);
+                if (child_obj.kind != .tree) {
+                    self.repo.allocator.free(child_obj.data);
+                    return error.InvalidTree;
+                }
+                self.frames[self.depth] = .{ .data = child_obj.data, .offset = 0, .prefix_len = full_len };
+                self.depth += 1;
+                continue;
+            }
+            if (mode != 0o100644 and mode != 0o100755 and mode != 0o120000) return error.UnsupportedTreeMode;
+            return .{
+                .path = self.path_buf[0..full_len],
+                .oid = oid,
+                .mode = mode,
+            };
+        }
+        return null;
+    }
+};
+
+fn writeQuotedPath(out: *std.Io.Writer, path: []const u8, quote_path: bool, quote_space: bool) !void {
+    var quoted = false;
+    for (path) |byte| {
+        const high_byte = quote_path and byte >= 128;
+        const space_quote = quote_space and byte == 32;
+        if (byte < 32 or space_quote or byte == 127 or high_byte or byte == '\\' or byte == '"') {
+            quoted = true;
+            break;
+        }
+    }
+    if (!quoted) return out.writeAll(path);
+    try out.writeByte('"');
+    for (path) |byte| switch (byte) {
+        '\\' => try out.writeAll("\\\\"),
+        '"' => try out.writeAll("\\\""),
+        7 => try out.writeAll("\\a"),
+        8 => try out.writeAll("\\b"),
+        9 => try out.writeAll("\\t"),
+        10 => try out.writeAll("\\n"),
+        11 => try out.writeAll("\\v"),
+        12 => try out.writeAll("\\f"),
+        13 => try out.writeAll("\\r"),
+        else => if (byte < 32 or byte == 127 or (quote_path and byte >= 128))
+            try out.print("\\{o:0>3}", .{byte})
+        else
+            try out.writeByte(byte),
+    };
+    try out.writeByte('"');
+}
+
+/// Streams `ls-tree` output directly to `writer` using a bounded stack and fixed path buffer
+/// without building an intermediate entry slice or allocating per-file strings.
+pub fn streamLsTree(
+    repo: Repo,
+    tree_oid: objects.Oid,
+    recursive: bool,
+    name_only: bool,
+    quote_path: bool,
+    writer: *std.Io.Writer,
+) !void {
+    const Frame = struct {
+        data: []u8,
+        offset: usize,
+        prefix_len: usize,
+    };
+
+    var frames: [DirCache.max_depth]Frame = undefined;
+    var depth: usize = 0;
+    defer {
+        while (depth > 0) {
+            depth -= 1;
+            repo.allocator.free(frames[depth].data);
+        }
+    }
+
+    const root_obj = try repo.object(tree_oid);
+    if (root_obj.kind != .tree) {
+        repo.allocator.free(root_obj.data);
+        return error.InvalidTree;
+    }
+    frames[0] = .{ .data = root_obj.data, .offset = 0, .prefix_len = 0 };
+    depth = 1;
+
+    var path_buf: [4096]u8 = @splat(0);
+    var visited: usize = 0;
+    while (depth > 0) {
+        const top = &frames[depth - 1];
+        if (top.offset >= top.data.len) {
+            repo.allocator.free(top.data);
+            depth -= 1;
+            continue;
+        }
+        visited += 1;
+        if (visited > max_entries) return error.TooManyFiles;
+
+        const rest = top.data[top.offset..];
+        const space = std.mem.findScalar(u8, rest, ' ') orelse return error.InvalidTree;
+        const zero = std.mem.findScalar(u8, rest, 0) orelse return error.InvalidTree;
+        if (zero <= space or rest.len - zero - 1 < 20) return error.InvalidTree;
+        const mode = try std.fmt.parseInt(u32, rest[0..space], 8);
+        const name = rest[space + 1 .. zero];
+        const oid: objects.Oid = rest[zero + 1 ..][0..20].*;
+        top.offset += zero + 21;
+
+        const extra_slash: usize = if (top.prefix_len > 0) 1 else 0;
+        const name_part = try std.math.add(usize, extra_slash, name.len);
+        const full_len = try std.math.add(usize, top.prefix_len, name_part);
+        if (full_len > path_buf.len) return error.UnsafeTreePath;
+        if (extra_slash == 1) path_buf[top.prefix_len] = '/';
+        @memcpy(path_buf[top.prefix_len + extra_slash ..][0..name.len], name);
+        const full_path = path_buf[0..full_len];
+
+        if (recursive and mode == 0o40000) {
+            if (depth >= DirCache.max_depth) return error.PathTooDeep;
+            const child_obj = try repo.object(oid);
+            if (child_obj.kind != .tree) {
+                repo.allocator.free(child_obj.data);
+                return error.InvalidTree;
+            }
+            frames[depth] = .{ .data = child_obj.data, .offset = 0, .prefix_len = full_len };
+            depth += 1;
+            continue;
+        }
+
+        const kind_str: []const u8 = switch (mode) {
+            0o40000 => "tree",
+            0o100644, 0o100755, 0o120000 => "blob",
+            0o160000 => "commit",
+            else => return error.InvalidTree,
+        };
+        if (name_only) {
+            try writeQuotedPath(writer, full_path, quote_path, false);
+            try writer.writeByte('\n');
+        } else {
+            const hex = objects.formatOid(oid);
+            try writer.print("{o:0>6} {s} {s}\t", .{ mode, kind_str, &hex });
+            try writeQuotedPath(writer, full_path, quote_path, false);
+            try writer.writeByte('\n');
+        }
+    }
 }
 
 pub const Parent = struct {

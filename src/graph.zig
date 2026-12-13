@@ -584,6 +584,8 @@ pub fn mergeBase(repo: Repo, left_input: Oid, right_input: Oid) !?Oid {
                 const old_flags = nodes.items[p_idx].flags;
                 const new_flags = old_flags | prop_flags;
                 if (new_flags != old_flags) {
+                    if (p_idx == 0 and (new_flags & flag_both) == flag_both) return left_peeled.oid;
+                    if (p_idx == 1 and (new_flags & flag_both) == flag_both) return right_peeled.oid;
                     nodes.items[p_idx].flags = new_flags;
                     if (nodes.items[p_idx].in_heap) {
                         if ((old_flags & flag_stale) == 0 and (new_flags & flag_stale) != 0) {
@@ -991,4 +993,23 @@ test "mergeBase finds lowest common ancestor, handles criss-cross and disjoint h
     const m1 = try storeTestCommit(repo, &.{ left, right }, 600, "m1");
     const m2 = try storeTestCommit(repo, &.{ right, left }, 650, "m2");
     try std.testing.expectEqual(@as(?Oid, right), try mergeBase(repo, m1, m2));
+
+    // Ancestor/descendant early-exit in both directions even with an older merged side branch.
+    const old_side = try storeTestCommit(repo, &.{root}, 150, "old_side");
+    const tip = try storeTestCommit(repo, &.{ right, old_side }, 700, "tip");
+    try std.testing.expectEqual(@as(?Oid, right), try mergeBase(repo, tip, right));
+    try std.testing.expectEqual(@as(?Oid, right), try mergeBase(repo, right, tip));
+
+    // aheadBehind on ancestor/descendant (with merged side branch) and diverged branches.
+    const ab_tip_right = try aheadBehind(repo, tip, right);
+    try std.testing.expectEqual(@as(usize, 2), ab_tip_right.ahead);
+    try std.testing.expectEqual(@as(usize, 0), ab_tip_right.behind);
+
+    const ab_right_tip = try aheadBehind(repo, right, tip);
+    try std.testing.expectEqual(@as(usize, 0), ab_right_tip.ahead);
+    try std.testing.expectEqual(@as(usize, 2), ab_right_tip.behind);
+
+    const ab_diverged = try aheadBehind(repo, left, right);
+    try std.testing.expectEqual(@as(usize, 1), ab_diverged.ahead);
+    try std.testing.expectEqual(@as(usize, 1), ab_diverged.behind);
 }
