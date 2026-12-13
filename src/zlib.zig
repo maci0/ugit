@@ -1,0 +1,695 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Pure-Zig RFC 1950/1951 slice-to-slice zlib inflater for bounded in-memory decompression.
+const std = @import("std");
+
+pub const InflateError = error{
+    BadZlibHeader,
+    InvalidBlockType,
+    InvalidDynamicHeader,
+    InvalidHuffmanTree,
+    InvalidSymbol,
+    InvalidDistance,
+    OutputTooLarge,
+    OutputSizeMismatch,
+    TruncatedInput,
+    InvalidChecksum,
+};
+
+const max_code_bits: usize = 15;
+const code_len_order = [19]u8{
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+};
+
+const len_base = [29]u16{
+    3,  4,  5,  6,  7,  8,  9,  10, 11,  13,  15,  17,  19,  23,  27,
+    31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+};
+
+const len_extra = [29]u4{
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2,
+    2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+};
+
+const dist_base = [30]u16{
+    1,    2,    3,    4,    5,    7,    9,    13,    17,    25,
+    33,   49,   65,   97,   129,  193,  257,  385,   513,   769,
+    1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+};
+
+const dist_extra = [30]u4{
+    0, 0, 0,  0,  1,  1,  2,  2,  3,  3,
+    4, 4, 5,  5,  6,  6,  7,  7,  8,  8,
+    9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+};
+
+const BitReader = struct {
+    input: []const u8,
+    pos: usize,
+    bits: u64,
+    nbits: u6,
+
+    fn init(input: []const u8, start_pos: usize) BitReader {
+        return .{
+            .input = input,
+            .pos = start_pos,
+            .bits = 0,
+            .nbits = 0,
+        };
+    }
+
+    inline fn refill(self: *BitReader) void {
+        if (self.input.len - self.pos >= 8) {
+            const word = std.mem.readInt(u64, self.input[self.pos..][0..8], .little);
+            const bytes_loaded: u6 = (63 - self.nbits) >> 3;
+            const new_nbits: u6 = self.nbits + (bytes_loaded << 3);
+            const mask: u64 = (@as(u64, 1) << new_nbits) - 1;
+            self.bits = (self.bits | (word << self.nbits)) & mask;
+            self.nbits = new_nbits;
+            self.pos += bytes_loaded;
+        } else {
+            while (self.nbits <= 55 and self.pos < self.input.len) {
+                self.bits |= @as(u64, self.input[self.pos]) << self.nbits;
+                self.nbits += 8;
+                self.pos += 1;
+            }
+        }
+    }
+
+    inline fn takeBits(self: *BitReader, n: u6) InflateError!u32 {
+        if (n == 0) return 0;
+        if (self.nbits < n) {
+            self.refill();
+            if (self.nbits < n) return error.TruncatedInput;
+        }
+        const mask: u64 = (@as(u64, 1) << n) - 1;
+        const val: u32 = @truncate(self.bits & mask);
+        self.bits >>= n;
+        self.nbits -= n;
+        return val;
+    }
+
+    fn alignToByte(self: *BitReader) void {
+        const unused_bytes: usize = self.nbits >> 3;
+        self.pos -= unused_bytes;
+        self.bits = 0;
+        self.nbits = 0;
+    }
+};
+
+/// Direct-only Huffman lookup table when max code length <= table_bits (e.g. fixed Huffman or precode).
+fn DirectTable(comptime table_bits: u4) type {
+    const table_size: usize = @as(usize, 1) << table_bits;
+    const table_mask: u64 = table_size - 1;
+
+    return struct {
+        const Self = @This();
+        lut: [table_size]u16,
+
+        inline fn decode(self: *const Self, br: *BitReader) InflateError!u16 {
+            const entry = self.lut[@as(usize, @truncate(br.bits & table_mask))];
+            const code_len: u6 = @truncate(entry & 0x0f);
+            if (code_len == 0) {
+                if (br.nbits == 0) return error.TruncatedInput;
+                return error.InvalidSymbol;
+            }
+            if (code_len > br.nbits) return error.TruncatedInput;
+            br.bits >>= code_len;
+            br.nbits -= code_len;
+            return entry >> 4;
+        }
+    };
+}
+
+/// Two-level Huffman lookup table: primary table of 2^primary_bits entries plus secondary overflow table.
+/// Entry encoding (u16):
+/// - Direct hit (bit 15 == 0): bits 0..3 = code_len (1..primary_bits, or 0 = invalid), bits 4..12 = symbol.
+/// - Subtable pointer (bit 15 == 1): bits 0..3 = sub_bits (1..6), bits 4..14 = sub_offset in secondary.
+fn TwoLevelTable(comptime primary_bits: u4, comptime secondary_cap: usize) type {
+    const primary_size: usize = @as(usize, 1) << primary_bits;
+    const primary_mask: u64 = primary_size - 1;
+
+    return struct {
+        const Self = @This();
+        primary: [primary_size]u16,
+        secondary: [secondary_cap]u16,
+
+        inline fn decode(self: *const Self, br: *BitReader) InflateError!u16 {
+            const entry = self.primary[@as(usize, @truncate(br.bits & primary_mask))];
+            if ((entry & 0x8000) == 0) {
+                const code_len: u6 = @truncate(entry & 0x0f);
+                if (code_len == 0) {
+                    if (br.nbits == 0) return error.TruncatedInput;
+                    return error.InvalidSymbol;
+                }
+                if (code_len > br.nbits) return error.TruncatedInput;
+                br.bits >>= code_len;
+                br.nbits -= code_len;
+                return entry >> 4;
+            }
+            if (br.nbits <= primary_bits) return error.TruncatedInput;
+            br.bits >>= primary_bits;
+            br.nbits -= primary_bits;
+            const sub_bits: u6 = @truncate(entry & 0x0f);
+            const sub_off: usize = (entry >> 4) & 0x7ff;
+            const sub_mask: u64 = (@as(u64, 1) << sub_bits) - 1;
+            const sub_idx = sub_off + @as(usize, @truncate(br.bits & sub_mask));
+            if (sub_idx >= secondary_cap) return error.InvalidHuffmanTree;
+            const sub_entry = self.secondary[sub_idx];
+            const sub_len: u6 = @truncate(sub_entry & 0x0f);
+            if (sub_len == 0) {
+                if (br.nbits == 0) return error.TruncatedInput;
+                return error.InvalidSymbol;
+            }
+            if (sub_len > br.nbits) return error.TruncatedInput;
+            br.bits >>= sub_len;
+            br.nbits -= sub_len;
+            return sub_entry >> 4;
+        }
+    };
+}
+
+const PrecodeTable = DirectTable(7);
+const FixedLitTable = DirectTable(9);
+const FixedDstTable = DirectTable(5);
+const DynLitTable = TwoLevelTable(9, 512);
+const DynDstTable = TwoLevelTable(9, 512);
+
+fn buildDirectTable(
+    comptime table_bits: u4,
+    lengths: []const u4,
+) InflateError!DirectTable(table_bits) {
+    const table_size: usize = @as(usize, 1) << table_bits;
+    var table: DirectTable(table_bits) = .{ .lut = @splat(0) };
+
+    var bl_count: [max_code_bits + 1]u16 = @splat(0);
+    var max_len: usize = 0;
+    for (lengths) |len| {
+        if (len > table_bits) return error.InvalidHuffmanTree;
+        if (len > 0) {
+            bl_count[len] += 1;
+            if (len > max_len) max_len = len;
+        }
+    }
+    if (max_len == 0) return error.InvalidHuffmanTree;
+
+    var left: i32 = 1;
+    for (1..max_len + 1) |len| {
+        left <<= 1;
+        left -= @as(i32, bl_count[len]);
+        if (left < 0) return error.InvalidHuffmanTree;
+    }
+    if (left != 0) return error.InvalidHuffmanTree;
+
+    var next_code: [max_code_bits + 1]u16 = @splat(0);
+    var code: u16 = 0;
+    for (1..max_len + 1) |len| {
+        code = (code + bl_count[len - 1]) << 1;
+        next_code[len] = code;
+    }
+
+    for (lengths, 0..) |len, sym| {
+        if (len == 0) continue;
+        const c = next_code[len];
+        next_code[len] += 1;
+        const shift: u4 = @truncate(16 - @as(u5, len));
+        const rev: usize = @bitReverse(c) >> shift;
+        const step: usize = @as(usize, 1) << len;
+        const sym_u16 = std.math.cast(u16, sym) orelse return error.InvalidHuffmanTree;
+        const entry: u16 = (sym_u16 << 4) | @as(u16, len);
+        var idx: usize = rev;
+        while (idx < table_size) : (idx += step) {
+            table.lut[idx] = entry;
+        }
+    }
+    return table;
+}
+
+fn buildTwoLevelTable(
+    comptime primary_bits: u4,
+    comptime secondary_cap: usize,
+    lengths: []const u4,
+    allow_empty: bool,
+    allow_single: bool,
+) InflateError!TwoLevelTable(primary_bits, secondary_cap) {
+    const primary_size: usize = @as(usize, 1) << primary_bits;
+    const primary_mask: usize = primary_size - 1;
+    var table: TwoLevelTable(primary_bits, secondary_cap) = .{
+        .primary = @splat(0),
+        .secondary = @splat(0),
+    };
+
+    var bl_count: [max_code_bits + 1]u16 = @splat(0);
+    var max_len: usize = 0;
+    for (lengths) |len| {
+        if (len > max_code_bits) return error.InvalidHuffmanTree;
+        if (len > 0) {
+            bl_count[len] += 1;
+            if (len > max_len) max_len = len;
+        }
+    }
+    if (max_len == 0) {
+        if (allow_empty) return table;
+        return error.InvalidHuffmanTree;
+    }
+
+    var left: i32 = 1;
+    for (1..max_len + 1) |len| {
+        left <<= 1;
+        left -= @as(i32, bl_count[len]);
+        if (left < 0) return error.InvalidHuffmanTree;
+    }
+    if (left > 0) {
+        if (!(allow_single and max_len == 1 and bl_count[1] == 1)) {
+            return error.InvalidHuffmanTree;
+        }
+    }
+
+    var next_code: [max_code_bits + 1]u16 = @splat(0);
+    var code: u16 = 0;
+    for (1..max_len + 1) |len| {
+        code = (code + bl_count[len - 1]) << 1;
+        next_code[len] = code;
+    }
+
+    if (max_len <= primary_bits) {
+        for (lengths, 0..) |len, sym| {
+            if (len == 0) continue;
+            const c = next_code[len];
+            next_code[len] += 1;
+            const shift: u4 = @truncate(16 - @as(u5, len));
+            const rev: usize = @bitReverse(c) >> shift;
+            const step: usize = @as(usize, 1) << len;
+            const sym_u16 = std.math.cast(u16, sym) orelse return error.InvalidHuffmanTree;
+            const entry: u16 = (sym_u16 << 4) | @as(u16, len);
+            var idx: usize = rev;
+            while (idx < primary_size) : (idx += step) {
+                table.primary[idx] = entry;
+            }
+        }
+        return table;
+    }
+
+    // Pass 1: fill primary direct entries and record required subtable bit-widths.
+    var saved_next_code = next_code;
+    var sub_bits_for_prefix: [primary_size]u4 = @splat(0);
+    for (lengths, 0..) |len, sym| {
+        if (len == 0) continue;
+        const c = next_code[len];
+        next_code[len] += 1;
+        const shift: u4 = @truncate(16 - @as(u5, len));
+        const rev: usize = @bitReverse(c) >> shift;
+        if (len <= primary_bits) {
+            const step: usize = @as(usize, 1) << len;
+            const sym_u16 = std.math.cast(u16, sym) orelse return error.InvalidHuffmanTree;
+            const entry: u16 = (sym_u16 << 4) | @as(u16, len);
+            var idx: usize = rev;
+            while (idx < primary_size) : (idx += step) {
+                table.primary[idx] = entry;
+            }
+        } else {
+            const prefix = rev & primary_mask;
+            const extra: u4 = len - primary_bits;
+            if (extra > sub_bits_for_prefix[prefix]) {
+                sub_bits_for_prefix[prefix] = extra;
+            }
+        }
+    }
+
+    // Allocate secondary subtables and write subtable pointers into primary LUT.
+    var sub_used: usize = 0;
+    for (sub_bits_for_prefix, 0..) |sb, prefix| {
+        if (sb == 0) continue;
+        const sub_size: usize = @as(usize, 1) << sb;
+        if (sub_size > secondary_cap - sub_used) return error.InvalidHuffmanTree;
+        const off_u16 = std.math.cast(u16, sub_used) orelse return error.InvalidHuffmanTree;
+        if (off_u16 > 0x7ff) return error.InvalidHuffmanTree;
+        table.primary[prefix] = 0x8000 | (off_u16 << 4) | @as(u16, sb);
+        sub_used += sub_size;
+    }
+
+    // Pass 2: populate secondary subtables for codes longer than primary_bits.
+    for (lengths, 0..) |len, sym| {
+        if (len <= primary_bits) continue;
+        const c = saved_next_code[len];
+        saved_next_code[len] += 1;
+        const shift: u4 = @truncate(16 - @as(u5, len));
+        const rev: usize = @bitReverse(c) >> shift;
+        const prefix = rev & primary_mask;
+        const prim = table.primary[prefix];
+        const sb: u4 = @truncate(prim & 0x0f);
+        const sub_off: usize = (prim >> 4) & 0x7ff;
+        const sub_size: usize = @as(usize, 1) << sb;
+        const sub_len: u4 = len - primary_bits;
+        const sub_rev: usize = rev >> primary_bits;
+        const step: usize = @as(usize, 1) << sub_len;
+        const sym_u16 = std.math.cast(u16, sym) orelse return error.InvalidHuffmanTree;
+        const entry: u16 = (sym_u16 << 4) | @as(u16, sub_len);
+        var idx: usize = sub_rev;
+        while (idx < sub_size) : (idx += step) {
+            table.secondary[sub_off + idx] = entry;
+        }
+    }
+
+    return table;
+}
+
+const fixed_lit_table: FixedLitTable = blk: {
+    @setEvalBranchQuota(20000);
+    var lengths: [288]u4 = @splat(0);
+    for (0..144) |i| lengths[i] = 8;
+    for (144..256) |i| lengths[i] = 9;
+    for (256..280) |i| lengths[i] = 7;
+    for (280..288) |i| lengths[i] = 8;
+    break :blk buildDirectTable(9, &lengths) catch @compileError("invalid fixed literal table");
+};
+
+const fixed_dst_table: FixedDstTable = blk: {
+    @setEvalBranchQuota(4000);
+    const lengths: [32]u4 = @splat(5);
+    break :blk buildDirectTable(5, &lengths) catch @compileError("invalid fixed distance table");
+};
+
+fn decodeHuffmanBlock(
+    comptime LitTable: type,
+    comptime DstTable: type,
+    br: *BitReader,
+    lit_table: *const LitTable,
+    dst_table: *const DstTable,
+    output: []u8,
+    out_pos: *usize,
+) InflateError!void {
+    var pos = out_pos.*;
+    if (pos > output.len) return error.OutputTooLarge;
+    const max_remaining = output.len - pos;
+    var step: usize = 0;
+    while (step <= max_remaining) : (step += 1) {
+        if (br.nbits < 48) br.refill();
+        const sym = try lit_table.decode(br);
+        if (sym < 256) {
+            if (pos >= output.len) return error.OutputTooLarge;
+            output[pos] = @truncate(sym);
+            pos += 1;
+            continue;
+        }
+        if (sym == 256) {
+            out_pos.* = pos;
+            return;
+        }
+        if (sym > 285) return error.InvalidSymbol;
+
+        const len_idx: usize = sym - 257;
+        const extra_len_bits: u6 = len_extra[len_idx];
+        if (extra_len_bits > br.nbits) return error.TruncatedInput;
+        const extra_len_mask: u64 = (@as(u64, 1) << extra_len_bits) - 1;
+        const extra_len: usize = @truncate(br.bits & extra_len_mask);
+        br.bits >>= extra_len_bits;
+        br.nbits -= extra_len_bits;
+        const length: usize = @as(usize, len_base[len_idx]) + extra_len;
+        if (length > output.len - pos) return error.OutputTooLarge;
+
+        const dist_sym = try dst_table.decode(br);
+        if (dist_sym >= 30) return error.InvalidDistance;
+        const extra_dist_bits: u6 = dist_extra[dist_sym];
+        if (extra_dist_bits > br.nbits) return error.TruncatedInput;
+        const extra_dist_mask: u64 = (@as(u64, 1) << extra_dist_bits) - 1;
+        const extra_dist: usize = @truncate(br.bits & extra_dist_mask);
+        br.bits >>= extra_dist_bits;
+        br.nbits -= extra_dist_bits;
+        const dist: usize = @as(usize, dist_base[dist_sym]) + extra_dist;
+        if (dist > pos) return error.InvalidDistance;
+
+        if (dist >= length) {
+            @memcpy(output[pos..][0..length], output[pos - dist ..][0..length]);
+        } else if (dist == 1) {
+            @memset(output[pos..][0..length], output[pos - 1]);
+        } else {
+            var i: usize = 0;
+            while (i < length) : (i += 1) {
+                output[pos + i] = output[pos - dist + i];
+            }
+        }
+        pos += length;
+    }
+    return error.OutputTooLarge;
+}
+
+fn decodeDynamicBlock(br: *BitReader, output: []u8, out_pos: *usize) InflateError!void {
+    const hlit: usize = (try br.takeBits(5)) + 257;
+    const hdist: usize = (try br.takeBits(5)) + 1;
+    const hclen: usize = (try br.takeBits(4)) + 4;
+    if (hlit > 286 or hdist > 30) return error.InvalidDynamicHeader;
+
+    var cl_lengths: [19]u4 = @splat(0);
+    for (0..hclen) |i| {
+        cl_lengths[code_len_order[i]] = @truncate(try br.takeBits(3));
+    }
+    const precode = try buildDirectTable(7, &cl_lengths);
+
+    const total_codes = hlit + hdist;
+    var code_lengths: [286 + 30]u4 = @splat(0);
+    var i: usize = 0;
+    while (i < total_codes) {
+        if (br.nbits < 14) br.refill();
+        const sym = try precode.decode(br);
+        if (sym < 16) {
+            code_lengths[i] = @truncate(sym);
+            i += 1;
+        } else if (sym == 16) {
+            if (i == 0) return error.InvalidDynamicHeader;
+            const repeat: usize = (try br.takeBits(2)) + 3;
+            if (repeat > total_codes - i) return error.InvalidDynamicHeader;
+            const prev = code_lengths[i - 1];
+            @memset(code_lengths[i .. i + repeat], prev);
+            i += repeat;
+        } else if (sym == 17) {
+            const repeat: usize = (try br.takeBits(3)) + 3;
+            if (repeat > total_codes - i) return error.InvalidDynamicHeader;
+            @memset(code_lengths[i .. i + repeat], 0);
+            i += repeat;
+        } else if (sym == 18) {
+            const repeat: usize = (try br.takeBits(7)) + 11;
+            if (repeat > total_codes - i) return error.InvalidDynamicHeader;
+            @memset(code_lengths[i .. i + repeat], 0);
+            i += repeat;
+        } else {
+            return error.InvalidDynamicHeader;
+        }
+    }
+
+    if (code_lengths[256] == 0) return error.InvalidHuffmanTree;
+
+    const lit_table = try buildTwoLevelTable(9, 512, code_lengths[0..hlit], false, true);
+    const dst_table = try buildTwoLevelTable(9, 512, code_lengths[hlit .. hlit + hdist], true, true);
+    try decodeHuffmanBlock(DynLitTable, DynDstTable, br, &lit_table, &dst_table, output, out_pos);
+}
+
+fn adler32(bytes: []const u8) u32 {
+    var a: u32 = 1;
+    var b: u32 = 0;
+    var offset: usize = 0;
+    while (offset < bytes.len) {
+        const chunk_len = @min(bytes.len - offset, 5552);
+        for (bytes[offset..][0..chunk_len]) |byte| {
+            a += byte;
+            b += a;
+        }
+        a %= 65521;
+        b %= 65521;
+        offset += chunk_len;
+    }
+    return (b << 16) | a;
+}
+
+/// Inflates a zlib-framed stream from `input` into `output`, requiring the decompressed length to
+/// match `output.len` exactly and verifying the Adler-32 trailer. Returns exact bytes consumed from `input`.
+pub fn inflateExact(input: []const u8, output: []u8) InflateError!usize {
+    if (input.len < 2) return error.TruncatedInput;
+    const cmf = input[0];
+    const flg = input[1];
+    if ((cmf & 0x0f) != 8 or (cmf >> 4) > 7) return error.BadZlibHeader;
+    if ((@as(u16, cmf) * 256 + @as(u16, flg)) % 31 != 0) return error.BadZlibHeader;
+    if ((flg & 0x20) != 0) return error.BadZlibHeader;
+
+    var br = BitReader.init(input, 2);
+    var out_pos: usize = 0;
+
+    var bfinal: u32 = 0;
+    for (0..input.len) |_| {
+        bfinal = try br.takeBits(1);
+        const btype = try br.takeBits(2);
+        switch (btype) {
+            0 => {
+                br.alignToByte();
+                if (br.input.len - br.pos < 4) return error.TruncatedInput;
+                const len = std.mem.readInt(u16, br.input[br.pos..][0..2], .little);
+                const nlen = std.mem.readInt(u16, br.input[br.pos + 2 ..][0..2], .little);
+                if (len != ~nlen) return error.InvalidBlockType;
+                br.pos += 4;
+                if (br.input.len - br.pos < len) return error.TruncatedInput;
+                if (len > output.len - out_pos) return error.OutputTooLarge;
+                @memcpy(output[out_pos..][0..len], br.input[br.pos..][0..len]);
+                br.pos += len;
+                out_pos += len;
+            },
+            1 => try decodeHuffmanBlock(FixedLitTable, FixedDstTable, &br, &fixed_lit_table, &fixed_dst_table, output, &out_pos),
+            2 => try decodeDynamicBlock(&br, output, &out_pos),
+            else => return error.InvalidBlockType,
+        }
+        if (bfinal != 0) break;
+    }
+    if (bfinal == 0) return error.TruncatedInput;
+
+    if (out_pos != output.len) return error.OutputSizeMismatch;
+
+    br.alignToByte();
+    if (br.input.len - br.pos < 4) return error.TruncatedInput;
+    const expected_adler = std.mem.readInt(u32, br.input[br.pos..][0..4], .big);
+    br.pos += 4;
+    if (adler32(output) != expected_adler) return error.InvalidChecksum;
+    return br.pos;
+}
+
+fn testCompressZlib(allocator: std.mem.Allocator, payload: []const u8, options: std.compress.flate.Compress.Options) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    try out.ensureUnusedCapacity(64);
+    var window_buf: [std.compress.flate.max_window_len]u8 = undefined;
+    var compressor = try std.compress.flate.Compress.init(&out.writer, &window_buf, .zlib, options);
+    try compressor.writer.writeAll(payload);
+    try compressor.finish();
+    return out.toOwnedSlice();
+}
+
+test "inflateExact decodes stored, fixed, and dynamic blocks with exact consumed length" {
+    const allocator = std.testing.allocator;
+
+    // 1. Empty payload (stored & fixed)
+    {
+        const empty_stored = [_]u8{ 0x78, 0x01, 0x01, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01, 0xde, 0xad };
+        var out: [0]u8 = .{};
+        const consumed = try inflateExact(&empty_stored, &out);
+        try std.testing.expectEqual(@as(usize, 11), consumed);
+    }
+
+    // 2. Stored block with trailing bytes
+    {
+        const msg = "hello stored zlib";
+        var stream: std.ArrayList(u8) = .empty;
+        defer stream.deinit(allocator);
+        try stream.appendSlice(allocator, &.{ 0x78, 0x01, 0x01 });
+        const len_u16: u16 = msg.len;
+        try stream.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToLittle(u16, len_u16)));
+        try stream.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToLittle(u16, ~len_u16)));
+        try stream.appendSlice(allocator, msg);
+        const chk = adler32(msg);
+        try stream.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToBig(u32, chk)));
+        const expected_consumed = stream.items.len;
+        try stream.appendSlice(allocator, "TRAILING");
+
+        var out: [msg.len]u8 = undefined;
+        const consumed = try inflateExact(stream.items, &out);
+        try std.testing.expectEqual(expected_consumed, consumed);
+        try std.testing.expectEqualStrings(msg, &out);
+    }
+
+    // 3. Fixed Huffman block (short payload)
+    {
+        const payload = "commit 123\x00tree 0123456789abcdef\n";
+        const compressed = try testCompressZlib(allocator, payload, .level_4);
+        defer allocator.free(compressed);
+        var with_trailer = try allocator.alloc(u8, compressed.len + 5);
+        defer allocator.free(with_trailer);
+        @memcpy(with_trailer[0..compressed.len], compressed);
+        @memcpy(with_trailer[compressed.len..], "EXTRA");
+
+        var out: [payload.len]u8 = undefined;
+        const consumed = try inflateExact(with_trailer, &out);
+        try std.testing.expectEqual(compressed.len, consumed);
+        try std.testing.expectEqualStrings(payload, &out);
+    }
+
+    // 4. Dynamic Huffman + LZ77 overlapping matches (dist == 1, dist < len, dist >= len)
+    {
+        var payload: std.ArrayList(u8) = .empty;
+        defer payload.deinit(allocator);
+        // dist == 1 run
+        for (0..300) |_| try payload.append(allocator, 'A');
+        // dist == 3 overlapping pattern
+        for (0..200) |_| try payload.appendSlice(allocator, "xyz");
+        // varied distribution to trigger dynamic Huffman with deep codes
+        for (0..4096) |i| {
+            const b: u8 = @truncate((i *% 31 +% 7) ^ (i >> 5));
+            try payload.append(allocator, b);
+        }
+        // non-overlapping match (dist >= len)
+        try payload.appendSlice(allocator, payload.items[0..500]);
+
+        const compressed = try testCompressZlib(allocator, payload.items, .level_6);
+        defer allocator.free(compressed);
+        const out = try allocator.alloc(u8, payload.items.len);
+        defer allocator.free(out);
+        const consumed = try inflateExact(compressed, out);
+        try std.testing.expectEqual(compressed.len, consumed);
+        try std.testing.expectEqualSlices(u8, payload.items, out);
+    }
+
+    // 5. Multi-block stream (stored + fixed)
+    {
+        const part1 = "first";
+        const part2 = "second";
+        const full = part1 ++ part2;
+        var stream: std.ArrayList(u8) = .empty;
+        defer stream.deinit(allocator);
+        // Zlib header
+        try stream.appendSlice(allocator, &.{ 0x78, 0x01 });
+        // Non-final stored block: part1
+        try stream.append(allocator, 0x00);
+        const l1: u16 = part1.len;
+        try stream.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToLittle(u16, l1)));
+        try stream.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToLittle(u16, ~l1)));
+        try stream.appendSlice(allocator, part1);
+        // Final stored block: part2
+        try stream.append(allocator, 0x01);
+        const l2: u16 = part2.len;
+        try stream.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToLittle(u16, l2)));
+        try stream.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToLittle(u16, ~l2)));
+        try stream.appendSlice(allocator, part2);
+        // Adler-32
+        const chk = adler32(full);
+        try stream.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToBig(u32, chk)));
+
+        var out: [full.len]u8 = undefined;
+        const consumed = try inflateExact(stream.items, &out);
+        try std.testing.expectEqual(stream.items.len, consumed);
+        try std.testing.expectEqualStrings(full, &out);
+    }
+}
+
+test "inflateExact rejects malformed zlib streams" {
+    var out: [16]u8 = undefined;
+
+    // Truncated header
+    try std.testing.expectError(error.TruncatedInput, inflateExact(&.{0x78}, &out));
+    // Bad CMF (not deflate)
+    try std.testing.expectError(error.BadZlibHeader, inflateExact(&.{ 0x79, 0x01 }, &out));
+    // Bad FCHECK
+    try std.testing.expectError(error.BadZlibHeader, inflateExact(&.{ 0x78, 0x00 }, &out));
+    // FDICT set (0x78, 0x3b -> (0x78*256 + 0x3b) = 30779, 30779 % 31 = 27; use 0x78, 0xbb -> 30907 % 31 == 0)
+    try std.testing.expectError(error.BadZlibHeader, inflateExact(&.{ 0x78, 0xbb }, &out));
+    // Invalid block type 3 (bfinal=1, btype=3 -> 0b111 = 0x07)
+    try std.testing.expectError(error.InvalidBlockType, inflateExact(&.{ 0x78, 0x01, 0x07, 0, 0, 0, 0 }, &out));
+    // Wrong Adler-32 checksum on empty stream
+    var empty: [0]u8 = .{};
+    try std.testing.expectError(error.InvalidChecksum, inflateExact(&.{ 0x78, 0x01, 0x01, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x02 }, &empty));
+    // Output size mismatch (stream produces 0 bytes, buffer expects 16)
+    try std.testing.expectError(error.OutputSizeMismatch, inflateExact(&.{ 0x78, 0x01, 0x01, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01 }, &out));
+    // Output too large (stream produces 3 bytes, buffer expects 2)
+    var small: [2]u8 = undefined;
+    try std.testing.expectError(error.OutputTooLarge, inflateExact(&.{ 0x78, 0x01, 0x01, 0x03, 0x00, 0xfc, 0xff, 'a', 'b', 'c', 0, 0, 0, 0 }, &small));
+    // Truncated stored block
+    try std.testing.expectError(error.TruncatedInput, inflateExact(&.{ 0x78, 0x01, 0x01, 0x05, 0x00, 0xfa, 0xff, 'a', 'b' }, &out));
+    // Invalid distance > out_pos in fixed Huffman block:
+    // bfinal=1 (1), btype=1 (01), sym 257 (7-bit MSB-first 0000001 -> bits 3..9 = 0,0,0,0,0,0,1), dist 0 (00000)
+    // byte 0 = 0b0000_0011 = 0x03, byte 1 = 0b0000_0010 = 0x02
+    try std.testing.expectError(error.InvalidDistance, inflateExact(&.{ 0x78, 0x01, 0x03, 0x02, 0x00, 0x00, 0x00, 0x00 }, &out));
+}

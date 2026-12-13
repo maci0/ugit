@@ -7,6 +7,7 @@ test {
     _ = @import("src/objects.zig");
     _ = @import("src/Repo.zig");
     _ = @import("src/pack.zig");
+    _ = @import("src/zlib.zig");
     _ = @import("src/graph.zig");
     _ = @import("src/worktree.zig");
     _ = @import("src/ignore.zig");

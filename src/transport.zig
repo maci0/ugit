@@ -5,6 +5,7 @@ const config_file = @import("config.zig");
 const Repo = @import("Repo.zig");
 const objects = @import("objects.zig");
 const pack = @import("pack.zig");
+const zlib = @import("zlib.zig");
 
 const max_advertisement_bytes: usize = 8 * 1024 * 1024;
 const max_packets: usize = 1000000;
@@ -161,9 +162,12 @@ fn inflatePackSlice(
     expected_size: usize,
 ) ![]u8 {
     if (start > bytes.len or length > bytes.len - start) return error.TruncatedPack;
-    var source = std.Io.Reader.fixed(bytes[start..][0..length]);
-    var inflater = std.compress.flate.Decompress.init(&source, .zlib, &.{});
-    return pack.inflateExact(allocator, &inflater.reader, expected_size);
+    if (expected_size > objects.max_object_bytes) return error.ObjectTooLarge;
+    const buf = try allocator.alloc(u8, expected_size);
+    errdefer allocator.free(buf);
+    const consumed = zlib.inflateExact(bytes[start..][0..length], buf) catch return error.InvalidPack;
+    if (consumed != length) return error.InvalidPack;
+    return buf;
 }
 
 fn resolveDeltaSubtree(
@@ -365,11 +369,10 @@ fn importPack(repo: Repo, bytes: []const u8, promisor: bool) !void {
             position += 20;
         }
         const start = position;
-        var source = std.Io.Reader.fixed(bytes[position .. bytes.len - 20]);
-        var inflater = std.compress.flate.Decompress.init(&source, .zlib, &.{});
-        const inflated = try pack.inflateExact(repo.allocator, &inflater.reader, expected_size);
+        const inflated = try repo.allocator.alloc(u8, expected_size);
         defer repo.allocator.free(inflated);
-        position += source.seek;
+        const consumed = zlib.inflateExact(bytes[position .. bytes.len - 20], inflated) catch return error.InvalidPack;
+        position += consumed;
         const crc = std.hash.Crc32.hash(bytes[offset..position]);
         const idx_u32 = std.math.cast(u32, idx) orelse return error.TooManyObjects;
         const object_kind: ?objects.Kind = switch (kind) {

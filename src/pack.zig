@@ -2,6 +2,7 @@
 //! Bounded Git pack v2/v3 reader with fanout-indexed lookup and cached pack handles.
 const std = @import("std");
 const objects = @import("objects.zig");
+const zlib = @import("zlib.zig");
 
 pub const max_pack_bytes: usize = 64 * 1024 * 1024;
 pub const max_pack_objects: usize = 1000000;
@@ -532,18 +533,17 @@ fn tryReadPackEntryFromSlice(
         pos += 20;
         base_offset = try lookupOffset(index, base) orelse return error.MissingDeltaBase;
     }
-    var fixed = std.Io.Reader.fixed(slice[pos..]);
-    var inflater = std.compress.flate.Decompress.init(&fixed, .zlib, &.{});
-    const payload = inflateExact(allocator, &inflater.reader, expected_size) catch |err| switch (err) {
-        error.ReadFailed => {
+    const payload = try allocator.alloc(u8, expected_size);
+    errdefer allocator.free(payload);
+    _ = zlib.inflateExact(slice[pos..], payload) catch |err| switch (err) {
+        error.TruncatedInput => {
             if (truncated_is_window_end) {
-                if (inflater.err) |inflate_err| {
-                    if (inflate_err == error.EndOfStream) return null;
-                }
+                allocator.free(payload);
+                return null;
             }
-            return err;
+            return error.InvalidPack;
         },
-        else => return err,
+        else => return error.InvalidPack,
     };
     return .{
         .kind = kind,
