@@ -9,6 +9,7 @@ const diff = @import("diff.zig");
 
 pub const log_format: []const u8 = "sha:%H%x1Dauthor:%an%x1Ddate:%ct%x1Dsubject:%s%x1Dmessage:%b%x1E";
 pub const ref_format: []const u8 = "%(if)%(*objecttype)%(then)%(*objecttype) %(*objectname)%(else)%(objecttype) %(objectname)%(end) %(refname)";
+pub const tab_ref_format: []const u8 = "%(refname)%09%(objectname)";
 
 fn dirty(repo: Repo) !bool {
     const idx = try worktree.indexWithMeta(repo);
@@ -218,12 +219,44 @@ fn writeCommitOneline(out: *std.Io.Writer, oid: objects.Oid, data: []const u8) !
     try out.writeByte('\n');
 }
 
+const LogFormat = enum {
+    moonraker,
+    oneline,
+    subject,
+    raw_body,
+};
+
+fn writeCommitSubject(out: *std.Io.Writer, data: []const u8) !void {
+    const commit = try graph.parseCommit(data);
+    const end_subject = std.mem.find(u8, commit.message, "\n\n") orelse commit.message.len;
+    const subject = std.mem.trim(u8, commit.message[0..end_subject], "\r\n");
+    var pos: usize = 0;
+    while (pos < subject.len) {
+        const nl = std.mem.findScalarPos(u8, subject, pos, '\n') orelse subject.len;
+        try out.writeAll(std.mem.trimEnd(u8, subject[pos..nl], "\r"));
+        if (nl == subject.len) break;
+        try out.writeByte(' ');
+        pos = nl + 1;
+    }
+    try out.writeByte('\n');
+}
+
+fn writeCommitRawBody(out: *std.Io.Writer, data: []const u8) !void {
+    const commit = try graph.parseCommit(data);
+    try out.writeAll(commit.message);
+    try out.writeByte('\n');
+}
+
 pub fn log(repo: Repo, args: []const []const u8, quote_path: bool, out: *std.Io.Writer) !void {
     var expression: []const u8 = "";
+    var format: LogFormat = .moonraker;
+    var format_explicit = false;
     var oneline = false;
     var log_diff_mode: diff.LogDiffMode = .none;
     var has_limit = false;
     var limit: usize = 100;
+    var since_time: ?i64 = null;
+    var after_end_of_options = false;
     var pathspec_args: []const []const u8 = &.{};
     var arg_i: usize = 0;
     while (arg_i < args.len) : (arg_i += 1) {
@@ -231,6 +264,14 @@ pub fn log(repo: Repo, args: []const []const u8, quote_path: bool, out: *std.Io.
         if (std.mem.eql(u8, arg, "--")) {
             pathspec_args = args[arg_i + 1 ..];
             break;
+        }
+        if (after_end_of_options) {
+            expression = arg;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--end-of-options")) {
+            after_end_of_options = true;
+            continue;
         }
         if (arg[0] != '-') {
             expression = arg;
@@ -244,6 +285,9 @@ pub fn log(repo: Repo, args: []const []const u8, quote_path: bool, out: *std.Io.
             log_diff_mode = .name_status;
         } else if (std.mem.eql(u8, arg, "--no-color")) {
             continue;
+        } else if (std.mem.eql(u8, arg, "-1")) {
+            limit = 1;
+            has_limit = true;
         } else if (std.mem.eql(u8, arg, "-n")) {
             if (arg_i + 1 >= args.len) return error.InvalidArguments;
             arg_i += 1;
@@ -251,7 +295,19 @@ pub fn log(repo: Repo, args: []const []const u8, quote_path: bool, out: *std.Io.
             if (limit > graph.max_commits) return error.TooManyCommits;
             has_limit = true;
         } else if (std.mem.startsWith(u8, arg, "--format=")) {
-            if (!std.mem.eql(u8, arg[9..], log_format)) return error.UnsupportedFormat;
+            const spec = arg[9..];
+            if (std.mem.eql(u8, spec, log_format)) {
+                format = .moonraker;
+            } else if (std.mem.eql(u8, spec, "%s")) {
+                format = .subject;
+            } else if (std.mem.eql(u8, spec, "%B")) {
+                format = .raw_body;
+            } else {
+                return error.UnsupportedFormat;
+            }
+            format_explicit = true;
+        } else if (std.mem.startsWith(u8, arg, "--since=")) {
+            since_time = try std.fmt.parseInt(i64, arg["--since=".len..], 10);
         } else if (std.mem.startsWith(u8, arg, "--max-count=")) {
             limit = try std.fmt.parseInt(usize, arg[12..], 10);
             if (limit > graph.max_commits) return error.TooManyCommits;
@@ -259,8 +315,10 @@ pub fn log(repo: Repo, args: []const []const u8, quote_path: bool, out: *std.Io.
         }
     }
     const summary_mode = oneline or log_diff_mode != .none;
-    if (summary_mode and !has_limit) limit = graph.max_commits;
-    if (summary_mode and expression.len == 0) expression = "HEAD";
+    if (summary_mode and !format_explicit) format = .oneline;
+    const allow_single_rev = summary_mode or format != .moonraker or since_time != null or has_limit;
+    if (allow_single_rev and !has_limit) limit = graph.max_commits;
+    if (allow_single_rev and expression.len == 0) expression = "HEAD";
     const pathspecs = try diff.Pathspecs.parse(pathspec_args);
 
     var base_peeled_oid: ?objects.Oid = null;
@@ -275,7 +333,7 @@ pub fn log(repo: Repo, args: []const []const u8, quote_path: bool, out: *std.Io.
         const base_peeled = try graph.peelObject(repo, base_raw);
         base_peeled_oid = base_peeled.oid;
         base_data = base_peeled.object.data;
-    } else if (!summary_mode) {
+    } else if (!allow_single_rev) {
         return error.InvalidArguments;
     }
 
@@ -420,18 +478,32 @@ pub fn log(repo: Repo, args: []const []const u8, quote_path: bool, out: *std.Io.
                 repo.allocator.free(commit_data);
                 nodes.items[idx].data = null;
             }
-            const should_emit = if (pathspecs.len == 0)
+            const time_ok = if (since_time) |since| nodes.items[idx].time >= since else true;
+            const should_emit = time_ok and (if (pathspecs.len == 0)
                 true
             else
-                try diff.commitTouchesPathspecs(repo, nodes.items[idx].oid, &pathspecs);
+                try diff.commitTouchesPathspecs(repo, nodes.items[idx].oid, &pathspecs));
             if (should_emit) {
-                if (summary_mode) {
-                    try writeCommitOneline(out, nodes.items[idx].oid, commit_data);
-                    if (log_diff_mode != .none) {
-                        try diff.writeCommitDiff(repo, nodes.items[idx].oid, log_diff_mode, &pathspecs, quote_path, out);
-                    }
-                } else {
-                    try writeCommitLog(out, nodes.items[idx].oid, commit_data);
+                switch (format) {
+                    .moonraker => try writeCommitLog(out, nodes.items[idx].oid, commit_data),
+                    .oneline => {
+                        try writeCommitOneline(out, nodes.items[idx].oid, commit_data);
+                        if (log_diff_mode != .none) {
+                            try diff.writeCommitDiff(repo, nodes.items[idx].oid, log_diff_mode, &pathspecs, quote_path, out);
+                        }
+                    },
+                    .subject => {
+                        try writeCommitSubject(out, commit_data);
+                        if (log_diff_mode != .none) {
+                            try diff.writeCommitDiff(repo, nodes.items[idx].oid, log_diff_mode, &pathspecs, quote_path, out);
+                        }
+                    },
+                    .raw_body => {
+                        try writeCommitRawBody(out, commit_data);
+                        if (log_diff_mode != .none) {
+                            try diff.writeCommitDiff(repo, nodes.items[idx].oid, log_diff_mode, &pathspecs, quote_path, out);
+                        }
+                    },
                 }
                 emitted += 1;
                 if (emitted >= limit) return;
@@ -478,17 +550,69 @@ pub fn log(repo: Repo, args: []const []const u8, quote_path: bool, out: *std.Io.
     return error.TooManyCommits;
 }
 
+fn matchesRefPrefix(name: []const u8, prefix: []const u8) bool {
+    if (prefix.len == 0) return true;
+    const trimmed = std.mem.trimEnd(u8, prefix, "/");
+    if (trimmed.len == 0) return true;
+    if (!std.mem.startsWith(u8, name, trimmed)) return false;
+    return name.len == trimmed.len or name[trimmed.len] == '/';
+}
+
 pub fn tags(repo: Repo, args: []const []const u8, out: *std.Io.Writer) !void {
-    var count: usize = 100;
+    var count: usize = 0;
+    var has_count = false;
     var contains: []const u8 = "HEAD";
     var merged: []const u8 = "HEAD";
+    var tab_mode = false;
+    var prefix: []const u8 = "";
     for (args) |arg| {
-        if (std.mem.startsWith(u8, arg, "--count=")) count = try std.fmt.parseInt(usize, arg[8..], 10) else if (std.mem.startsWith(u8, arg, "--contains=")) contains = arg[11..] else if (std.mem.startsWith(u8, arg, "--merged=")) merged = arg[9..] else if (std.mem.startsWith(u8, arg, "--format=")) {
-            if (!std.mem.eql(u8, arg[9..], ref_format)) return error.UnsupportedFormat;
+        if (std.mem.startsWith(u8, arg, "--count=")) {
+            count = try std.fmt.parseInt(usize, arg[8..], 10);
+            has_count = true;
+        } else if (std.mem.startsWith(u8, arg, "--contains=")) {
+            contains = arg[11..];
+        } else if (std.mem.startsWith(u8, arg, "--merged=")) {
+            merged = arg[9..];
+        } else if (std.mem.startsWith(u8, arg, "--format=")) {
+            const spec = arg[9..];
+            if (std.mem.eql(u8, spec, ref_format)) {
+                tab_mode = false;
+            } else if (std.mem.eql(u8, spec, tab_ref_format)) {
+                tab_mode = true;
+            } else {
+                return error.UnsupportedFormat;
+            }
         } else if (std.mem.startsWith(u8, arg, "--sort=")) {
             if (!std.mem.eql(u8, arg[7..], "-creatordate")) return error.UnsupportedSort;
-        } else if (!std.mem.eql(u8, arg, "refs/tags")) return error.InvalidArguments;
+        } else if (arg[0] != '-') {
+            prefix = arg;
+        } else {
+            return error.InvalidArguments;
+        }
     }
+
+    if (tab_mode) {
+        const limit: usize = if (has_count and count != 0) count else Repo.max_refs;
+        if (limit > Repo.max_refs) return error.TooManyRefs;
+        const refs = try repo.refs();
+        defer repo.freeRefs(refs);
+        std.mem.sort(Repo.Ref, refs, {}, struct {
+            fn less(_: void, a: Repo.Ref, b: Repo.Ref) bool {
+                return std.mem.order(u8, a.name, b.name) == .lt;
+            }
+        }.less);
+        var emitted: usize = 0;
+        for (refs) |ref| {
+            if (!matchesRefPrefix(ref.name, prefix)) continue;
+            if (emitted >= limit) break;
+            try out.print("{s}\t{s}\n", .{ ref.name, objects.formatOid(ref.oid) });
+            emitted += 1;
+        }
+        return;
+    }
+
+    if (!std.mem.eql(u8, prefix, "refs/tags")) return error.InvalidArguments;
+    if (!has_count) count = 100;
     if (count == 0) count = Repo.max_refs;
     if (count > Repo.max_refs) return error.TooManyRefs;
     const start = try graph.peel(repo, try graph.resolveRev(repo, contains));

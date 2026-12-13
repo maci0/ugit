@@ -18,34 +18,37 @@ used only to create test fixtures:
 
 ugit accepts repeatable global options `-C <directory>`, `--no-pager`, and
 `-c core.quotePath={false,true}` before a command. No shell is used.
-There are 31 command families (18 Moonraker/Phobos updater families plus
+There are 41 command families (18 Moonraker/Phobos updater families plus
 `diff`, `show`, `blame`, `ls-files`, `show-ref`, `tag`, `ls-tree`,
-`hash-object`, `switch`, `merge`, `symbolic-ref`, `check-ref-format`, and
-`update-ref`):
+`hash-object`, `switch`, `merge`, `symbolic-ref`, `check-ref-format`,
+`update-ref`, `write-tree`, `read-tree`, `add`, `commit`, `restore`,
+`worktree`, `rebase`, `cherry-pick`, `ls-remote`, and `push`):
 
 | Command | Caller forms |
 | --- | --- |
 | `status` | `--porcelain [-b] [--ignored]`; `--short [--branch] [-- <pathspecs...>]` |
-| `branch` | `[--list] [--no-color] [-a\|--all] [-r\|--remotes]`; `-d\|-D <name>`; `-m [<old>] <new>` |
+| `branch` | `[--list] [--no-color] [-a\|--all] [-r\|--remotes] [--format=%(refname:short)] [-- <pattern...>]`; `-d\|-D [--] <name...>`; `-m [--] [<old>] <new>` |
 | `config` | `--get <key>` |
 | `remote` | no arguments; `-v\|--verbose`; `get-url <remote>`; `set-url <remote> <url>` |
-| `fetch` | `<remote> --prune [--progress]`; `--all -p` |
+| `fetch` | `[--all] [--prune\|-p] [--progress] [--quiet\|-q] [--no-tags] [--] [<remote>] [<refspec>]` |
 | `rev-parse` | `HEAD`; `<ref>` (including `~[N]`/`^[N]`/`^{commit}`); `--abbrev-ref HEAD`; `--show-toplevel`; `--git-dir`; `--git-common-dir`; `--is-inside-work-tree`; `--short[=<N>] <rev>`; `--verify [-q\|--quiet] [--end-of-options] <rev>` |
 | `describe` | caller combinations of `--always --tags --long --dirty --abbrev=8` and an optional ref |
 | `rev-list` | `<ref> --count`; `<base>..<tip> --count`; `--left-right --count <a>...<b>`; `--tags --max-count=1` |
 | `merge-base` | `--is-ancestor <base> <tip>`; `<a> <b>` |
-| `log` | `<base>..<tip> --format=<Moonraker format> --max-count=100`; `[--oneline] [--stat\|--name-only\|--name-status] [--no-color] [-n <count>] [--max-count=<count>] [<rev>] [-- <pathspecs...>]` |
-| `for-each-ref` | optional `--count=100`, `--sort=-creatordate --contains=<rev> --merged=<rev> --format=<Moonraker format> refs/tags` |
+| `log` | `<base>..<tip> --format=<Moonraker format> --max-count=100`; `[--oneline] [--stat\|--name-only\|--name-status] [--no-color] [-1] [-n <count>] [--max-count=<count>] [--since=<unix-seconds>] [--format=%s\|%B] [--end-of-options] [<rev>] [-- <pathspecs...>]` |
+| `for-each-ref` | `[--count=<N>] [--sort=-creatordate] [--contains=<rev>] [--merged=<rev>] --format=<Moonraker format> refs/tags`; `[--count=<N>] --format=%(refname)%09%(objectname) [<prefix>]` |
 | `pull` | `--progress [--rebase] [<remote> <commit>]` |
-| `checkout` | `[-q] <branch-or-ref>`; `[-q] -b <new-branch> [<start>]`; `-q -- .` |
-| `switch` | `<branch>`; `-c <new-branch> [<start>]` |
-| `merge` | `--ff-only <ref>` |
-| `reset` | `--hard <ref>` |
+| `checkout` | `[-q\|--quiet] [-f\|--force] [--detach] <branch-or-ref> [--]`; `[-q\|--quiet] [-f\|--force] -b <new-branch> [<start>] [--]`; `-q -- .` |
+| `switch` | `[-q\|--quiet] [--detach] [--] <branch-or-ref> [--]`; `[-q\|--quiet] -c <new-branch> [<start>]` |
+| `merge` | `--abort`; `[--ff-only\|--no-ff\|--squash] [--no-verify] [-m <msg>] [--] <ref>` |
+| `rebase` | `--abort` |
+| `cherry-pick` | `<commit>` |
+| `reset` | `--hard <ref> [--]` |
 | `clone` | `--branch <branch> --filter=blob:none <url> <destination>` |
-| `cat-file` | `-e <commit>^{commit}`; `-t <rev>`; `-s <rev>`; `-p <rev>` |
+| `cat-file` | `-e <commit>^{commit}`; `-t <rev>`; `-s <rev>`; `-p <rev>`; `--batch-check=%(objecttype)` |
 | `fsck` | `--full` |
 | `clean` | `-fd`; `-d -f` |
-| `diff` | `[--no-color] [--cached\|--staged] [--stat\|--shortstat\|--name-only\|--name-status] [--quiet] [-z] [<rev-or-range>] [-- <pathspecs...>]` (including `<a>..<b>` and `<a>...<b>`) |
+| `diff` | `[--no-color] [--cached\|--staged] [--stat\|--shortstat\|--name-only\|--name-status] [--quiet] [-z] [--diff-filter=U] [--no-renames] [--end-of-options] [<rev-or-range> \| <from> <to>] [-- <pathspecs...>]` (including `<a>..<b>` and `<a>...<b>`) |
 | `show` | `[--no-color] [--stat] [--patch] [--pretty=tformat:%h %ad %s] [--date=iso-strict] [<rev>\|<rev>:<path>] [-- <pathspecs...>]` |
 | `blame` | `[-L <start>,<end>] [<rev>] [-- <path>]` (or `[-L <start>,<end>] [<rev>] <path>`) |
 | `ls-files` | `[--others] [--exclude-standard] [-z] [-- <pathspecs...>]` |
@@ -56,6 +59,14 @@ There are 31 command families (18 Moonraker/Phobos updater families plus
 | `symbolic-ref` | `[-q\|--quiet] <ref>` |
 | `check-ref-format` | `--branch <name>` |
 | `update-ref` | `[--no-deref] <ref> <new> [<old>]`; `[--no-deref] -d <ref> [<old>]` |
+| `write-tree` | no arguments |
+| `read-tree` | `[-u] [--reset] <tree>` |
+| `add` | `[-A] [--] [<paths...>]` |
+| `commit` | `[--no-verify] [--quiet\|-q] [--amend] [-m <msg>] [-F <path\|->] ` |
+| `restore` | `[--staged] [--] <paths...>` |
+| `worktree` | `list --porcelain`; `add [-q\|--quiet] [--detach \| -b <branch>] <dir> [<base>]`; `unlock <dir>`; `remove [-f\|--force] <dir>`; `prune` |
+| `ls-remote` | `[--heads] [--tags] [--] <remote-or-url> [<refs...>]` |
+| `push` | `[--set-upstream\|-u] [--dry-run] [--] [<remote>] [<refspec>...]` |
 
 Pathspecs after `--` support literal prefixes, globs (`*`, `**/`, `?`, `[...]`),
 and exclusion/case-insensitive magic (`:(exclude)`, `:(exclude,icase)`, `:(top)`,
@@ -67,8 +78,11 @@ only in Phobos fixture setup, do not expand the runtime surface. Unsupported
 commands and options return an error.
 
 Moonraker fetches and checks ancestry before choosing reset, checkout, or pull.
-Pull handles its fast-forward path; a newly diverged history is refused rather
-than merged or rebased. There is no commit-authoring interface.
+`pull --rebase` replays linear local commits onto the fetched upstream via the
+3-way merge engine; `merge` supports fast-forward, `--ff-only`, `--no-ff`,
+`--squash`, conflict recording (stages 1–3), and `--abort`. Local staging,
+committing, snapshotting (`write-tree`/`read-tree`), linked worktree lifecycle,
+`cherry-pick`, `ls-remote`, and smart-HTTP `push` are supported.
 
 Clone requests `blob:none` when the server advertises filtering. Omitted blobs
 are fetched by object ID for checkout, with promisor metadata and pack indexes
@@ -82,11 +96,12 @@ credential helpers, external filters, hook execution, and SHA-256 repositories
 are outside this target configuration.
 
 Supported storage is loose zlib objects, pack versions 2/3, pack-index version 2,
-and ordinary Git index versions 2/3. Both OFS_DELTA and REF_DELTA are decoded.
-Gitdir pointers and common directories are followed for linked worktrees.
-Sparse indexes, conflicted indexes, submodule checkout, custom text conversion,
-and arbitrary revision expressions are not implemented. Existing repositories
-must use the target configuration; this is not a general replacement for Git.
+and ordinary Git index versions 2/3 (including unmerged stages 1–3). Both
+OFS_DELTA and REF_DELTA are decoded. Gitdir pointers and common directories are
+followed for linked worktrees. Sparse indexes, submodule checkout, custom text
+conversion, and arbitrary revision expressions are not implemented. Existing
+repositories must use the target configuration; this is not a general
+replacement for Git.
 
 Network object IDs, packet lengths, inflated sizes, pack/index checksums, tree
 paths, delta offsets and reference paths are validated. Index/ref replacement
@@ -107,6 +122,8 @@ safe against a hostile process concurrently rewriting the same repository.
 | CLI argv | 256 arguments, 4096 bytes per argument |
 | Pathspecs | 256 pathspecs, 4096 bytes per pathspec |
 | Diff lines / Myers edit distance | 200,000 lines, 1024 edit distance (fallback to delete-all/insert-all) |
+| Commit message (`-m` / `-F`) | 1 MiB |
+| `cat-file --batch-check` stdin | 100,000 lines, 4096 bytes per line |
 | Inflated object | 16 MiB |
 | Local pack / index file (streamed) | 16 GiB, 32,000,000 objects (seeked `.idx` above 2 MiB) |
 | Network transfer pack / metadata file | 64 MiB, 1,000,000 objects |

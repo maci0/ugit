@@ -15,5 +15,8 @@ test {
     _ = @import("src/mutate.zig");
     _ = @import("src/display.zig");
     _ = @import("src/diff.zig");
+    _ = @import("src/stage.zig");
+    _ = @import("src/worktrees.zig");
+    _ = @import("src/merge.zig");
     _ = @import("src/commands.zig");
 }

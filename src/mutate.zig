@@ -242,30 +242,36 @@ pub fn reset(repo: Repo, oid: objects.Oid, hard: bool, update_head: bool) !void 
 }
 
 pub fn checkout(repo: Repo, name: []const u8) !void {
-    const oid = try graph.peel(repo, try repo.resolve(name));
+    return checkoutWithOptions(repo, name, false, false);
+}
+
+pub fn checkoutWithOptions(repo: Repo, name: []const u8, detach: bool, force: bool) !void {
+    const oid = try graph.peel(repo, try graph.resolveRev(repo, name));
     const previous_oid = try repo.resolve("HEAD");
     const previous_name = try repo.head();
     defer if (previous_name) |value| repo.allocator.free(value);
     const message = try repo.allocator.print("checkout: moving from {s} to {s}", .{ if (previous_name) |value| value[11..] else "HEAD", name });
     defer repo.allocator.free(message);
-    try reset(repo, oid, false, false);
+    try reset(repo, oid, force, false);
 
-    var branch_buf: [4096]u8 = undefined;
-    const branch_path = std.mem.print(&branch_buf, "refs/heads/{s}", .{name}) catch return error.InvalidRef;
-    const is_local_branch = if (Repo.validRef(branch_path)) blk: {
-        _ = repo.resolve(branch_path) catch |err| switch (err) {
-            error.UnknownRef => break :blk false,
-            else => return err,
-        };
-        break :blk true;
-    } else false;
+    if (!detach) {
+        var branch_buf: [4096]u8 = undefined;
+        const branch_path = std.mem.print(&branch_buf, "refs/heads/{s}", .{name}) catch return error.InvalidRef;
+        const is_local_branch = if (Repo.validRef(branch_path)) blk: {
+            _ = repo.resolve(branch_path) catch |err| switch (err) {
+                error.UnknownRef => break :blk false,
+                else => return err,
+            };
+            break :blk true;
+        } else false;
 
-    if (is_local_branch) {
-        var head_buf: [4104]u8 = undefined;
-        const head_line = std.mem.print(&head_buf, "ref: {s}\n", .{branch_path}) catch return error.InvalidRef;
-        try repo.write("HEAD", head_line);
-        try headLog(repo, previous_oid, oid, message);
-        return;
+        if (is_local_branch) {
+            var head_buf: [4104]u8 = undefined;
+            const head_line = std.mem.print(&head_buf, "ref: {s}\n", .{branch_path}) catch return error.InvalidRef;
+            try repo.write("HEAD", head_line);
+            try headLog(repo, previous_oid, oid, message);
+            return;
+        }
     }
     var head_buf: [41]u8 = undefined;
     try repo.write("HEAD", try std.mem.print(&head_buf, "{s}\n", .{objects.formatOid(oid)}));

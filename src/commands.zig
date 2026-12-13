@@ -11,8 +11,13 @@ const worktree = @import("worktree.zig");
 const graph = @import("graph.zig");
 const objects = @import("objects.zig");
 const diff = @import("diff.zig");
+const stage = @import("stage.zig");
+const worktrees = @import("worktrees.zig");
+const merge = @import("merge.zig");
 
 const max_fsck_links: usize = 2000000;
+const max_commit_message_bytes: usize = 1024 * 1024;
+const max_batch_check_lines: usize = 100_000;
 
 fn entryLess(_: void, a: worktree.Entry, b: worktree.Entry) bool {
     return std.mem.order(u8, a.path, b.path) == .lt;
@@ -92,7 +97,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
             }
         },
         .cat_file => {
-            if (std.mem.eql(u8, invocation.args[0], "-t")) {
+            if (std.mem.eql(u8, invocation.args[0], "--batch-check=%(objecttype)")) {
+                try catFileBatchCheckType(repo, output);
+            } else if (std.mem.eql(u8, invocation.args[0], "-t")) {
                 const oid = try graph.resolveRev(repo, invocation.args[1]);
                 const obj = try repo.object(oid);
                 defer allocator.free(obj.data);
@@ -151,85 +158,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                 try graph.differenceCount(repo, null, try graph.resolveRev(repo, expression));
             try output.print("{d}\n", .{count});
         },
-        .branch => {
-            if (invocation.args.len == 2 and std.mem.eql(u8, invocation.args[0], "-d")) {
-                try mutate.deleteBranch(repo, invocation.args[1], false);
-                return 0;
-            }
-            if (invocation.args.len == 2 and std.mem.eql(u8, invocation.args[0], "-D")) {
-                try mutate.deleteBranch(repo, invocation.args[1], true);
-                return 0;
-            }
-            if (invocation.args.len == 2 and std.mem.eql(u8, invocation.args[0], "-m")) {
-                try mutate.renameBranch(repo, null, invocation.args[1]);
-                return 0;
-            }
-            if (invocation.args.len == 3 and std.mem.eql(u8, invocation.args[0], "-m")) {
-                try mutate.renameBranch(repo, invocation.args[1], invocation.args[2]);
-                return 0;
-            }
-            var show_all = false;
-            var show_remotes = false;
-            for (invocation.args) |arg| {
-                if (std.mem.eql(u8, arg, "-a") or std.mem.eql(u8, arg, "--all")) show_all = true;
-                if (std.mem.eql(u8, arg, "-r") or std.mem.eql(u8, arg, "--remotes")) show_remotes = true;
-            }
-            const refs = try repo.refs();
-            defer repo.freeRefs(refs);
-            sortRefsByName(refs);
-            if (!show_remotes or show_all) {
-                const current = try repo.head();
-                defer if (current) |name| allocator.free(name);
-                var worktree_heads = try collectWorktreeHeads(repo);
-                defer freeWorktreeHeads(allocator, &worktree_heads);
-                if (current == null) {
-                    const label = try detachedLabel(repo);
-                    defer allocator.free(label.name);
-                    try output.print("* (HEAD detached {s} {s})\n", .{ if (label.at) "at" else "from", label.name });
-                }
-                for (refs) |ref| {
-                    if (!std.mem.startsWith(u8, ref.name, "refs/heads/")) continue;
-                    const selected = if (current) |name| std.mem.eql(u8, name, ref.name) else false;
-                    const prefix: []const u8 = if (selected) "* " else if (worktree_heads.contains(ref.name)) "+ " else "  ";
-                    try output.print("{s}{s}\n", .{ prefix, ref.name[11..] });
-                }
-            }
-            if (show_all or show_remotes) {
-                const symrefs = try collectSymRefs(repo);
-                defer freeSymRefs(allocator, symrefs);
-                var ri: usize = 0;
-                var si: usize = 0;
-                while (ri < refs.len or si < symrefs.len) {
-                    while (ri < refs.len and !std.mem.startsWith(u8, refs[ri].name, "refs/remotes/")) ri += 1;
-                    while (si < symrefs.len and !std.mem.startsWith(u8, symrefs[si].name, "refs/remotes/")) si += 1;
-                    if (ri >= refs.len and si >= symrefs.len) break;
-                    const take_sym = if (ri >= refs.len)
-                        true
-                    else if (si >= symrefs.len)
-                        false
-                    else
-                        std.mem.order(u8, symrefs[si].name, refs[ri].name) == .lt;
-                    if (take_sym) {
-                        const sr = symrefs[si];
-                        si += 1;
-                        const target = if (std.mem.startsWith(u8, sr.target, "refs/remotes/")) sr.target[13..] else sr.target;
-                        if (show_all) {
-                            try output.print("  remotes/{s} -> {s}\n", .{ sr.name[13..], target });
-                        } else {
-                            try output.print("  {s} -> {s}\n", .{ sr.name[13..], target });
-                        }
-                    } else {
-                        const ref = refs[ri];
-                        ri += 1;
-                        if (show_all) {
-                            try output.print("  remotes/{s}\n", .{ref.name[13..]});
-                        } else {
-                            try output.print("  {s}\n", .{ref.name[13..]});
-                        }
-                    }
-                }
-            }
-        },
+        .branch => try branchCommand(repo, invocation.args, output),
         .status => {
             var show_branch = false;
             var show_ignored = false;
@@ -295,11 +224,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                         ei += 1;
                         hi += 1;
                         if (pathspecs.len > 0 and !try pathspecs.matches(entry.path)) continue;
-                        const stage: u8 = if (std.mem.eql(u8, &entry.oid, &head_entry.oid) and entry.mode == head_entry.mode) ' ' else 'M';
+                        const stage_marker: u8 = if (std.mem.eql(u8, &entry.oid, &head_entry.oid) and entry.mode == head_entry.mode) ' ' else 'M';
                         const inspected = try worktree.inspectEntry(repo, &dir_cache, entry, idx.mtime_ns);
                         const marker = worktreeMarker(entry, inspected);
-                        if (marker != ' ' or stage != ' ') {
-                            try output.print("{c}{c} ", .{ stage, marker });
+                        if (marker != ' ' or stage_marker != ' ') {
+                            try output.print("{c}{c} ", .{ stage_marker, marker });
                             try writePath(output, entry.path, invocation.quote_path);
                             try output.writeByte('\n');
                         }
@@ -377,51 +306,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                 try output.writeByte('\n');
             }
         },
-        .fetch => {
-            const config = try repo.read("config");
-            defer allocator.free(config);
-            var remote_name: []const u8 = "origin";
-            var prune = false;
-            var all = false;
-            for (invocation.args) |arg| {
-                if (arg[0] != '-') remote_name = arg;
-                if (std.mem.eql(u8, arg, "--prune") or std.mem.eql(u8, arg, "-p")) prune = true;
-                if (std.mem.eql(u8, arg, "--all")) all = true;
-            }
-            if (all) {
-                var lines = std.mem.splitScalar(u8, config, '\n');
-                while (lines.next()) |raw| {
-                    const line = std.mem.trim(u8, raw, " \t\r");
-                    if (!std.mem.startsWith(u8, line, "[remote \"") or !std.mem.endsWith(u8, line, "\"]")) continue;
-                    const name = line[9 .. line.len - 2];
-                    const url = config_file.value(config, line[1 .. line.len - 1], "url") orelse return error.UnknownRemote;
-                    try transport.fetch(repo, url, name, prune);
-                }
-                return 0;
-            }
-            var section_buf: [4096]u8 = undefined;
-            const section = std.mem.print(&section_buf, "remote \"{s}\"", .{remote_name}) catch return error.UnknownRemote;
-            const url = config_file.value(config, section, "url") orelse return error.UnknownRemote;
-            try transport.fetch(repo, url, remote_name, prune);
-        },
-        .reset => try mutate.reset(repo, try repo.resolve(invocation.args[1]), true, true),
-        .checkout => {
-            const args = invocation.args;
-            if (args.len == 3 and std.mem.eql(u8, args[0], "-q") and std.mem.eql(u8, args[1], "--") and std.mem.eql(u8, args[2], ".")) {
-                try mutate.restore(repo);
-            } else if (findCheckoutNewBranch(args)) |new_branch| {
-                try mutate.checkoutNewBranch(repo, new_branch.name, new_branch.start);
-            } else {
-                const target_name = args[args.len - 1];
-                var branch_buf: [4096]u8 = undefined;
-                const target_branch = std.mem.print(&branch_buf, "refs/heads/{s}", .{target_name}) catch return error.InvalidRef;
-                const current = try repo.head();
-                defer if (current) |name| allocator.free(name);
-                const already_current = if (current) |name| std.mem.eql(u8, name, target_branch) else false;
-                if (!already_current and try checkedOutElsewhere(repo, target_branch)) return error.BranchInUse;
-                try mutate.checkout(repo, target_name);
-            }
-        },
+        .fetch => try fetchCommand(repo, invocation.args),
+        .reset => try mutate.reset(repo, try graph.resolveRev(repo, invocation.args[1]), true, true),
+        .checkout => try checkoutCommand(repo, invocation.args),
         .describe => try display.describe(repo, invocation.args, output),
         .log => try display.log(repo, invocation.args, invocation.quote_path, output),
         .for_each_ref => try display.tags(repo, invocation.args, output),
@@ -429,67 +316,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
             try configCommand(repo, invocation.args, output);
         },
         .clean => try mutate.clean(repo),
-        .pull => {
-            const config = try repo.read("config");
-            defer allocator.free(config);
-            const head = try repo.head() orelse return error.DetachedHead;
-            defer allocator.free(head);
-            var tracking_buf: [4096]u8 = undefined;
-            const tracking_section = std.mem.print(&tracking_buf, "branch \"{s}\"", .{head[11..]}) catch return error.InvalidConfig;
-            var remote_name: []const u8 = config_file.value(config, tracking_section, "remote") orelse "origin";
-            const merge_ref = config_file.value(config, tracking_section, "merge");
-            const tracking_branch = if (merge_ref) |ref| (if (std.mem.startsWith(u8, ref, "refs/heads/")) ref[11..] else return error.InvalidConfig) else head[11..];
-            var ref_name: ?[]const u8 = null;
-            for (invocation.args) |arg| if (arg[0] != '-') {
-                if (ref_name == null) {
-                    remote_name = arg;
-                    ref_name = "";
-                } else ref_name = arg;
-            };
-            var remote_buf: [4096]u8 = undefined;
-            const remote_section = std.mem.print(&remote_buf, "remote \"{s}\"", .{remote_name}) catch return error.UnknownRemote;
-            const url = config_file.value(config, remote_section, "url") orelse return error.UnknownRemote;
-            try transport.fetch(repo, url, remote_name, false);
-            var branch_ref_buf: [4096]u8 = undefined;
-            const branch_ref = std.mem.print(&branch_ref_buf, "{s}/{s}", .{ remote_name, tracking_branch }) catch return error.InvalidRef;
-            const target = try repo.resolve(if (ref_name) |ref| (if (ref.len > 0) ref else branch_ref) else branch_ref);
-            const current = try repo.resolve("HEAD");
-            if (!try graph.contains(repo, current, target)) return error.NonFastForward;
-            try mutate.reset(repo, target, false, true);
-        },
+        .pull => return try pullCommand(repo, invocation.args),
         .clone => return error.InvalidArguments,
         .fsck => try fsck(repo),
-        .diff => {
-            var rev_arg: ?[]const u8 = null;
-            var pathspec_args: []const []const u8 = &.{};
-            var opts: diff.DiffOptions = .{ .quote_path = invocation.quote_path };
-            for (invocation.args, 0..) |arg, i| {
-                if (std.mem.eql(u8, arg, "--")) {
-                    pathspec_args = invocation.args[i + 1 ..];
-                    break;
-                }
-                if (std.mem.eql(u8, arg, "--cached") or std.mem.eql(u8, arg, "--staged")) {
-                    opts.cached = true;
-                } else if (std.mem.eql(u8, arg, "--stat")) {
-                    opts.mode = .stat;
-                } else if (std.mem.eql(u8, arg, "--shortstat")) {
-                    opts.mode = .shortstat;
-                } else if (std.mem.eql(u8, arg, "--quiet")) {
-                    opts.quiet = true;
-                } else if (std.mem.eql(u8, arg, "-z")) {
-                    opts.nul_terminated = true;
-                } else if (std.mem.eql(u8, arg, "--name-only")) {
-                    opts.mode = .name_only;
-                } else if (std.mem.eql(u8, arg, "--name-status")) {
-                    opts.mode = .name_status;
-                } else if (arg[0] != '-') {
-                    rev_arg = arg;
-                }
-            }
-            const pathspecs = try diff.Pathspecs.parse(pathspec_args);
-            const has_diff = try diff.runDiff(repo, rev_arg, &pathspecs, opts, output);
-            if (opts.quiet) return if (has_diff) 1 else 0;
-        },
+        .diff => return try diffCommand(repo, invocation.args, invocation.quote_path, output),
         .show => {
             var rev_arg: ?[]const u8 = null;
             var pathspec_args: []const []const u8 = &.{};
@@ -612,7 +442,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
         .ls_tree => try lsTreeCommand(repo, invocation.args, invocation.quote_path, output),
         .hash_object => try hashObjectCommand(repo, invocation.args, output),
         .@"switch" => try switchCommand(repo, invocation.args),
-        .merge => try mutate.mergeFastForward(repo, invocation.args[1]),
+        .merge => return try mergeCommand(repo, invocation.args),
         .symbolic_ref => return try symbolicRefCommand(repo, invocation.args, output),
         .check_ref_format => {
             const name = invocation.args[1];
@@ -623,6 +453,22 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
             try output.print("{s}\n", .{name});
         },
         .update_ref => try updateRefCommand(repo, invocation.args),
+        .write_tree => {
+            const oid = try stage.writeTree(repo);
+            try output.print("{s}\n", .{objects.formatOid(oid)});
+        },
+        .read_tree => try readTreeCommand(repo, invocation.args),
+        .add => try addCommand(repo, invocation.args),
+        .commit => try commitCommand(repo, invocation.args),
+        .restore => try restoreCommand(repo, invocation.args),
+        .worktree => try worktreeCommand(repo, invocation.args, output),
+        .rebase => try merge.abortRebase(repo),
+        .cherry_pick => {
+            const outcome = try merge.cherryPick(repo, invocation.args[0]);
+            return if (outcome == .conflicted) 1 else 0;
+        },
+        .ls_remote => try lsRemoteCommand(repo, invocation.args, output),
+        .push => try pushCommand(repo, invocation.args),
     }
     return 0;
 }
@@ -835,10 +681,10 @@ fn branchStatus(repo: Repo, current: ?[]const u8, head_oid: objects.Oid, out: *s
     var section_buf: [4096]u8 = undefined;
     const section = std.mem.print(&section_buf, "branch \"{s}\"", .{branch}) catch return error.InvalidConfig;
     if (config_file.value(config, section, "remote")) |remote| {
-        if (config_file.value(config, section, "merge")) |merge| {
-            if (!std.mem.startsWith(u8, merge, "refs/heads/")) return error.InvalidConfig;
+        if (config_file.value(config, section, "merge")) |merge_branch| {
+            if (!std.mem.startsWith(u8, merge_branch, "refs/heads/")) return error.InvalidConfig;
             var upstream_buf: [4096]u8 = undefined;
-            const upstream = std.mem.print(&upstream_buf, "{s}/{s}", .{ remote, merge[11..] }) catch return error.InvalidConfig;
+            const upstream = std.mem.print(&upstream_buf, "{s}/{s}", .{ remote, merge_branch[11..] }) catch return error.InvalidConfig;
             try out.print("...{s}", .{upstream});
             const upstream_oid = repo.resolve(upstream) catch |err| switch (err) {
                 error.UnknownRef => {
@@ -1088,16 +934,6 @@ fn writePrettyTree(data: []const u8, out: *std.Io.Writer) !void {
         try out.print("{o:0>6} {s} {s}\t{s}\n", .{ mode, kind_str, &hex, name });
         offset += zero + 21;
     }
-}
-
-fn findCheckoutNewBranch(args: []const []const u8) ?struct { name: []const u8, start: ?[]const u8 } {
-    var i: usize = 0;
-    if (i < args.len and std.mem.eql(u8, args[i], "-q")) i += 1;
-    if (i + 1 < args.len and std.mem.eql(u8, args[i], "-b")) {
-        const start: ?[]const u8 = if (i + 2 < args.len) args[i + 2] else null;
-        return .{ .name = args[i + 1], .start = start };
-    }
-    return null;
 }
 
 const SymRef = struct {
@@ -1638,19 +1474,47 @@ fn hashObjectCommand(repo: Repo, args: []const []const u8, output: *std.Io.Write
 }
 
 fn switchCommand(repo: Repo, args: []const []const u8) !void {
-    if (args.len >= 2 and std.mem.eql(u8, args[0], "-c")) {
-        const start: ?[]const u8 = if (args.len == 3) args[2] else null;
-        try mutate.checkoutNewBranch(repo, args[1], start);
+    var detach = false;
+    var create_branch: ?[]const u8 = null;
+    var target: ?[]const u8 = null;
+    var after_dash = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (!after_dash and std.mem.eql(u8, arg, "--")) {
+            after_dash = true;
+            continue;
+        }
+        if (after_dash) {
+            target = arg;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-q") or std.mem.eql(u8, arg, "--quiet")) continue;
+        if (std.mem.eql(u8, arg, "--detach")) {
+            detach = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-c")) {
+            i += 1;
+            create_branch = args[i];
+            continue;
+        }
+        target = arg;
+    }
+    if (create_branch) |name| {
+        try mutate.checkoutNewBranch(repo, name, target);
         return;
     }
-    const target_name = args[0];
-    var branch_buf: [4096]u8 = undefined;
-    const target_branch = std.mem.print(&branch_buf, "refs/heads/{s}", .{target_name}) catch return error.InvalidRef;
-    const current = try repo.head();
-    defer if (current) |name| repo.allocator.free(name);
-    const already_current = if (current) |name| std.mem.eql(u8, name, target_branch) else false;
-    if (!already_current and try checkedOutElsewhere(repo, target_branch)) return error.BranchInUse;
-    try mutate.checkout(repo, target_name);
+    const target_name = target orelse return error.InvalidArguments;
+    if (!detach) {
+        var branch_buf: [4096]u8 = undefined;
+        const target_branch = std.mem.print(&branch_buf, "refs/heads/{s}", .{target_name}) catch return error.InvalidRef;
+        const current = try repo.head();
+        defer if (current) |name| repo.allocator.free(name);
+        const already_current = if (current) |name| std.mem.eql(u8, name, target_branch) else false;
+        if (!already_current and try checkedOutElsewhere(repo, target_branch)) return error.BranchInUse;
+    }
+    try mutate.checkoutWithOptions(repo, target_name, detach, false);
 }
 
 fn symbolicRefCommand(repo: Repo, args: []const []const u8, output: *std.Io.Writer) !u8 {
@@ -1748,4 +1612,712 @@ fn updateRefCommand(repo: Repo, args: []const []const u8) !void {
     const new_oid = try graph.resolveRev(repo, new_spec orelse return error.InvalidArguments);
     var oid_buf: [41]u8 = undefined;
     try repo.write(target_ref, try std.mem.print(&oid_buf, "{s}\n", .{objects.formatOid(new_oid)}));
+}
+
+fn matchesAnyPattern(name: []const u8, patterns: []const []const u8) !bool {
+    if (patterns.len == 0) return true;
+    for (patterns) |pattern| {
+        if (try ignore.matches(pattern, name)) return true;
+    }
+    return false;
+}
+
+fn branchCommand(repo: Repo, args: []const []const u8, output: *std.Io.Writer) !void {
+    if (args.len > 0 and (std.mem.eql(u8, args[0], "-d") or std.mem.eql(u8, args[0], "-D"))) {
+        const force = std.mem.eql(u8, args[0], "-D");
+        var rest = args[1..];
+        if (rest.len > 0 and std.mem.eql(u8, rest[0], "--")) rest = rest[1..];
+        for (rest) |name| {
+            try mutate.deleteBranch(repo, name, force);
+        }
+        return;
+    }
+    if (args.len > 0 and std.mem.eql(u8, args[0], "-m")) {
+        var rest = args[1..];
+        if (rest.len > 0 and std.mem.eql(u8, rest[0], "--")) rest = rest[1..];
+        if (rest.len == 1) {
+            try mutate.renameBranch(repo, null, rest[0]);
+        } else {
+            try mutate.renameBranch(repo, rest[0], rest[1]);
+        }
+        return;
+    }
+
+    var show_all = false;
+    var show_remotes = false;
+    var short_format = false;
+    var patterns: []const []const u8 = &.{};
+    for (args, 0..) |arg, i| {
+        if (std.mem.eql(u8, arg, "--")) {
+            patterns = args[i + 1 ..];
+            break;
+        }
+        if (std.mem.eql(u8, arg, "-a") or std.mem.eql(u8, arg, "--all")) show_all = true;
+        if (std.mem.eql(u8, arg, "-r") or std.mem.eql(u8, arg, "--remotes")) show_remotes = true;
+        if (std.mem.eql(u8, arg, "--format=%(refname:short)")) short_format = true;
+    }
+
+    const refs = try repo.refs();
+    defer repo.freeRefs(refs);
+    sortRefsByName(refs);
+
+    if (short_format) {
+        for (refs) |ref| {
+            if (!std.mem.startsWith(u8, ref.name, "refs/heads/")) continue;
+            const short_name = ref.name[11..];
+            if (!try matchesAnyPattern(short_name, patterns)) continue;
+            try output.print("{s}\n", .{short_name});
+        }
+        return;
+    }
+
+    if (!show_remotes or show_all) {
+        const current = try repo.head();
+        defer if (current) |name| repo.allocator.free(name);
+        var worktree_heads = try collectWorktreeHeads(repo);
+        defer freeWorktreeHeads(repo.allocator, &worktree_heads);
+        if (current == null and patterns.len == 0) {
+            const label = try detachedLabel(repo);
+            defer repo.allocator.free(label.name);
+            try output.print("* (HEAD detached {s} {s})\n", .{ if (label.at) "at" else "from", label.name });
+        }
+        for (refs) |ref| {
+            if (!std.mem.startsWith(u8, ref.name, "refs/heads/")) continue;
+            const short_name = ref.name[11..];
+            if (!try matchesAnyPattern(short_name, patterns)) continue;
+            const selected = if (current) |name| std.mem.eql(u8, name, ref.name) else false;
+            const prefix: []const u8 = if (selected) "* " else if (worktree_heads.contains(ref.name)) "+ " else "  ";
+            try output.print("{s}{s}\n", .{ prefix, short_name });
+        }
+    }
+    if (show_all or show_remotes) {
+        const symrefs = try collectSymRefs(repo);
+        defer freeSymRefs(repo.allocator, symrefs);
+        var ri: usize = 0;
+        var si: usize = 0;
+        while (ri < refs.len or si < symrefs.len) {
+            while (ri < refs.len and !std.mem.startsWith(u8, refs[ri].name, "refs/remotes/")) ri += 1;
+            while (si < symrefs.len and !std.mem.startsWith(u8, symrefs[si].name, "refs/remotes/")) si += 1;
+            if (ri >= refs.len and si >= symrefs.len) break;
+            const take_sym = if (ri >= refs.len)
+                true
+            else if (si >= symrefs.len)
+                false
+            else
+                std.mem.order(u8, symrefs[si].name, refs[ri].name) == .lt;
+            if (take_sym) {
+                const sr = symrefs[si];
+                si += 1;
+                const short_name = sr.name[13..];
+                if (!try matchesAnyPattern(short_name, patterns)) continue;
+                const target = if (std.mem.startsWith(u8, sr.target, "refs/remotes/")) sr.target[13..] else sr.target;
+                if (show_all) {
+                    try output.print("  remotes/{s} -> {s}\n", .{ short_name, target });
+                } else {
+                    try output.print("  {s} -> {s}\n", .{ short_name, target });
+                }
+            } else {
+                const ref = refs[ri];
+                ri += 1;
+                const short_name = ref.name[13..];
+                if (!try matchesAnyPattern(short_name, patterns)) continue;
+                if (show_all) {
+                    try output.print("  remotes/{s}\n", .{short_name});
+                } else {
+                    try output.print("  {s}\n", .{short_name});
+                }
+            }
+        }
+    }
+}
+
+fn fetchCommand(repo: Repo, args: []const []const u8) !void {
+    const config = try repo.read("config");
+    defer repo.allocator.free(config);
+    var remote_name: []const u8 = "origin";
+    var has_remote = false;
+    var prune = false;
+    var all = false;
+    var after_dash = false;
+    for (args) |arg| {
+        if (!after_dash and std.mem.eql(u8, arg, "--")) {
+            after_dash = true;
+            continue;
+        }
+        if (after_dash or arg[0] != '-') {
+            if (!has_remote) {
+                remote_name = arg;
+                has_remote = true;
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--prune") or std.mem.eql(u8, arg, "-p")) prune = true;
+        if (std.mem.eql(u8, arg, "--all")) all = true;
+    }
+    if (all) {
+        var lines = std.mem.splitScalar(u8, config, '\n');
+        while (lines.next()) |raw| {
+            const line = std.mem.trim(u8, raw, " \t\r");
+            if (!std.mem.startsWith(u8, line, "[remote \"") or !std.mem.endsWith(u8, line, "\"]")) continue;
+            const name = line[9 .. line.len - 2];
+            const url = config_file.value(config, line[1 .. line.len - 1], "url") orelse return error.UnknownRemote;
+            try transport.fetch(repo, url, name, prune);
+        }
+        return;
+    }
+    var section_buf: [4096]u8 = undefined;
+    const section = std.mem.print(&section_buf, "remote \"{s}\"", .{remote_name}) catch return error.UnknownRemote;
+    const url = config_file.value(config, section, "url") orelse return error.UnknownRemote;
+    try transport.fetch(repo, url, remote_name, prune);
+}
+
+fn checkoutCommand(repo: Repo, args: []const []const u8) !void {
+    var force = false;
+    var detach = false;
+    var new_branch: ?[]const u8 = null;
+    var target: ?[]const u8 = null;
+    var restore_dot = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--")) {
+            if (i + 1 < args.len and std.mem.eql(u8, args[i + 1], ".")) {
+                restore_dot = true;
+            }
+            break;
+        }
+        if (std.mem.eql(u8, arg, "-q") or std.mem.eql(u8, arg, "--quiet")) continue;
+        if (std.mem.eql(u8, arg, "-f") or std.mem.eql(u8, arg, "--force")) {
+            force = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--detach")) {
+            detach = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-b")) {
+            i += 1;
+            new_branch = args[i];
+            continue;
+        }
+        target = arg;
+    }
+    if (restore_dot) {
+        try mutate.restore(repo);
+        return;
+    }
+    if (new_branch) |name| {
+        try mutate.checkoutNewBranch(repo, name, target);
+        return;
+    }
+    const target_name = target orelse return error.InvalidArguments;
+    if (!detach) {
+        var branch_buf: [4096]u8 = undefined;
+        const target_branch = std.mem.print(&branch_buf, "refs/heads/{s}", .{target_name}) catch return error.InvalidRef;
+        const current = try repo.head();
+        defer if (current) |name| repo.allocator.free(name);
+        const already_current = if (current) |name| std.mem.eql(u8, name, target_branch) else false;
+        if (!already_current and try checkedOutElsewhere(repo, target_branch)) return error.BranchInUse;
+    }
+    try mutate.checkoutWithOptions(repo, target_name, detach, force);
+}
+
+fn pullCommand(repo: Repo, args: []const []const u8) !u8 {
+    const config = try repo.read("config");
+    defer repo.allocator.free(config);
+    const head = try repo.head() orelse return error.DetachedHead;
+    defer repo.allocator.free(head);
+    var tracking_buf: [4096]u8 = undefined;
+    const tracking_section = std.mem.print(&tracking_buf, "branch \"{s}\"", .{head[11..]}) catch return error.InvalidConfig;
+    var remote_name: []const u8 = config_file.value(config, tracking_section, "remote") orelse "origin";
+    const merge_ref = config_file.value(config, tracking_section, "merge");
+    const tracking_branch = if (merge_ref) |ref| (if (std.mem.startsWith(u8, ref, "refs/heads/")) ref[11..] else return error.InvalidConfig) else head[11..];
+    var rebase_mode = false;
+    var ref_name: ?[]const u8 = null;
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--rebase")) {
+            rebase_mode = true;
+        } else if (arg[0] != '-') {
+            if (ref_name == null) {
+                remote_name = arg;
+                ref_name = "";
+            } else {
+                ref_name = arg;
+            }
+        }
+    }
+    var remote_buf: [4096]u8 = undefined;
+    const remote_section = std.mem.print(&remote_buf, "remote \"{s}\"", .{remote_name}) catch return error.UnknownRemote;
+    const url = config_file.value(config, remote_section, "url") orelse return error.UnknownRemote;
+    try transport.fetch(repo, url, remote_name, false);
+    var branch_ref_buf: [4096]u8 = undefined;
+    const branch_ref = std.mem.print(&branch_ref_buf, "{s}/{s}", .{ remote_name, tracking_branch }) catch return error.InvalidRef;
+    const target = try repo.resolve(if (ref_name) |ref| (if (ref.len > 0) ref else branch_ref) else branch_ref);
+    const current = try repo.resolve("HEAD");
+    if (try graph.contains(repo, target, current)) return 0;
+    if (try graph.contains(repo, current, target)) {
+        try mutate.reset(repo, target, false, true);
+        return 0;
+    }
+    if (rebase_mode) {
+        const outcome = try merge.replayLinear(repo, target);
+        return if (outcome == .conflicted) 1 else 0;
+    }
+    return error.NonFastForward;
+}
+
+fn diffCommand(repo: Repo, args: []const []const u8, quote_path: bool, output: *std.Io.Writer) !u8 {
+    var revs: [2][]const u8 = .{ "", "" };
+    var rev_count: usize = 0;
+    var pathspec_args: []const []const u8 = &.{};
+    var opts: diff.DiffOptions = .{ .quote_path = quote_path };
+    var filter_unmerged = false;
+    var after_end_of_options = false;
+    for (args, 0..) |arg, i| {
+        if (std.mem.eql(u8, arg, "--")) {
+            pathspec_args = args[i + 1 ..];
+            break;
+        }
+        if (after_end_of_options) {
+            if (rev_count >= 2) return error.InvalidArguments;
+            revs[rev_count] = arg;
+            rev_count += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--end-of-options")) {
+            after_end_of_options = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--cached") or std.mem.eql(u8, arg, "--staged")) {
+            opts.cached = true;
+        } else if (std.mem.eql(u8, arg, "--stat")) {
+            opts.mode = .stat;
+        } else if (std.mem.eql(u8, arg, "--shortstat")) {
+            opts.mode = .shortstat;
+        } else if (std.mem.eql(u8, arg, "--quiet")) {
+            opts.quiet = true;
+        } else if (std.mem.eql(u8, arg, "-z")) {
+            opts.nul_terminated = true;
+        } else if (std.mem.eql(u8, arg, "--name-only")) {
+            opts.mode = .name_only;
+        } else if (std.mem.eql(u8, arg, "--name-status")) {
+            opts.mode = .name_status;
+        } else if (std.mem.eql(u8, arg, "--diff-filter=U")) {
+            filter_unmerged = true;
+        } else if (std.mem.eql(u8, arg, "--no-renames") or std.mem.eql(u8, arg, "--no-color")) {
+            continue;
+        } else if (arg[0] != '-') {
+            if (rev_count >= 2) return error.InvalidArguments;
+            revs[rev_count] = arg;
+            rev_count += 1;
+        }
+    }
+    if (filter_unmerged) {
+        try merge.unmergedPaths(repo, opts.nul_terminated, output);
+        return 0;
+    }
+    var range_buf: [cli.max_arg_bytes * 2 + 2]u8 = undefined;
+    const rev_arg: ?[]const u8 = switch (rev_count) {
+        0 => null,
+        1 => revs[0],
+        2 => std.mem.print(&range_buf, "{s}..{s}", .{ revs[0], revs[1] }) catch return error.InvalidArguments,
+        else => return error.InvalidArguments,
+    };
+    const pathspecs = try diff.Pathspecs.parse(pathspec_args);
+    const has_diff = try diff.runDiff(repo, rev_arg, &pathspecs, opts, output);
+    if (opts.quiet) return if (has_diff) 1 else 0;
+    return 0;
+}
+
+fn readBoundedFile(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File, max_bytes: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var buf: [8192]u8 = undefined;
+    var zero_reads: usize = 0;
+    const max_reads = try std.math.add(usize, max_bytes, 64);
+    for (0..max_reads) |_| {
+        const n = file.readStreaming(io, &.{&buf}) catch |err| switch (err) {
+            error.EndOfStream => return out.toOwnedSlice(allocator),
+            else => return err,
+        };
+        if (n == 0) {
+            zero_reads += 1;
+            if (zero_reads >= 16) return error.InputOutput;
+            continue;
+        }
+        zero_reads = 0;
+        const next_len = try std.math.add(usize, out.items.len, n);
+        if (next_len > max_bytes) return error.FileTooBig;
+        try out.appendSlice(allocator, buf[0..n]);
+    }
+    return error.FileTooBig;
+}
+
+fn catFileBatchCheckType(repo: Repo, output: *std.Io.Writer) !void {
+    const stdin = std.Io.File.stdin();
+    var line_buf: [cli.max_arg_bytes]u8 = @splat(0);
+    var line_len: usize = 0;
+    var lines_seen: usize = 0;
+    var read_buf: [4096]u8 = undefined;
+    var zero_reads: usize = 0;
+    const max_reads: usize = max_batch_check_lines * 16;
+
+    for (0..max_reads) |_| {
+        const n = stdin.readStreaming(repo.io, &.{&read_buf}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        if (n == 0) {
+            zero_reads += 1;
+            if (zero_reads >= 16) return error.InputOutput;
+            continue;
+        }
+        zero_reads = 0;
+        for (read_buf[0..n]) |byte| {
+            if (byte == '\n') {
+                lines_seen += 1;
+                if (lines_seen > max_batch_check_lines) return error.TooManyObjects;
+                const raw_line = std.mem.trimEnd(u8, line_buf[0..line_len], "\r");
+                try emitBatchCheckType(repo, raw_line, output);
+                line_len = 0;
+            } else {
+                if (line_len >= line_buf.len) return error.InvalidArguments;
+                line_buf[line_len] = byte;
+                line_len += 1;
+            }
+        }
+    } else return error.TooManyObjects;
+    if (line_len > 0) {
+        lines_seen += 1;
+        if (lines_seen > max_batch_check_lines) return error.TooManyObjects;
+        const raw_line = std.mem.trimEnd(u8, line_buf[0..line_len], "\r");
+        try emitBatchCheckType(repo, raw_line, output);
+    }
+}
+
+fn emitBatchCheckType(repo: Repo, rev: []const u8, output: *std.Io.Writer) !void {
+    if (rev.len == 0) {
+        try output.writeAll(" missing\n");
+        return;
+    }
+    const oid: objects.Oid = if (std.mem.findScalar(u8, rev, ':')) |colon| blk: {
+        if (colon == 0 or colon + 1 >= rev.len) {
+            try output.print("{s} missing\n", .{rev});
+            return;
+        }
+        const tree_oid = resolveTreeOid(repo, rev[0..colon]) catch |err| switch (err) {
+            error.UnknownRef, error.InvalidRef, error.UnknownObject, error.InvalidObject, error.NotCommit, error.InvalidTree, error.InvalidTag => {
+                try output.print("{s} missing\n", .{rev});
+                return;
+            },
+            else => return err,
+        };
+        const found = diff.treeBlobAt(repo, tree_oid, rev[colon + 1 ..]) catch |err| switch (err) {
+            error.UnknownObject, error.InvalidObject, error.InvalidTree => {
+                try output.print("{s} missing\n", .{rev});
+                return;
+            },
+            else => return err,
+        };
+        break :blk found orelse {
+            try output.print("{s} missing\n", .{rev});
+            return;
+        };
+    } else graph.resolveRev(repo, rev) catch |err| switch (err) {
+        error.UnknownRef, error.InvalidRef, error.UnknownObject, error.InvalidObject, error.NotCommit => {
+            try output.print("{s} missing\n", .{rev});
+            return;
+        },
+        else => return err,
+    };
+    const obj = repo.object(oid) catch |err| switch (err) {
+        error.UnknownObject, error.InvalidObject => {
+            try output.print("{s} missing\n", .{rev});
+            return;
+        },
+        else => return err,
+    };
+    defer repo.allocator.free(obj.data);
+    try output.print("{s}\n", .{@tagName(obj.kind)});
+}
+
+fn readTreeCommand(repo: Repo, args: []const []const u8) !void {
+    var update_worktree = false;
+    var reset_worktree = false;
+    var tree_rev: []const u8 = "";
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "-u")) {
+            update_worktree = true;
+        } else if (std.mem.eql(u8, arg, "--reset")) {
+            reset_worktree = true;
+        } else {
+            tree_rev = arg;
+        }
+    }
+    try stage.readTree(repo, tree_rev, update_worktree, reset_worktree);
+}
+
+fn addCommand(repo: Repo, args: []const []const u8) !void {
+    var all = false;
+    var paths: [cli.max_args][]const u8 = @splat("");
+    var path_count: usize = 0;
+    var after_dash = false;
+    for (args) |arg| {
+        if (!after_dash and std.mem.eql(u8, arg, "--")) {
+            after_dash = true;
+            continue;
+        }
+        if (!after_dash and std.mem.eql(u8, arg, "-A")) {
+            all = true;
+            continue;
+        }
+        if (path_count >= paths.len) return error.InvalidArguments;
+        paths[path_count] = arg;
+        path_count += 1;
+    }
+    try stage.add(repo, all, paths[0..path_count]);
+}
+
+fn commitCommand(repo: Repo, args: []const []const u8) !void {
+    var amend = false;
+    var quiet = false;
+    var file_path: ?[]const u8 = null;
+    var msg_buf: std.ArrayList(u8) = .empty;
+    defer msg_buf.deinit(repo.allocator);
+    var msg_count: usize = 0;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--no-verify")) continue;
+        if (std.mem.eql(u8, arg, "--quiet") or std.mem.eql(u8, arg, "-q")) {
+            quiet = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--amend")) {
+            amend = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-m")) {
+            i += 1;
+            const part = args[i];
+            if (msg_count > 0) {
+                const next_sep = try std.math.add(usize, msg_buf.items.len, 2);
+                if (next_sep > max_commit_message_bytes) return error.FileTooBig;
+                try msg_buf.appendSlice(repo.allocator, "\n\n");
+            }
+            const next_len = try std.math.add(usize, msg_buf.items.len, part.len);
+            if (next_len > max_commit_message_bytes) return error.FileTooBig;
+            try msg_buf.appendSlice(repo.allocator, part);
+            msg_count += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-F")) {
+            i += 1;
+            file_path = args[i];
+            continue;
+        }
+    }
+
+    var owned_msg: ?[]u8 = null;
+    defer if (owned_msg) |bytes| repo.allocator.free(bytes);
+
+    const message: []const u8 = if (file_path) |path| blk: {
+        if (std.mem.eql(u8, path, "-")) {
+            const msg = try readBoundedFile(repo.allocator, repo.io, std.Io.File.stdin(), max_commit_message_bytes);
+            owned_msg = msg;
+            break :blk msg;
+        }
+        // misra-lint: allow deprecated_api std.fs.path.isAbsolute is current; this is not deprecated std.Io.Dir.path.
+        const base_dir = if (std.fs.path.isAbsolute(path)) std.Io.Dir.cwd() else repo.dir;
+        const file = try base_dir.openFile(repo.io, path, .{});
+        defer file.close(repo.io);
+        const msg = try readBoundedFile(repo.allocator, repo.io, file, max_commit_message_bytes);
+        owned_msg = msg;
+        break :blk msg;
+    } else if (msg_count > 0)
+        msg_buf.items
+    else if (amend) blk: {
+        const head_oid = try repo.resolve("HEAD");
+        const head_obj = try repo.object(head_oid);
+        defer repo.allocator.free(head_obj.data);
+        if (head_obj.kind != .commit) return error.InvalidCommit;
+        const parsed = try graph.parseCommit(head_obj.data);
+        const msg = try repo.allocator.dupe(u8, parsed.message);
+        owned_msg = msg;
+        break :blk msg;
+    } else return error.InvalidArguments;
+
+    _ = try stage.commit(repo, .{
+        .message = message,
+        .amend = amend,
+        .quiet = quiet,
+    });
+}
+
+fn restoreCommand(repo: Repo, args: []const []const u8) !void {
+    var staged = false;
+    var paths: [cli.max_args][]const u8 = @splat("");
+    var path_count: usize = 0;
+    var after_dash = false;
+    for (args) |arg| {
+        if (!after_dash and std.mem.eql(u8, arg, "--")) {
+            after_dash = true;
+            continue;
+        }
+        if (!after_dash and std.mem.eql(u8, arg, "--staged")) {
+            staged = true;
+            continue;
+        }
+        if (path_count >= paths.len) return error.InvalidArguments;
+        paths[path_count] = arg;
+        path_count += 1;
+    }
+    try stage.restore(repo, staged, paths[0..path_count]);
+}
+
+fn worktreeCommand(repo: Repo, args: []const []const u8, output: *std.Io.Writer) !void {
+    if (std.mem.eql(u8, args[0], "list")) {
+        try worktrees.listPorcelain(repo, output);
+        return;
+    }
+    if (std.mem.eql(u8, args[0], "add")) {
+        var opts: worktrees.AddOptions = .{};
+        var pos: [2][]const u8 = .{ "", "" };
+        var pos_count: usize = 0;
+        var i: usize = 1;
+        while (i < args.len) : (i += 1) {
+            const arg = args[i];
+            if (std.mem.eql(u8, arg, "--quiet") or std.mem.eql(u8, arg, "-q")) {
+                opts.quiet = true;
+            } else if (std.mem.eql(u8, arg, "--detach")) {
+                opts.detach = true;
+            } else if (std.mem.eql(u8, arg, "-b")) {
+                i += 1;
+                opts.new_branch = args[i];
+            } else {
+                if (pos_count >= 2) return error.InvalidArguments;
+                pos[pos_count] = arg;
+                pos_count += 1;
+            }
+        }
+        const rev: ?[]const u8 = if (pos_count == 2) pos[1] else null;
+        try worktrees.add(repo, pos[0], rev, opts);
+        return;
+    }
+    if (std.mem.eql(u8, args[0], "unlock")) {
+        try worktrees.unlock(repo, args[1]);
+        return;
+    }
+    if (std.mem.eql(u8, args[0], "remove")) {
+        var force = false;
+        var path: []const u8 = "";
+        for (args[1..]) |arg| {
+            if (std.mem.eql(u8, arg, "--force") or std.mem.eql(u8, arg, "-f")) {
+                force = true;
+            } else {
+                path = arg;
+            }
+        }
+        try worktrees.remove(repo, path, force);
+        return;
+    }
+    if (std.mem.eql(u8, args[0], "prune")) {
+        try worktrees.prune(repo);
+        return;
+    }
+    return error.InvalidArguments;
+}
+
+fn mergeCommand(repo: Repo, args: []const []const u8) !u8 {
+    if (args.len == 1 and std.mem.eql(u8, args[0], "--abort")) {
+        try merge.abortMerge(repo);
+        return 0;
+    }
+    var mode: merge.MergeMode = .normal;
+    var message: ?[]const u8 = null;
+    var target: []const u8 = "";
+    var after_dash = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (!after_dash and std.mem.eql(u8, arg, "--")) {
+            after_dash = true;
+            continue;
+        }
+        if (after_dash) {
+            target = arg;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--ff-only")) {
+            mode = .ff_only;
+        } else if (std.mem.eql(u8, arg, "--no-ff")) {
+            mode = .no_ff;
+        } else if (std.mem.eql(u8, arg, "--squash")) {
+            mode = .squash;
+        } else if (std.mem.eql(u8, arg, "--no-verify")) {
+            continue;
+        } else if (std.mem.eql(u8, arg, "-m")) {
+            i += 1;
+            message = args[i];
+        } else {
+            target = arg;
+        }
+    }
+    const outcome = try merge.merge(repo, target, mode, message);
+    return if (outcome == .conflicted) 1 else 0;
+}
+
+fn lsRemoteCommand(repo: Repo, args: []const []const u8, output: *std.Io.Writer) !void {
+    var heads_only = false;
+    var tags_only = false;
+    var pos: [cli.max_args][]const u8 = @splat("");
+    var pos_count: usize = 0;
+    var after_dash = false;
+    for (args) |arg| {
+        if (!after_dash and std.mem.eql(u8, arg, "--")) {
+            after_dash = true;
+            continue;
+        }
+        if (!after_dash and std.mem.eql(u8, arg, "--heads")) {
+            heads_only = true;
+            continue;
+        }
+        if (!after_dash and std.mem.eql(u8, arg, "--tags")) {
+            tags_only = true;
+            continue;
+        }
+        if (pos_count >= pos.len) return error.InvalidArguments;
+        pos[pos_count] = arg;
+        pos_count += 1;
+    }
+    if (pos_count == 0) return error.InvalidArguments;
+    const patterns: []const []const u8 = if (pos_count > 1) pos[1..pos_count] else &.{};
+    try transport.lsRemote(repo, pos[0], heads_only, tags_only, patterns, output);
+}
+
+fn pushCommand(repo: Repo, args: []const []const u8) !void {
+    var opts: transport.PushOptions = .{};
+    var pos: [cli.max_args][]const u8 = @splat("");
+    var pos_count: usize = 0;
+    var after_dash = false;
+    for (args) |arg| {
+        if (!after_dash and std.mem.eql(u8, arg, "--")) {
+            after_dash = true;
+            continue;
+        }
+        if (!after_dash and (std.mem.eql(u8, arg, "--set-upstream") or std.mem.eql(u8, arg, "-u"))) {
+            opts.set_upstream = true;
+            continue;
+        }
+        if (!after_dash and std.mem.eql(u8, arg, "--dry-run")) {
+            opts.dry_run = true;
+            continue;
+        }
+        if (pos_count >= pos.len) return error.InvalidArguments;
+        pos[pos_count] = arg;
+        pos_count += 1;
+    }
+    const remote_arg: ?[]const u8 = if (pos_count >= 1) pos[0] else null;
+    const refspecs: []const []const u8 = if (pos_count >= 2) pos[1..pos_count] else &.{};
+    try transport.push(repo, remote_arg, refspecs, opts);
 }

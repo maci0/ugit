@@ -14,14 +14,14 @@ LOG_FORMAT = 'sha:%H%x1Dauthor:%an%x1Ddate:%ct%x1Dsubject:%s%x1Dmessage:%b%x1E'
 REF_FORMAT = '%(if)%(*objecttype)%(then)%(*objecttype) %(*objectname)%(else)%(objecttype) %(objectname)%(end) %(refname)'
 
 
-def run(argv, *, env=None):
+def run(argv, *, env=None, input_bytes=None):
     if Path(argv[0]).name == 'ugit':
         env = dict(os.environ if env is None else env, PATH='/nonexistent')
-    return subprocess.run([str(x) for x in argv], capture_output=True, env=env, check=False)
+    return subprocess.run([str(x) for x in argv], input=input_bytes, capture_output=True, env=env, check=False)
 
 
-def checked(argv, *, env=None):
-    result = run(argv, env=env)
+def checked(argv, *, env=None, input_bytes=None):
+    result = run(argv, env=env, input_bytes=input_bytes)
     if result.returncode:
         raise AssertionError((argv, result.returncode, result.stdout, result.stderr))
     return result.stdout
@@ -399,9 +399,140 @@ def main():
             assert checked(['git', '-C', destination, 'rev-parse', 'HEAD']) == original_head
             assert not (destination / '.git/index.lock').exists()
             assert run([binary, '-C', destination, 'fsck', '--full']).returncode != 0
-            for command in ['init', 'add', 'commit', 'push', 'rebase']:
-                assert run([binary, command]).returncode != 0
-            assert run([binary, '-C', destination, 'merge', 'main']).returncode != 0
+            # Phase 4: ls-remote & smart-HTTP push
+            checked(['git', '--git-dir', directory / 'remote.git', 'config', 'http.receivepack', 'true'])
+            expected_ls = checked(['git', '-C', destination, 'ls-remote', '--heads', 'origin'])
+            actual_ls = checked([binary, '-C', destination, 'ls-remote', '--heads', 'origin'])
+            assert expected_ls == actual_ls, (expected_ls, actual_ls)
+            assert checked([binary, '-C', destination, 'ls-remote', '--heads', url]) == expected_ls
+            # Create a local commit with ugit and push via --dry-run then real push
+            (destination / 'pushed.txt').write_text('pushed from ugit\n')
+            checked([binary, '-C', destination, 'add', '-A'])
+            checked([binary, '-C', destination, 'commit', '-m', 'push test commit'])
+            local_pushed = checked(['git', '-C', destination, 'rev-parse', 'HEAD'])
+            remote_before = checked(['git', '--git-dir', directory / 'remote.git', 'rev-parse', 'main'])
+            assert local_pushed != remote_before
+            checked([binary, '-C', destination, 'push', '--dry-run', 'origin', 'main'])
+            assert checked(['git', '--git-dir', directory / 'remote.git', 'rev-parse', 'main']) == remote_before
+            checked([binary, '-C', destination, 'push', 'origin', 'main'])
+            assert checked(['git', '--git-dir', directory / 'remote.git', 'rev-parse', 'main']) == local_pushed
+            checked(['git', '--git-dir', directory / 'remote.git', 'fsck', '--full'])
+            total += 6
+
+            # Phase 1, 2, 3, 5 conformance in dedicated fixture
+            p_repo = directory / 'phases-fixture'
+            checked(['git', 'init', '-b', 'main', p_repo])
+            def p_git(*argv):
+                return checked(['git', '-C', p_repo, *argv])
+            p_git('config', 'user.name', 'Fixture')
+            p_git('config', 'user.email', 'fixture@example.invalid')
+            (p_repo / 'base.txt').write_text('line 1\nline 2\nline 3\n')
+            checked([binary, '-C', p_repo, 'add', '-A'])
+            tree1 = checked([binary, '-C', p_repo, 'write-tree']).strip().decode()
+            assert tree1 == p_git('write-tree').strip().decode()
+            checked([binary, '-C', p_repo, 'commit', '-m', 'initial phase commit'])
+            c1 = p_git('rev-parse', 'HEAD').strip().decode()
+            checked(['git', '-C', p_repo, 'fsck', '--full'])
+
+            # Phase 1: add, restore --staged, commit -F -, commit --amend, read-tree -u --reset
+            (p_repo / 'temp.txt').write_text('staged then unstaged\n')
+            checked([binary, '-C', p_repo, 'add', '--', 'temp.txt'])
+            assert checked([binary, '-C', p_repo, 'diff', '--cached', '--name-only']) == b'temp.txt\n'
+            checked([binary, '-C', p_repo, 'restore', '--staged', '--', 'temp.txt'])
+            assert checked([binary, '-C', p_repo, 'diff', '--cached', '--name-only']) == b''
+            (p_repo / 'temp.txt').unlink()
+
+            (p_repo / 'base.txt').write_text('line 1\nline 2 modified\nline 3\n')
+            checked([binary, '-C', p_repo, 'add', '-A'])
+            checked([binary, '-C', p_repo, 'commit', '--no-verify', '-q', '-F', '-'], input_bytes=b'second commit\n\nwith body\n')
+            c2 = p_git('rev-parse', 'HEAD').strip().decode()
+            assert c2 != c1
+            checked([binary, '-C', p_repo, 'commit', '--amend', '-m', 'second commit amended\n\nwith body'])
+            c2_amended = p_git('rev-parse', 'HEAD').strip().decode()
+            assert c2_amended != c2
+            assert p_git('rev-parse', 'HEAD~1').strip().decode() == c1
+            checked([binary, '-C', p_repo, 'read-tree', '-u', '--reset', tree1])
+            assert (p_repo / 'base.txt').read_text() == 'line 1\nline 2\nline 3\n'
+            checked([binary, '-C', p_repo, 'reset', '--hard', 'HEAD', '--'])
+            assert (p_repo / 'base.txt').read_text() == 'line 1\nline 2 modified\nline 3\n'
+            total += 9
+
+            # Phase 5: byte-for-byte oracle comparisons
+            def compare_p(*argv, returncode=0, input_bytes=None):
+                nonlocal total
+                expected = run(['git', '-C', p_repo, *argv], input_bytes=input_bytes)
+                actual = run([binary, '-C', p_repo, *argv], input_bytes=input_bytes)
+                assert expected.returncode == actual.returncode == returncode, (argv, expected.returncode, actual.returncode, actual.stderr)
+                assert expected.stdout == actual.stdout, (argv, expected.stdout, actual.stdout, actual.stderr)
+                total += 1
+            batch_in = f'HEAD\n{tree1}\nHEAD:base.txt\nnonexistent-ref\n'.encode()
+            compare_p('cat-file', '--batch-check=%(objecttype)', input_bytes=batch_in)
+            compare_p('log', '-1', '--format=%s', '--end-of-options', 'HEAD', '--')
+            compare_p('log', '-1', '--format=%B', 'HEAD')
+            compare_p('log', '--since=1700000000', '--format=%s', 'HEAD')
+            compare_p('log', '--since=1999999999', '--format=%s', 'HEAD')
+            compare_p('for-each-ref', '--format=%(refname)%09%(objectname)', 'refs/heads')
+            compare_p('for-each-ref', '--format=%(refname)%09%(objectname)')
+            compare_p('branch', '--list', '--format=%(refname:short)', '--', 'main')
+            compare_p('diff', '--name-only', '--no-renames', '-z', '--end-of-options', 'HEAD~1', 'HEAD', '--')
+
+            # Phase 2: worktree add --detach, list --porcelain, remove --force, prune
+            wt_dir = directory / 'phase2-wt'
+            checked([binary, '-C', p_repo, 'worktree', 'add', '--quiet', '--detach', str(wt_dir), 'HEAD'])
+            assert (wt_dir / 'base.txt').read_text() == 'line 1\nline 2 modified\nline 3\n'
+            compare_p('worktree', 'list', '--porcelain')
+            checked([binary, '-C', p_repo, 'worktree', 'remove', '--force', str(wt_dir)])
+            assert not wt_dir.exists()
+            compare_p('worktree', 'list', '--porcelain')
+            checked([binary, '-C', p_repo, 'worktree', 'prune'])
+            total += 3
+
+            # Phase 3: merge --no-ff, merge --squash, conflicting merge + diff --diff-filter=U + merge --abort, cherry-pick
+            checked([binary, '-C', p_repo, 'switch', '-c', 'side-clean', c1])
+            (p_repo / 'side.txt').write_text('from side branch\n')
+            checked([binary, '-C', p_repo, 'add', '-A'])
+            checked([binary, '-C', p_repo, 'commit', '-m', 'side clean commit'])
+            side_commit = p_git('rev-parse', 'HEAD').strip().decode()
+            checked([binary, '-C', p_repo, 'switch', 'main'])
+            checked([binary, '-C', p_repo, 'merge', '--no-ff', '-m', 'merge side-clean', 'side-clean'])
+            assert (p_repo / 'side.txt').read_text() == 'from side branch\n'
+            assert p_git('rev-parse', 'HEAD^2').strip().decode() == side_commit
+
+            checked([binary, '-C', p_repo, 'switch', '-c', 'side-squash', c1])
+            (p_repo / 'squash.txt').write_text('squashed content\n')
+            checked([binary, '-C', p_repo, 'add', '-A'])
+            checked([binary, '-C', p_repo, 'commit', '-m', 'squash commit'])
+            checked([binary, '-C', p_repo, 'switch', 'main'])
+            checked([binary, '-C', p_repo, 'merge', '--squash', 'side-squash'])
+            assert (p_repo / 'squash.txt').read_text() == 'squashed content\n'
+            checked([binary, '-C', p_repo, 'commit', '-m', 'apply squash'])
+
+            checked([binary, '-C', p_repo, 'switch', '-c', 'side-conflict', c1])
+            (p_repo / 'base.txt').write_text('line 1\nline 2 conflict\nline 3\n')
+            checked([binary, '-C', p_repo, 'add', '-A'])
+            checked([binary, '-C', p_repo, 'commit', '-m', 'conflict commit'])
+            checked([binary, '-C', p_repo, 'switch', 'main'])
+            conflict_res = run([binary, '-C', p_repo, 'merge', 'side-conflict'])
+            assert conflict_res.returncode == 1, conflict_res
+            compare_p('diff', '--name-only', '-z', '--diff-filter=U')
+            checked([binary, '-C', p_repo, 'merge', '--abort'])
+            assert (p_repo / 'base.txt').read_text() == 'line 1\nline 2 modified\nline 3\n'
+            assert checked([binary, '-C', p_repo, 'diff', '--name-only', '-z', '--diff-filter=U']) == b''
+
+            checked([binary, '-C', p_repo, 'switch', '-c', 'side-cp', c1])
+            (p_repo / 'picked.txt').write_text('cherry picked\n')
+            checked([binary, '-C', p_repo, 'add', '-A'])
+            checked([binary, '-C', p_repo, 'commit', '-m', 'cherry-pick source'])
+            cp_commit = p_git('rev-parse', 'HEAD').strip().decode()
+            checked([binary, '-C', p_repo, 'switch', 'main'])
+            checked([binary, '-C', p_repo, 'cherry-pick', cp_commit])
+            assert (p_repo / 'picked.txt').read_text() == 'cherry picked\n'
+            checked([binary, '-C', p_repo, 'branch', '-D', '--', 'side-clean', 'side-squash', 'side-conflict', 'side-cp'])
+            checked(['git', '-C', p_repo, 'fsck', '--full'])
+            total += 10
+
+            assert run([binary, 'init']).returncode != 0
+            assert run([binary, '-C', destination, 'rebase', 'main']).returncode != 0
             assert run([binary, '-C', destination, 'tag', '-f', 'v9.9.9']).returncode != 0
             total += 21
         finally:

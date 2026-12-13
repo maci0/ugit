@@ -21,6 +21,7 @@ pub const Entry = struct {
     gid: u32 = 0,
     file_size: u32 = 0,
     has_stat: bool = false,
+    stage: u2 = 0,
 };
 
 pub const IndexData = struct {
@@ -116,7 +117,9 @@ pub fn tree(repo: Repo, commit_oid: objects.Oid) ![]Entry {
 }
 
 fn less(_: void, a: Entry, b: Entry) bool {
-    return std.mem.order(u8, a.path, b.path) == .lt;
+    const ord = std.mem.order(u8, a.path, b.path);
+    if (ord != .eq) return ord == .lt;
+    return a.stage < b.stage;
 }
 
 /// Caller releases `result.entries` with `free`. Accepts Git index versions 2/3.
@@ -154,7 +157,7 @@ pub fn indexWithMeta(repo: Repo) !IndexData {
         if (offset > body_end or body_end - offset < 63) return error.InvalidIndex;
         const header = bytes[offset..][0..62];
         const flags = std.mem.readInt(u16, header[60..62], .big);
-        if ((flags & 0x3000) != 0) return error.UnmergedIndex;
+        const stage: u2 = @truncate((flags >> 12) & 3);
         const extra: usize = if ((flags & 0x4000) != 0) 2 else 0;
         const name_start = offset + 62 + extra;
         if (name_start >= body_end) return error.InvalidIndex;
@@ -197,6 +200,7 @@ pub fn indexWithMeta(repo: Repo) !IndexData {
             .gid = gid,
             .file_size = file_size,
             .has_stat = has_stat,
+            .stage = stage,
         });
         const entry_size = 62 + extra + length + 1;
         offset += (entry_size + 7) & ~@as(usize, 7);
@@ -500,32 +504,35 @@ pub fn writeIndex(repo: Repo, entries: []const Entry, lock: std.Io.File) !void {
             std.mem.writeInt(u32, header[28..32], entry.uid, .big);
             std.mem.writeInt(u32, header[32..36], entry.gid, .big);
             std.mem.writeInt(u32, header[36..40], entry.file_size, .big);
-        } else if (dir_cache.resolveParent(entry.path)) |p| {
-            const stat_opt: ?std.Io.File.Stat = p.dir.statFile(repo.io, p.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
-                error.FileNotFound => null,
-                else => return err,
-            };
-            if (stat_opt) |stat| {
-                if (stat.kind == .file or stat.kind == .sym_link) {
-                    const ctime = splitTimestamp(stat.ctime.nanoseconds);
-                    const mtime = splitTimestamp(stat.mtime.nanoseconds);
-                    std.mem.writeInt(u32, header[0..4], ctime.sec, .big);
-                    std.mem.writeInt(u32, header[4..8], ctime.nsec, .big);
-                    std.mem.writeInt(u32, header[8..12], mtime.sec, .big);
-                    std.mem.writeInt(u32, header[12..16], mtime.nsec, .big);
-                    std.mem.writeInt(u32, header[20..24], @truncate(stat.inode), .big);
-                    std.mem.writeInt(u32, header[36..40], @truncate(stat.size), .big);
+        } else if (entry.stage == 0) {
+            if (dir_cache.resolveParent(entry.path)) |p| {
+                const stat_opt: ?std.Io.File.Stat = p.dir.statFile(repo.io, p.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                    error.FileNotFound => null,
+                    else => return err,
+                };
+                if (stat_opt) |stat| {
+                    if (stat.kind == .file or stat.kind == .sym_link) {
+                        const ctime = splitTimestamp(stat.ctime.nanoseconds);
+                        const mtime = splitTimestamp(stat.mtime.nanoseconds);
+                        std.mem.writeInt(u32, header[0..4], ctime.sec, .big);
+                        std.mem.writeInt(u32, header[4..8], ctime.nsec, .big);
+                        std.mem.writeInt(u32, header[8..12], mtime.sec, .big);
+                        std.mem.writeInt(u32, header[12..16], mtime.nsec, .big);
+                        std.mem.writeInt(u32, header[20..24], @truncate(stat.inode), .big);
+                        std.mem.writeInt(u32, header[36..40], @truncate(stat.size), .big);
+                    }
                 }
+            } else |err| switch (err) {
+                error.FileNotFound, error.NotDir, error.SymLinkLoop => {},
+                else => return err,
             }
-        } else |err| switch (err) {
-            error.FileNotFound, error.NotDir, error.SymLinkLoop => {},
-            else => return err,
         }
 
         std.mem.writeInt(u32, header[24..28], entry.mode, .big);
         @memcpy(header[40..60], &entry.oid);
         const length = std.math.cast(u16, @min(entry.path.len, 0xfff)) orelse return error.UnsafeTreePath;
-        std.mem.writeInt(u16, header[60..62], length, .big);
+        const flags: u16 = (@as(u16, entry.stage) << 12) | length;
+        std.mem.writeInt(u16, header[60..62], flags, .big);
 
         try writer.writeAll(&header);
         try writer.writeAll(entry.path);
