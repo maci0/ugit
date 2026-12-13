@@ -29,30 +29,30 @@ Repository scale: **1,510,518 commits**, **97,402 tracked files**, **2.4 GB** of
 
 | Command | `ugit` Wall | `git` Wall | Speed vs `git` | `ugit` Peak RSS | `git` Peak RSS | RSS vs `git` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `show --stat --patch --no-color HEAD` | **32.72 ms** | 891.48 ms | **27.24×** | **2.91 MB** | 294.78 MB | **-99.0%** |
-| `show-ref --tags` | **2.61 ms** | 21.36 ms | **8.20×** | **1.58 MB** | 136.50 MB | **-98.8%** |
-| `merge-base --is-ancestor HEAD~100 HEAD` | **2.02 ms** | 8.10 ms | **4.01×** | **1.58 MB** | 23.57 MB | **-93.3%** |
-| `merge-base HEAD~10 HEAD~50` | **2.51 ms** | 8.77 ms | **3.50×** | **1.70 MB** | 42.00 MB | **-95.9%** |
-| `symbolic-ref --quiet HEAD` | **1.15 ms** | 3.87 ms | **3.36×** | **1.21 MB** | 1.38 MB | **-12.2%** |
-| `rev-parse HEAD` | **1.17 ms** | 3.86 ms | **3.29×** | **1.21 MB** | 1.66 MB | **-27.1%** |
-| `cat-file -t HEAD` | **1.50 ms** | 4.56 ms | **3.04×** | **1.33 MB** | 2.43 MB | **-45.2%** |
-| `diff --name-only HEAD~1..HEAD` | **2.83 ms** | 6.39 ms | **2.26×** | **1.83 MB** | 6.14 MB | **-70.2%** |
-| `tag` (list all kernel tags) | **2.46 ms** | 4.89 ms | **1.99×** | **1.46 MB** | 1.75 MB | **-16.9%** |
-| `log --oneline -n 50` | **5.56 ms** | 10.88 ms | **1.96×** | **2.33 MB** | 33.33 MB | **-93.0%** |
-| `diff HEAD~1..HEAD` | **17.39 ms** | 25.09 ms | **1.44×** | **2.83 MB** | 11.69 MB | **-75.8%** |
-| `log --oneline -n 500` | **26.75 ms** | 37.70 ms | **1.41×** | **2.70 MB** | 150.71 MB | **-98.2%** |
-| `diff --shortstat HEAD~1..HEAD` | **16.93 ms** | 23.32 ms | **1.38×** | **2.83 MB** | 9.97 MB | **-71.6%** |
-| `ls-files` (97,402 files) | **30.34 ms** | 41.46 ms | **1.37×** | **11.33 MB** | 27.32 MB | **-58.5%** |
-| `ls-tree -r --name-only HEAD` (97,402 files) | 135.94 ms | 107.90 ms | 0.79× | **3.83 MB** | 215.98 MB | **-98.2%** |
-| `rev-list --left-right --count HEAD~100...HEAD` | 27.59 ms | 21.66 ms | 0.78× | **2.20 MB** | 90.98 MB | **-97.6%** |
-| `status --porcelain -b` (97,402 files) | 588.95 ms | 390.43 ms | 0.66× | **19.08 MB** | 27.54 MB | **-30.7%** |
+| `show --stat --patch --no-color HEAD` | **33.22 ms** | 876.90 ms | **26.39×** | **2.93 MB** | 294.78 MB | **-99.0%** |
+| `show-ref --tags` | **2.62 ms** | 21.62 ms | **8.24×** | **1.58 MB** | 136.40 MB | **-98.8%** |
+| `merge-base HEAD~10 HEAD~50` | **2.94 ms** | 9.85 ms | **3.35×** | **15.46 MB** | 42.33 MB | **-63.5%** |
+| `rev-parse HEAD` | **1.21 ms** | 4.00 ms | **3.30×** | **1.21 MB** | 1.66 MB | **-27.1%** |
+| `symbolic-ref --quiet HEAD` | **1.20 ms** | 3.89 ms | **3.24×** | **1.21 MB** | 1.38 MB | **-12.2%** |
+| `cat-file -t HEAD` | **1.56 ms** | 4.61 ms | **2.96×** | **1.33 MB** | 2.43 MB | **-45.2%** |
+| `merge-base --is-ancestor HEAD~100 HEAD` | **2.67 ms** | 7.38 ms | **2.76×** | **12.96 MB** | 23.68 MB | **-45.3%** |
+| `diff --name-only HEAD~1..HEAD` | **2.69 ms** | 6.20 ms | **2.30×** | **1.83 MB** | 6.28 MB | **-70.8%** |
+| `tag` (list all kernel tags) | **2.44 ms** | 4.77 ms | **1.96×** | **1.46 MB** | 1.75 MB | **-16.9%** |
+| `log --oneline -n 50` | **6.38 ms** | 11.27 ms | **1.77×** | **14.33 MB** | 33.46 MB | **-57.2%** |
+| `rev-list --left-right --count HEAD~100...HEAD` | **12.94 ms** | 21.34 ms | **1.65×** | **53.89 MB** | 91.12 MB | **-40.9%** |
+| `diff HEAD~1..HEAD` | **18.19 ms** | 24.70 ms | **1.36×** | **2.79 MB** | 11.91 MB | **-76.6%** |
+| `log --oneline -n 500` | **28.95 ms** | 37.78 ms | **1.31×** | **50.63 MB** | 150.89 MB | **-66.4%** |
+| `diff --shortstat HEAD~1..HEAD` | **17.91 ms** | 23.37 ms | **1.30×** | **2.79 MB** | 9.96 MB | **-72.0%** |
+| `ls-files` (97,402 files) | **31.97 ms** | 39.30 ms | **1.23×** | **11.33 MB** | 27.32 MB | **-58.5%** |
+| `ls-tree -r --name-only HEAD` (97,402 files) | 131.49 ms | 105.39 ms | 0.80× | **3.83 MB** | 215.84 MB | **-98.2%** |
+| `status --porcelain -b` (97,402 files) | 589.90 ms | 396.72 ms | 0.67× | **19.21 MB** | 27.58 MB | **-30.4%** |
 
 ### Key Takeaways on the Linux Kernel
-- **17/17 Linux kernel commands use less peak RSS than system `git`** (**-12.2% to -99.0% less RAM**) and **14/17 are faster in wall time than `git`** (up to **27.24× faster**).
-- **Byte-level common prefix/suffix trimming before `splitLines` (`trimCommonBytes` + `findHunkContextInPrefix`)** (`src/diff.zig`) + chunked overlapping LZ77 copy (`src/zlib.zig`) flipped both `diff HEAD~1..HEAD` (**17.39 ms**, **1.44× faster than `git`**, `-75.8%` RAM) and `diff --shortstat` (**16.93 ms**, **1.38× faster than `git`**, `-71.6%` RAM) past `git`, and drove `show --stat --patch HEAD` to **32.72 ms** (**27.24× faster than `git`**, `-99.0%` RAM).
-- **Upstream-Git-parity pack reads (`Repo.object` vs `Repo.objectVerified` in `fsck`) + delta-base-only `obj_cache` + 8-bit `DynLitTable`** (`src/Repo.zig`, `src/pack.zig`, `src/zlib.zig`) flipped `log --oneline -n 500` past `git` at **26.75 ms** (**1.41× faster than `git`**, `-98.2%` RAM) and cut `ls-tree -r` to **135.94 ms** (`0.79×` vs `git`, `-98.2%` RAM).
-- **Uniform SHA-1 interpolation search + zero-syscall same-page bracketing + largest-pack-first ordering** (`src/pack.zig`, `src/commit_graph.zig`) cut `ls-tree -r` `preadv` syscalls by >2× and accelerated `diff --name-only` to **2.83 ms** (**2.26× faster than `git`**).
-- **Direct `u32` commit-graph index walks + generation-ordered `merge-base` + 512 KiB `CDAT`/`OIDL` page cache** deliver **2.02 ms** `merge-base --is-ancestor` (**4.01× faster than `git`**) and **2.51 ms** `merge-base` (**3.50× faster than `git`**).
+- **17/17 Linux kernel commands use less peak RSS than system `git`** (**-12.2% to -99.0% less RAM**) and **15/17 are faster in wall time than `git`** (up to **26.39× faster**).
+- **Bounded read-only `std.Io.File.MemoryMap` (`populate = false`, `MADV.RANDOM`, 32 MiB cap on 32-bit ARMv7 with page-cache fallback)** (`src/commit_graph.zig`) flipped `rev-list --left-right --count HEAD~100...HEAD` past `git` at **12.94 ms** (**1.65× faster than `git`**, `-40.9%` RAM).
+- **Byte-level common prefix/suffix trimming before `splitLines` (`trimCommonBytes` + `findHunkContextInPrefix`)** (`src/diff.zig`) + chunked overlapping LZ77 copy (`src/zlib.zig`) flipped both `diff HEAD~1..HEAD` (**18.19 ms**, **1.36× faster than `git`**, `-76.6%` RAM) and `diff --shortstat` (**17.91 ms**, **1.30× faster than `git`**, `-72.0%` RAM) past `git`, and drove `show --stat --patch HEAD` to **33.22 ms** (**26.39× faster than `git`**, `-99.0%` RAM).
+- **Upstream-Git-parity pack reads (`Repo.object` vs `Repo.objectVerified` in `fsck`) + delta-base-only `obj_cache` + 8-bit `DynLitTable`** (`src/Repo.zig`, `src/pack.zig`, `src/zlib.zig`) flipped `log --oneline -n 500` past `git` at **28.95 ms** (**1.31× faster than `git`**, `-66.4%` RAM) and cut `ls-tree -r` to **131.49 ms** (`0.80×` vs `git`, **-98.2% RAM**).
+- **Uniform SHA-1 interpolation search + zero-syscall same-page bracketing + largest-pack-first ordering** (`src/pack.zig`, `src/commit_graph.zig`) cut `ls-tree -r` `preadv` syscalls by >2× and accelerated `diff --name-only` to **2.69 ms** (**2.30× faster than `git`**).
 
 ---
 

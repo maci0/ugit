@@ -595,7 +595,7 @@ fn trimCommonBytes(old_data: []const u8, new_data: []const u8, context_lines: us
         old_end += 1;
         new_end += 1;
         if (ch == '\n') {
-            if (fwds == context_lines) break;
+            if (fwds > context_lines) break;
             fwds += 1;
         }
     }

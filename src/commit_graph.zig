@@ -15,6 +15,7 @@ const graph_index_mask: u32 = 0x7fffffff;
 const search_buf_entries: usize = 400;
 const page_size: usize = 4096;
 const page_cache_slots: usize = 128;
+const max_mmap_bytes: u64 = if (@sizeOf(usize) >= 8) 512 * 1024 * 1024 else 32 * 1024 * 1024;
 
 pub const CommitMeta = struct {
     tree: objects.Oid,
@@ -41,6 +42,7 @@ const PageTag = struct {
 
 const Layer = struct {
     file: std.Io.File,
+    mmap: ?std.Io.File.MemoryMap = null,
     fanout: [256]u32,
     commit_count: u32,
     base_commit_count: u32,
@@ -66,7 +68,8 @@ pub const Chain = struct {
             self.pages = null;
         }
         self.page_tags = @splat(.{});
-        for (self.layers.items) |layer| {
+        for (self.layers.items) |*layer| {
+            if (layer.mmap) |*mm| mm.destroy(io);
             layer.file.close(io);
         }
         self.layers.deinit(allocator);
@@ -80,7 +83,8 @@ pub const Chain = struct {
             self.pages = null;
         }
         self.page_tags = @splat(.{});
-        for (self.layers.items) |layer| {
+        for (self.layers.items) |*layer| {
+            if (layer.mmap) |*mm| mm.destroy(io);
             layer.file.close(io);
         }
         self.layers.clearAndFree(allocator);
@@ -88,13 +92,21 @@ pub const Chain = struct {
         self.loaded = false;
     }
 
-    /// Reads `out.len` bytes from `layer_idx` at `offset` through the 64-slot x 4 KiB
-    /// direct-mapped page cache. Falls back to `readPositionalAll` if the cache is not
-    /// allocated or `out.len > page_size`.
+    /// Reads `out.len` bytes from `layer_idx` at `offset`, using the layer's read-only
+    /// memory mapping when available, otherwise the 128-slot x 4 KiB direct-mapped page cache.
     pub fn readLayerCached(self: *Chain, io: std.Io, layer_idx: usize, offset: u64, out: []u8) !void {
         if (out.len == 0) return;
         if (layer_idx >= self.layers.items.len) return error.InvalidCommitGraph;
         const layer = &self.layers.items[layer_idx];
+
+        if (layer.mmap) |mm| {
+            const off_usize = std.math.cast(usize, offset) orelse return error.InvalidCommitGraph;
+            if (off_usize > mm.memory.len or mm.memory.len - off_usize < out.len) {
+                return error.InvalidCommitGraph;
+            }
+            @memcpy(out, mm.memory[off_usize..][0..out.len]);
+            return;
+        }
 
         const pages = self.pages orelse {
             const got = try layer.file.readPositionalAll(io, out, offset);
@@ -279,6 +291,14 @@ pub const Chain = struct {
 
     fn ensurePageCache(self: *Chain, allocator: std.mem.Allocator) void {
         if (self.pages != null or self.layers.items.len == 0) return;
+        var needs_cache = false;
+        for (self.layers.items) |layer| {
+            if (layer.mmap == null) {
+                needs_cache = true;
+                break;
+            }
+        }
+        if (!needs_cache) return;
         self.pages = allocator.alloc(u8, page_cache_slots * page_size) catch null;
         self.page_tags = @splat(.{});
     }
@@ -293,8 +313,9 @@ pub const Chain = struct {
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.FileNotFound, error.NotDir => {
-                const layer = openLayer(io, common, "objects/info/commit-graph", 0, 0) catch return;
+                var layer = openLayer(io, common, "objects/info/commit-graph", 0, 0) catch return;
                 self.layers.append(allocator, layer) catch |append_err| {
+                    if (layer.mmap) |*mm| mm.destroy(io);
                     layer.file.close(io);
                     return append_err;
                 };
@@ -333,11 +354,12 @@ pub const Chain = struct {
                 self.resetLayers(io);
                 return;
             };
-            const layer = openLayer(io, common, path, expected_bases, base_commits) catch {
+            var layer = openLayer(io, common, path, expected_bases, base_commits) catch {
                 self.resetLayers(io);
                 return;
             };
             self.layers.append(allocator, layer) catch |append_err| {
+                if (layer.mmap) |*mm| mm.destroy(io);
                 layer.file.close(io);
                 self.resetLayers(io);
                 return append_err;
@@ -354,7 +376,8 @@ pub const Chain = struct {
 
     fn resetLayers(self: *Chain, io: std.Io) void {
         self.page_tags = @splat(.{});
-        for (self.layers.items) |layer| {
+        for (self.layers.items) |*layer| {
+            if (layer.mmap) |*mm| mm.destroy(io);
             layer.file.close(io);
         }
         self.layers.clearRetainingCapacity();
@@ -626,8 +649,22 @@ fn openLayer(
     const expected_cdat = try std.math.mul(u64, @as(u64, commit_count), 36);
     if (oidl_len != expected_oidl or cdat_len != expected_cdat) return error.InvalidCommitGraph;
 
+    const mmap: ?std.Io.File.MemoryMap = if (file_len <= max_mmap_bytes) blk: {
+        const len_usize = std.math.cast(usize, file_len) orelse break :blk null;
+        const mm = file.createMemoryMap(io, .{
+            .len = len_usize,
+            .protection = .{ .read = true, .write = false },
+            .populate = false,
+        }) catch break :blk null;
+        if (@import("builtin").os.tag == .linux) {
+            _ = std.os.linux.madvise(mm.memory.ptr, mm.memory.len, std.os.linux.MADV.RANDOM);
+        }
+        break :blk mm;
+    } else null;
+
     return .{
         .file = file,
+        .mmap = mmap,
         .fanout = fanout,
         .commit_count = commit_count,
         .base_commit_count = base_commit_count,
@@ -928,6 +965,13 @@ test "commit-graph lookupIndex, loadFast, oidAt, and cross-page cache reads" {
 
     const tip_idx = (try chain.lookupIndex(allocator, io, tmp.dir, oids[count - 1])) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, count - 1), tip_idx);
+    try std.testing.expect(chain.layers.items[0].mmap != null or chain.pages != null);
+    // Also exercise the page-cache fallback path explicitly.
+    if (chain.layers.items[0].mmap) |*mm| {
+        mm.destroy(io);
+        chain.layers.items[0].mmap = null;
+        chain.ensurePageCache(allocator);
+    }
     try std.testing.expect(chain.pages != null);
 
     // Walk backwards purely via loadFast across page boundaries and verify octopus parents on tip.
