@@ -7,19 +7,44 @@ pub const Oid = [20]u8;
 pub const Kind = enum { blob, tree, commit, tag };
 pub const DecodeError = error{ InvalidOid, TruncatedDelta, InvalidDelta, ObjectTooLarge, Overflow };
 
+const hex_nibble: [256]u8 = blk: {
+    var table: [256]u8 = @splat(0xff);
+    var d: u8 = '0';
+    while (d <= '9') : (d += 1) table[d] = d - '0';
+    var l: u8 = 'a';
+    while (l <= 'f') : (l += 1) table[l] = l - 'a' + 10;
+    var u: u8 = 'A';
+    while (u <= 'F') : (u += 1) table[u] = u - 'A' + 10;
+    break :blk table;
+};
+
+const hex_pairs: [256][2]u8 = blk: {
+    const digits = "0123456789abcdef";
+    var table: [256][2]u8 = @splat(.{ 0, 0 });
+    for (0..256) |i| {
+        table[i] = .{ digits[i >> 4], digits[i & 0x0f] };
+    }
+    break :blk table;
+};
+
 pub fn parseOid(text: []const u8) DecodeError!Oid {
     if (text.len != 40) return error.InvalidOid;
     var oid: Oid = undefined;
     for (&oid, 0..) |*byte, i| {
-        const hi = std.fmt.charToDigit(text[i * 2], 16) catch return error.InvalidOid;
-        const lo = std.fmt.charToDigit(text[(i * 2) + 1], 16) catch return error.InvalidOid;
+        const hi = hex_nibble[text[i * 2]];
+        const lo = hex_nibble[text[(i * 2) + 1]];
+        if ((hi | lo) == 0xff) return error.InvalidOid;
         byte.* = (hi << 4) | lo;
     }
     return oid;
 }
 
 pub fn formatOid(oid: Oid) [40]u8 {
-    return std.fmt.bytesToHex(&oid, .lower);
+    var out: [40]u8 = @splat(0);
+    for (oid, 0..) |b, i| {
+        out[i * 2 ..][0..2].* = hex_pairs[b];
+    }
+    return out;
 }
 
 pub fn hash(kind: Kind, data: []const u8) !Oid {

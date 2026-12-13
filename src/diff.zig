@@ -367,6 +367,20 @@ pub fn diffLines(
     const sum_nm = try std.math.add(usize, n, m);
     const max_d = @min(max_edit_distance, sum_nm);
 
+    const hash_threshold: usize = 32;
+    const hashes: ?struct { old: []u64, new: []u64 } = if (sum_nm >= hash_threshold) blk: {
+        const oh = try allocator.alloc(u64, n);
+        errdefer allocator.free(oh);
+        const nh = try allocator.alloc(u64, m);
+        for (a, oh) |line, *h| h.* = std.hash.Wyhash.hash(0, line);
+        for (b, nh) |line, *h| h.* = std.hash.Wyhash.hash(0, line);
+        break :blk .{ .old = oh, .new = nh };
+    } else null;
+    defer if (hashes) |h| {
+        allocator.free(h.new);
+        allocator.free(h.old);
+    };
+
     // Triangular trace array: depth `d` stores `d + 1` values at offset `d * (d + 1) / 2`.
     var trace: std.ArrayList(u32) = .empty;
     defer trace.deinit(allocator);
@@ -377,7 +391,11 @@ pub fn diffLines(
         try trace.resize(allocator, try std.math.add(usize, cur_base, d + 1));
         if (d == 0) {
             var x: usize = 0;
-            while (x < n and x < m and std.mem.eql(u8, a[x], b[x])) x += 1;
+            if (hashes) |h| {
+                while (x < n and x < m and h.old[x] == h.new[x] and std.mem.eql(u8, a[x], b[x])) x += 1;
+            } else {
+                while (x < n and x < m and std.mem.eql(u8, a[x], b[x])) x += 1;
+            }
             trace.items[0] = std.math.cast(u32, x) orelse return error.DiffTooLarge;
             if (x >= n and x >= m) {
                 found_d = 0;
@@ -400,9 +418,16 @@ pub fn diffLines(
                 continue;
             }
             var y = x_plus_d - two_s;
-            while (x < n and y < m and std.mem.eql(u8, a[x], b[y])) {
-                x += 1;
-                y += 1;
+            if (hashes) |h| {
+                while (x < n and y < m and h.old[x] == h.new[y] and std.mem.eql(u8, a[x], b[y])) {
+                    x += 1;
+                    y += 1;
+                }
+            } else {
+                while (x < n and y < m and std.mem.eql(u8, a[x], b[y])) {
+                    x += 1;
+                    y += 1;
+                }
             }
             trace.items[cur_base + s] = std.math.cast(u32, x) orelse return error.DiffTooLarge;
             if (x >= n and y >= m) {
@@ -1717,4 +1742,188 @@ test "isBinary and writePath match Git conventions" {
     out.clearRetainingCapacity();
     try writePath(&out.writer, "dir/a\tb\"c", false);
     try std.testing.expectEqualStrings("dir/a\tb\"c", out.written());
+}
+
+test "diffLines trims common prefix/suffix and handles Wyhash Myers core" {
+    const allocator = std.testing.allocator;
+
+    var base_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer base_buf.deinit();
+    for (1..501) |i| {
+        try base_buf.writer.print("line {d:0>3}\n", .{i});
+    }
+    const base_lines = try splitLines(allocator, base_buf.written());
+    defer allocator.free(base_lines);
+
+    // 1. Identical 500-line files: zero edits, empty hunks.
+    {
+        var ld = try diffLines(allocator, base_lines, base_lines);
+        defer ld.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 0), ld.insertions);
+        try std.testing.expectEqual(@as(usize, 0), ld.deletions);
+        try std.testing.expectEqual(@as(usize, 500), ld.ops.len);
+
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        try writeUnifiedHunks(&out.writer, base_lines, base_lines, ld.ops);
+        try std.testing.expectEqualStrings("", out.written());
+    }
+
+    // 2. 500-line file with 2 changed lines in the middle (lines 250-251).
+    {
+        var mod_buf: std.Io.Writer.Allocating = .init(allocator);
+        defer mod_buf.deinit();
+        for (1..501) |i| {
+            if (i == 250) {
+                try mod_buf.writer.writeAll("changed 250\n");
+            } else if (i == 251) {
+                try mod_buf.writer.writeAll("changed 251\n");
+            } else {
+                try mod_buf.writer.print("line {d:0>3}\n", .{i});
+            }
+        }
+        const mod_lines = try splitLines(allocator, mod_buf.written());
+        defer allocator.free(mod_lines);
+
+        var ld = try diffLines(allocator, base_lines, mod_lines);
+        defer ld.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 2), ld.insertions);
+        try std.testing.expectEqual(@as(usize, 2), ld.deletions);
+        try std.testing.expectEqual(@as(usize, 502), ld.ops.len);
+
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        try writeUnifiedHunks(&out.writer, base_lines, mod_lines, ld.ops);
+        try std.testing.expectEqualStrings(
+            "@@ -247,8 +247,8 @@ line 246\n" ++
+                " line 247\n" ++
+                " line 248\n" ++
+                " line 249\n" ++
+                "-line 250\n" ++
+                "-line 251\n" ++
+                "+changed 250\n" ++
+                "+changed 251\n" ++
+                " line 252\n" ++
+                " line 253\n" ++
+                " line 254\n",
+            out.written(),
+        );
+    }
+
+    // 3. Pure insertion in the middle of a 500-line file.
+    {
+        var ins_buf: std.Io.Writer.Allocating = .init(allocator);
+        defer ins_buf.deinit();
+        for (1..501) |i| {
+            try ins_buf.writer.print("line {d:0>3}\n", .{i});
+            if (i == 250) {
+                try ins_buf.writer.writeAll("inserted a\ninserted b\n");
+            }
+        }
+        const ins_lines = try splitLines(allocator, ins_buf.written());
+        defer allocator.free(ins_lines);
+
+        var ld = try diffLines(allocator, base_lines, ins_lines);
+        defer ld.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 2), ld.insertions);
+        try std.testing.expectEqual(@as(usize, 0), ld.deletions);
+        try std.testing.expectEqual(@as(usize, 502), ld.ops.len);
+
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        try writeUnifiedHunks(&out.writer, base_lines, ins_lines, ld.ops);
+        try std.testing.expectEqualStrings(
+            "@@ -248,6 +248,8 @@ line 247\n" ++
+                " line 248\n" ++
+                " line 249\n" ++
+                " line 250\n" ++
+                "+inserted a\n" ++
+                "+inserted b\n" ++
+                " line 251\n" ++
+                " line 252\n" ++
+                " line 253\n",
+            out.written(),
+        );
+    }
+
+    // 4. Pure deletion in the middle of a 500-line file.
+    {
+        var del_buf: std.Io.Writer.Allocating = .init(allocator);
+        defer del_buf.deinit();
+        for (1..501) |i| {
+            if (i == 250 or i == 251) continue;
+            try del_buf.writer.print("line {d:0>3}\n", .{i});
+        }
+        const del_lines = try splitLines(allocator, del_buf.written());
+        defer allocator.free(del_lines);
+
+        var ld = try diffLines(allocator, base_lines, del_lines);
+        defer ld.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 0), ld.insertions);
+        try std.testing.expectEqual(@as(usize, 2), ld.deletions);
+        try std.testing.expectEqual(@as(usize, 500), ld.ops.len);
+
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        try writeUnifiedHunks(&out.writer, base_lines, del_lines, ld.ops);
+        try std.testing.expectEqualStrings(
+            "@@ -247,8 +247,6 @@ line 246\n" ++
+                " line 247\n" ++
+                " line 248\n" ++
+                " line 249\n" ++
+                "-line 250\n" ++
+                "-line 251\n" ++
+                " line 252\n" ++
+                " line 253\n" ++
+                " line 254\n",
+            out.written(),
+        );
+    }
+
+    // 5. Trimmed middle >= 32 lines (61 old + 61 new) exercises Wyhash Myers path.
+    {
+        var wide_buf: std.Io.Writer.Allocating = .init(allocator);
+        defer wide_buf.deinit();
+        for (1..501) |i| {
+            if (i == 200) {
+                try wide_buf.writer.writeAll("wide changed 200\n");
+            } else if (i == 260) {
+                try wide_buf.writer.writeAll("wide changed 260\n");
+            } else {
+                try wide_buf.writer.print("line {d:0>3}\n", .{i});
+            }
+        }
+        const wide_lines = try splitLines(allocator, wide_buf.written());
+        defer allocator.free(wide_lines);
+
+        var ld = try diffLines(allocator, base_lines, wide_lines);
+        defer ld.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 2), ld.insertions);
+        try std.testing.expectEqual(@as(usize, 2), ld.deletions);
+
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        try writeUnifiedHunks(&out.writer, base_lines, wide_lines, ld.ops);
+        try std.testing.expectEqualStrings(
+            "@@ -197,7 +197,7 @@ line 196\n" ++
+                " line 197\n" ++
+                " line 198\n" ++
+                " line 199\n" ++
+                "-line 200\n" ++
+                "+wide changed 200\n" ++
+                " line 201\n" ++
+                " line 202\n" ++
+                " line 203\n" ++
+                "@@ -257,7 +257,7 @@ line 256\n" ++
+                " line 257\n" ++
+                " line 258\n" ++
+                " line 259\n" ++
+                "-line 260\n" ++
+                "+wide changed 260\n" ++
+                " line 261\n" ++
+                " line 262\n" ++
+                " line 263\n",
+            out.written(),
+        );
+    }
 }

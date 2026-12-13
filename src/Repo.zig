@@ -94,6 +94,7 @@ pub fn write(self: Repo, path: []const u8, data: []const u8) !void {
     try file.sync(self.io);
     try parent.dir.rename(lock, parent.dir, parent.name, self.io);
     renamed = true;
+    if (std.mem.eql(u8, path, "packed-refs")) self.packs.invalidatePackedRefs(self.allocator);
 }
 
 pub fn validPath(path: []const u8) bool {
@@ -145,12 +146,7 @@ pub fn resolve(self: Repo, input: []const u8) !objects.Oid {
         any_candidate = true;
     }
     if (any_candidate) {
-        const packed_bytes = self.read("packed-refs") catch |err| switch (err) {
-            error.FileNotFound => null,
-            else => return err,
-        };
-        if (packed_bytes) |data| {
-            defer self.allocator.free(data);
+        if (try self.packs.packedRefs(self.allocator, self.io, self.common)) |data| {
             var best_rank: usize = prefixes.len;
             var best_oid: ?objects.Oid = null;
             var lines = std.mem.splitScalar(u8, data, '\n');
@@ -232,8 +228,7 @@ pub fn refs(self: Repo) ![]Ref {
     }
     var by_name: std.StringHashMapUnmanaged(usize) = .empty;
     defer by_name.deinit(self.allocator);
-    if (self.read("packed-refs")) |data| {
-        defer self.allocator.free(data);
+    if (try self.packs.packedRefs(self.allocator, self.io, self.common)) |data| {
         var lines = std.mem.splitScalar(u8, data, '\n');
         while (lines.next()) |line| {
             if (line.len == 0 or line[0] == '#' or line[0] == '^') continue;
@@ -252,9 +247,6 @@ pub fn refs(self: Repo) ![]Ref {
                 by_name.putAssumeCapacity(name, list.items.len - 1);
             }
         }
-    } else |err| switch (err) {
-        error.FileNotFound => {},
-        else => return err,
     }
     const refs_dir = self.common.openDir(self.io, "refs", .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return list.toOwnedSlice(self.allocator),
@@ -310,8 +302,11 @@ pub fn object(self: Repo, oid: objects.Oid) !Object {
         error.FileNotFound => {
             const packed_object = try self.packs.find(self.allocator, self.io, self.common, oid) orelse return error.UnknownObject;
             errdefer self.allocator.free(packed_object.data);
-            const actual = try objects.hash(packed_object.kind, packed_object.data);
-            if (!std.mem.eql(u8, &actual, &oid)) return error.InvalidObject;
+            if (!packed_object.verified) {
+                const actual = try objects.hash(packed_object.kind, packed_object.data);
+                if (!std.mem.eql(u8, &actual, &oid)) return error.InvalidObject;
+                self.packs.markVerified(packed_object.pack_index, packed_object.offset, oid);
+            }
             return .{ .kind = packed_object.kind, .data = packed_object.data };
         },
         else => return err,
@@ -439,12 +434,7 @@ pub fn validRef(name: []const u8) bool {
 
 pub fn deleteRef(self: Repo, path: []const u8) !void {
     if (!validRef(path)) return error.InvalidRef;
-    const bytes = self.read("packed-refs") catch |err| switch (err) {
-        error.FileNotFound => null,
-        else => return err,
-    };
-    if (bytes) |data| {
-        defer self.allocator.free(data);
+    if (try self.packs.packedRefs(self.allocator, self.io, self.common)) |data| {
         var output: std.Io.Writer.Allocating = .init(self.allocator);
         defer output.deinit();
         var skip_peeled = false;
@@ -468,10 +458,12 @@ pub fn deleteRef(self: Repo, path: []const u8) !void {
     };
 }
 
-/// Caller frees the returned list. OIDs are deduplicated across stores.
+/// Caller frees the returned list. OIDs are deduplicated across stores and packed OIDs are in pack-offset order.
 pub fn allOids(self: Repo) ![]objects.Oid {
     var seen: std.AutoHashMapUnmanaged(objects.Oid, void) = .empty;
     defer seen.deinit(self.allocator);
+    var out: std.ArrayList(objects.Oid) = .empty;
+    errdefer out.deinit(self.allocator);
     const dir = try self.common.openDir(self.io, "objects", .{ .iterate = true });
     defer dir.close(self.io);
     var walker = try dir.walk(self.allocator);
@@ -489,19 +481,15 @@ pub fn allOids(self: Repo) ![]objects.Oid {
             const oid = objects.parseOid(&hex) catch continue;
             if (!seen.contains(oid)) {
                 if (seen.count() >= pack.max_pack_objects) return error.TooManyObjects;
-                try seen.put(self.allocator, oid, {});
+                try seen.ensureUnusedCapacity(self.allocator, 1);
+                try out.ensureUnusedCapacity(self.allocator, 1);
+                seen.putAssumeCapacity(oid, {});
+                out.appendAssumeCapacity(oid);
             }
         }
     }
-    try self.packs.collectOids(self.allocator, self.io, self.common, &seen);
-    const result = try self.allocator.alloc(objects.Oid, seen.count());
-    var iterator = seen.keyIterator();
-    var i: usize = 0;
-    while (iterator.next()) |oid| {
-        result[i] = oid.*;
-        i += 1;
-    }
-    return result;
+    try self.packs.collectOids(self.allocator, self.io, self.common, &seen, &out);
+    return out.toOwnedSlice(self.allocator);
 }
 
 fn gitParent(self: Repo, path: []const u8) !struct { dir: std.Io.Dir, name: []const u8 } {
