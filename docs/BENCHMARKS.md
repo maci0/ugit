@@ -29,29 +29,30 @@ Repository scale: **1,510,518 commits**, **97,402 tracked files**, **2.4 GB** of
 
 | Command | `ugit` Wall | `git` Wall | Speed vs `git` | `ugit` Peak RSS | `git` Peak RSS | RSS vs `git` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `show --stat --patch ... HEAD` | **93.97 ms** | 902.90 ms | **9.61×** | **4.17 MB** | 293.90 MB | **-98.6%** |
-| `show-ref --tags` | **3.24 ms** | 27.44 ms | **8.47×** | **1.49 MB** | 136.33 MB | **-98.9%** |
-| `merge-base HEAD~10 HEAD~50` | **2.46 ms** | 10.16 ms | **4.13×** | **1.24 MB** | 41.75 MB | **-97.0%** |
-| `merge-base --is-ancestor HEAD~100 HEAD` | **2.22 ms** | 8.57 ms | **3.86×** | **1.24 MB** | 23.41 MB | **-94.7%** |
-| `symbolic-ref --quiet HEAD` | **1.29 ms** | 4.13 ms | **3.19×** | **0.99 MB** | 1.38 MB | **-28.1%** |
-| `rev-parse HEAD` | **1.25 ms** | 3.95 ms | **3.16×** | **0.99 MB** | 1.66 MB | **-40.3%** |
-| `cat-file -t HEAD` | **1.74 ms** | 4.60 ms | **2.65×** | **1.24 MB** | 2.43 MB | **-49.0%** |
-| `tag` (list all kernel tags) | **2.74 ms** | 5.31 ms | **1.94×** | **1.24 MB** | 1.75 MB | **-29.2%** |
-| `diff --name-only HEAD~1..HEAD` | **3.65 ms** | 6.41 ms | **1.76×** | **1.68 MB** | 6.25 MB | **-73.2%** |
-| `ls-files` (97,402 files) | **28.48 ms** | 41.94 ms | **1.47×** | **11.18 MB** | 27.21 MB | **-58.9%** |
-| `log --oneline -n 50` | **8.87 ms** | 11.82 ms | **1.33×** | **2.05 MB** | 33.30 MB | **-93.8%** |
-| `log --oneline -n 500` | 47.11 ms | 40.40 ms | 0.86× | **3.18 MB** | 150.70 MB | **-97.9%** |
-| `rev-list --left-right --count HEAD~100...HEAD` | 28.31 ms | 22.50 ms | 0.79× | **1.82 MB** | 90.94 MB | **-98.0%** |
-| `status --porcelain -b` (97,402 files) | 585.72 ms | 409.90 ms | 0.70× | **19.00 MB** | 27.59 MB | **-31.1%** |
-| `diff --shortstat HEAD~1..HEAD` | 55.35 ms | 30.41 ms | 0.55× | **3.73 MB** | 10.13 MB | **-63.2%** |
-| `diff HEAD~1..HEAD` | 57.55 ms | 25.44 ms | 0.44× | **3.73 MB** | 11.75 MB | **-68.3%** |
-| `ls-tree -r --name-only HEAD` (97,402 files) | 308.37 ms | 118.31 ms | 0.38× | **3.74 MB** | 215.71 MB | **-98.3%** |
+| `show --stat --patch --no-color HEAD` | **74.59 ms** | 897.19 ms | **12.03×** | **4.40 MB** | 294.49 MB | **-98.5%** |
+| `show-ref --tags` | **2.85 ms** | 22.85 ms | **8.03×** | **1.57 MB** | 136.38 MB | **-98.8%** |
+| `merge-base HEAD~10 HEAD~50` | **2.70 ms** | 9.73 ms | **3.60×** | **1.70 MB** | 41.77 MB | **-95.9%** |
+| `merge-base --is-ancestor HEAD~100 HEAD` | **2.36 ms** | 7.95 ms | **3.37×** | **1.57 MB** | 23.52 MB | **-93.3%** |
+| `symbolic-ref --quiet HEAD` | **1.47 ms** | 4.54 ms | **3.10×** | **1.20 MB** | 1.38 MB | **-12.8%** |
+| `rev-parse HEAD` | **1.46 ms** | 4.21 ms | **2.90×** | **1.20 MB** | 1.66 MB | **-27.6%** |
+| `cat-file -t HEAD` | **1.81 ms** | 4.63 ms | **2.55×** | **1.32 MB** | 2.43 MB | **-45.5%** |
+| `diff --name-only HEAD~1..HEAD` | **3.06 ms** | 6.65 ms | **2.17×** | **1.70 MB** | 6.29 MB | **-73.0%** |
+| `tag` (list all kernel tags) | **2.79 ms** | 5.37 ms | **1.92×** | **1.45 MB** | 1.75 MB | **-17.4%** |
+| `log --oneline -n 50` | **7.83 ms** | 11.81 ms | **1.51×** | **2.45 MB** | 33.46 MB | **-92.7%** |
+| `ls-files` (97,402 files) | **39.59 ms** | 40.75 ms | **1.03×** | **11.32 MB** | 27.32 MB | **-58.6%** |
+| `log --oneline -n 500` | 39.05 ms | 37.70 ms | 0.97× | **3.70 MB** | 150.46 MB | **-97.5%** |
+| `rev-list --left-right --count HEAD~100...HEAD` | 28.30 ms | 21.89 ms | 0.77× | **2.20 MB** | 91.12 MB | **-97.6%** |
+| `status --porcelain -b` (97,402 files) | 586.89 ms | 396.64 ms | 0.68× | **18.95 MB** | 27.58 MB | **-31.3%** |
+| `ls-tree -r --name-only HEAD` (97,402 files) | 172.98 ms | 110.66 ms | 0.64× | **3.82 MB** | 216.24 MB | **-98.2%** |
+| `diff HEAD~1..HEAD` | 45.82 ms | 25.25 ms | 0.55× | **4.00 MB** | 11.69 MB | **-65.8%** |
+| `diff --shortstat HEAD~1..HEAD` | 45.65 ms | 22.90 ms | 0.50× | **3.99 MB** | 10.00 MB | **-60.1%** |
 
 ### Key Takeaways on the Linux Kernel
-- **17/17 Linux kernel commands use less peak RSS than system `git`** (**-28.1% to -98.9% less RAM**) and **11/17 are faster in wall time than `git`** (up to **9.61× faster**).
-- **Direct `u32` commit-graph index walks + generation-ordered `merge-base` + 256 KiB `CDAT`/`OIDL` page cache** (`src/commit_graph.zig`, `src/graph.zig`) cut `merge-base HEAD~10 HEAD~50` to **2.46 ms** (**4.13× faster than `git`**, `-97.0%` RAM), `merge-base --is-ancestor` to **2.22 ms** (**3.86× faster than `git`**, `-94.7%` RAM), and `rev-list --left-right --count` to **28.31 ms** (`-98.0%` RAM).
-- **Single-pass unified `status` directory walk + `.git/index` `TREE` cache-tree root OID fast path** cut `status --porcelain -b` (97,402 files) by **501 ms** (`1,086.6 ms → 585.72 ms`, `-31.1%` RAM vs `git`).
-- **Pack-first object lookup + lazy-inflate `log` + zero-alloc `streamLsFiles`** delivers **28.48 ms** `ls-files` (**1.47× faster than `git`**) and **93.97 ms** `show HEAD` (**9.61× faster than `git`**).
+- **17/17 Linux kernel commands use less peak RSS than system `git`** (**-12.8% to -98.8% less RAM**) and **11/17 are faster in wall time than `git`** (up to **12.03× faster**).
+- **Uniform SHA-1 interpolation search + zero-syscall same-page bracketing + largest-pack-first ordering** (`src/pack.zig`, `src/commit_graph.zig`) cut `ls-tree -r --name-only HEAD` by **135 ms** (`308.37 ms → 172.98 ms`, `-98.2%` RAM) and `log --oneline -n 500` to **39.05 ms** (`0.97×` vs `git`, `-97.5%` RAM).
+- **Reusable `compressed_scratch` + `zlib.inflateExact`** eliminated the `std.compress.flate.Decompress` fallback on large blobs, accelerating `show --stat --patch HEAD` to **74.59 ms** (**12.03× faster than `git`**, `-98.5%` RAM) and cutting `diff HEAD~1..HEAD` Callgrind `Ir` by **-27.9%**.
+- **Direct `u32` commit-graph index walks + generation-ordered `merge-base` + 512 KiB `CDAT`/`OIDL` page cache** deliver **2.70 ms** `merge-base` (**3.60× faster than `git`**) and **2.36 ms** `merge-base --is-ancestor` (**3.37× faster than `git`**).
+- **Single-pass unified `status` directory walk + `.git/index` `TREE` cache-tree root OID fast path** cut `status --porcelain -b` (97,402 files) by **500 ms** (`1,086.6 ms → 586.89 ms`, `-31.3%` RAM vs `git`).
 
 ---
 

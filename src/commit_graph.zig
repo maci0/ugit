@@ -14,7 +14,7 @@ const graph_edge_mask: u32 = 0x80000000;
 const graph_index_mask: u32 = 0x7fffffff;
 const search_buf_entries: usize = 400;
 const page_size: usize = 4096;
-const page_cache_slots: usize = 64;
+const page_cache_slots: usize = 128;
 
 pub const CommitMeta = struct {
     tree: objects.Oid,
@@ -449,6 +449,51 @@ pub const Chain = struct {
         var low: usize = if (first_byte == 0) 0 else layer.fanout[first_byte - 1];
         var high: usize = layer.fanout[first_byte];
         if (low >= high) return null;
+
+        if (high - low > search_buf_entries) {
+            const span_u64: u64 = high - low;
+            const key: u64 = std.mem.readInt(u32, oid[1..5], .big);
+            const prod = try std.math.mul(u64, span_u64, key);
+            const rel_est = std.math.cast(usize, prod >> 32) orelse 0;
+            const est = @min(low + rel_est, high - 1);
+            const est_off = try std.math.mul(u64, @as(u64, est), 20);
+            const est_pos = try std.math.add(u64, layer.oidl_offset, est_off);
+            var probe: objects.Oid = undefined;
+            try self.readLayerCached(io, layer_idx, est_pos, &probe);
+            switch (std.mem.order(u8, &probe, &oid)) {
+                .eq => return std.math.cast(u32, est) orelse error.InvalidCommitGraph,
+                .lt => {
+                    low = est + 1;
+                    if (low < high) {
+                        const near_hi = @min(low + 192, high - 1);
+                        const near_off = try std.math.mul(u64, @as(u64, near_hi), 20);
+                        const near_pos = try std.math.add(u64, layer.oidl_offset, near_off);
+                        var near_probe: objects.Oid = undefined;
+                        try self.readLayerCached(io, layer_idx, near_pos, &near_probe);
+                        switch (std.mem.order(u8, &near_probe, &oid)) {
+                            .eq => return std.math.cast(u32, near_hi) orelse error.InvalidCommitGraph,
+                            .gt => high = near_hi,
+                            .lt => low = near_hi + 1,
+                        }
+                    }
+                },
+                .gt => {
+                    high = est;
+                    if (low < high) {
+                        const near_lo = if (high - low > 192) high - 192 else low;
+                        const near_off = try std.math.mul(u64, @as(u64, near_lo), 20);
+                        const near_pos = try std.math.add(u64, layer.oidl_offset, near_off);
+                        var near_probe: objects.Oid = undefined;
+                        try self.readLayerCached(io, layer_idx, near_pos, &near_probe);
+                        switch (std.mem.order(u8, &near_probe, &oid)) {
+                            .eq => return std.math.cast(u32, near_lo) orelse error.InvalidCommitGraph,
+                            .lt => low = near_lo + 1,
+                            .gt => high = near_lo,
+                        }
+                    }
+                },
+            }
+        }
 
         while (high - low > search_buf_entries) {
             const mid = low + ((high - low) / 2);

@@ -19,8 +19,9 @@ const large_pack_threshold_bytes: u64 = 16 * 1024 * 1024;
 const small_pack_window_bytes: usize = 64 * 1024;
 const large_pack_window_bytes: usize = 8 * 1024;
 const idx_page_size: usize = 4096;
-const idx_page_slots: usize = 64;
+const idx_page_slots: usize = 128;
 const idx_page_cache_bytes: usize = idx_page_size * idx_page_slots;
+const max_compressed_scratch_bytes: usize = 2 * 1024 * 1024;
 pub const Object = struct { kind: objects.Kind, data: []u8 };
 pub const FoundObject = struct {
     kind: objects.Kind,
@@ -363,6 +364,90 @@ fn lookupOffsetInEntry(
         }
         return null;
     }
+    if (high - low > 16) {
+        const span: u64 = high - low;
+        const key: u64 = std.mem.readInt(u32, oid[1..5], .big);
+        const prod = try std.math.mul(u64, span, key);
+        const rel_est = std.math.cast(usize, prod >> 32) orelse 0;
+        const est = @min(low + rel_est, high - 1);
+        const est_pos = try std.math.add(u64, entry.layout.names_start, try std.math.mul(u64, est, 20));
+        var cand: objects.Oid = undefined;
+        try readIdxCached(cache, allocator, io, pack_index, entry, est_pos, &cand);
+        const page_off: u64 = est_pos & ~@as(u64, idx_page_size - 1);
+        switch (std.mem.order(u8, &cand, &oid)) {
+            .eq => return try entryOffsetInEntry(cache, allocator, io, pack_index, entry, est),
+            .lt => {
+                low = est + 1;
+                if (low < high) {
+                    const page_end = page_off + idx_page_size;
+                    var narrowed = false;
+                    if (page_end >= entry.layout.names_start + 20) {
+                        const page_last = std.math.cast(usize, (page_end - 20 - entry.layout.names_start) / 20) orelse (high - 1);
+                        const last_in_page = @min(page_last, high - 1);
+                        if (last_in_page >= low) {
+                            const last_pos = try std.math.add(u64, entry.layout.names_start, try std.math.mul(u64, last_in_page, 20));
+                            var page_cand: objects.Oid = undefined;
+                            try readIdxCached(cache, allocator, io, pack_index, entry, last_pos, &page_cand);
+                            switch (std.mem.order(u8, &page_cand, &oid)) {
+                                .eq => return try entryOffsetInEntry(cache, allocator, io, pack_index, entry, last_in_page),
+                                .gt => {
+                                    high = last_in_page;
+                                    narrowed = true;
+                                },
+                                .lt => low = last_in_page + 1,
+                            }
+                        }
+                    }
+                    if (!narrowed and low < high) {
+                        const near_hi = @min(low + 200, high - 1);
+                        const near_pos = try std.math.add(u64, entry.layout.names_start, try std.math.mul(u64, near_hi, 20));
+                        var near_cand: objects.Oid = undefined;
+                        try readIdxCached(cache, allocator, io, pack_index, entry, near_pos, &near_cand);
+                        switch (std.mem.order(u8, &near_cand, &oid)) {
+                            .eq => return try entryOffsetInEntry(cache, allocator, io, pack_index, entry, near_hi),
+                            .gt => high = near_hi,
+                            .lt => low = near_hi + 1,
+                        }
+                    }
+                }
+            },
+            .gt => {
+                high = est;
+                if (low < high) {
+                    var narrowed = false;
+                    const page_first: usize = if (page_off > entry.layout.names_start)
+                        std.math.cast(usize, (page_off - entry.layout.names_start + 19) / 20) orelse low
+                    else
+                        low;
+                    const first_in_page = @max(page_first, low);
+                    if (first_in_page < high) {
+                        const first_pos = try std.math.add(u64, entry.layout.names_start, try std.math.mul(u64, first_in_page, 20));
+                        var page_cand: objects.Oid = undefined;
+                        try readIdxCached(cache, allocator, io, pack_index, entry, first_pos, &page_cand);
+                        switch (std.mem.order(u8, &page_cand, &oid)) {
+                            .eq => return try entryOffsetInEntry(cache, allocator, io, pack_index, entry, first_in_page),
+                            .lt => {
+                                low = first_in_page + 1;
+                                narrowed = true;
+                            },
+                            .gt => high = first_in_page,
+                        }
+                    }
+                    if (!narrowed and low < high) {
+                        const near_lo = if (high - low > 200) high - 200 else low;
+                        const near_pos = try std.math.add(u64, entry.layout.names_start, try std.math.mul(u64, near_lo, 20));
+                        var near_cand: objects.Oid = undefined;
+                        try readIdxCached(cache, allocator, io, pack_index, entry, near_pos, &near_cand);
+                        switch (std.mem.order(u8, &near_cand, &oid)) {
+                            .eq => return try entryOffsetInEntry(cache, allocator, io, pack_index, entry, near_lo),
+                            .lt => low = near_lo + 1,
+                            .gt => high = near_lo,
+                        }
+                    }
+                }
+            },
+        }
+    }
     while (low < high) {
         const mid = low + (high - low) / 2;
         const pos = try std.math.add(u64, entry.layout.names_start, try std.math.mul(u64, mid, 20));
@@ -491,6 +576,7 @@ pub const Cache = struct {
     cached_bytes: usize,
     idx_pages: ?[]u8,
     idx_page_tags: [idx_page_slots]IdxPageTag,
+    compressed_scratch: ?[]u8,
     packed_refs: ?[]u8,
     packed_refs_loaded: bool,
 
@@ -501,6 +587,7 @@ pub const Cache = struct {
         .cached_bytes = 0,
         .idx_pages = null,
         .idx_page_tags = @splat(.{}),
+        .compressed_scratch = null,
         .packed_refs = null,
         .packed_refs_loaded = false,
     };
@@ -542,6 +629,12 @@ pub const Cache = struct {
                 .pack_len = opened.pack_len,
             });
         }
+        const SortCtx = struct {
+            fn greaterThan(_: void, a: Entry, b: Entry) bool {
+                return a.layout.count > b.layout.count;
+            }
+        };
+        std.mem.sortUnstable(Entry, self.entries.items, {}, SortCtx.greaterThan);
         self.loaded = true;
     }
 
@@ -727,6 +820,19 @@ pub const Cache = struct {
         }
     }
 
+    fn ensureCompressedScratch(self: *Cache, allocator: std.mem.Allocator, needed: usize) ![]u8 {
+        if (needed > max_compressed_scratch_bytes) return error.InvalidPack;
+        if (self.compressed_scratch) |buf| {
+            if (buf.len >= needed) return buf;
+            allocator.free(buf);
+            self.compressed_scratch = null;
+        }
+        const alloc_len = @min(max_compressed_scratch_bytes, @max(needed, @as(usize, 65536)));
+        const buf = try allocator.alloc(u8, alloc_len);
+        self.compressed_scratch = buf;
+        return buf;
+    }
+
     pub fn invalidate(self: *Cache, allocator: std.mem.Allocator, io: std.Io) void {
         for (&self.obj_cache) |*slot| {
             if (slot.valid) {
@@ -740,6 +846,10 @@ pub const Cache = struct {
             self.idx_pages = null;
         }
         self.idx_page_tags = @splat(.{});
+        if (self.compressed_scratch) |scratch| {
+            allocator.free(scratch);
+            self.compressed_scratch = null;
+        }
         for (self.entries.items) |entry| {
             if (entry.window) |win| allocator.free(win);
             entry.file.close(io);
@@ -866,7 +976,14 @@ pub fn find(allocator: std.mem.Allocator, io: std.Io, git: std.Io.Dir, oid: obje
     return null;
 }
 
-fn tryReadPackEntryFromSlice(
+const ParsedPackHeader = struct {
+    kind: u8,
+    expected_size: usize,
+    base_offset: ?u64,
+    data_pos: usize,
+};
+
+fn parsePackEntryHeader(
     cache: ?*Cache,
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -875,7 +992,7 @@ fn tryReadPackEntryFromSlice(
     entry: *const Cache.Entry,
     object_offset: u64,
     truncated_is_window_end: bool,
-) !?DecodedEntry {
+) !?ParsedPackHeader {
     var pos: usize = 0;
     if (pos >= slice.len) return if (truncated_is_window_end) null else error.TruncatedPack;
     var byte = slice[pos];
@@ -918,22 +1035,11 @@ fn tryReadPackEntryFromSlice(
         pos += 20;
         base_offset = try lookupOffsetInEntry(cache, allocator, io, pack_index, entry, base) orelse return error.MissingDeltaBase;
     }
-    const payload = try allocator.alloc(u8, expected_size);
-    errdefer allocator.free(payload);
-    _ = zlib.inflateExact(slice[pos..], payload) catch |err| switch (err) {
-        error.TruncatedInput => {
-            if (truncated_is_window_end) {
-                allocator.free(payload);
-                return null;
-            }
-            return error.InvalidPack;
-        },
-        else => return error.InvalidPack,
-    };
     return .{
         .kind = kind,
+        .expected_size = expected_size,
         .base_offset = base_offset,
-        .payload = payload,
+        .data_pos = pos,
     };
 }
 
@@ -1049,8 +1155,51 @@ fn readPackEntryWindowed(
         const clamped_end = @min(win_end, pack_end);
         const avail = std.math.cast(usize, clamped_end - object_offset) orelse return error.Overflow;
         const truncated_is_window_end = clamped_end < pack_end;
-        if (try tryReadPackEntryFromSlice(cache, allocator, io, pack_index, win[rel..][0..avail], entry, object_offset, truncated_is_window_end)) |decoded| {
-            return decoded;
+        if (try parsePackEntryHeader(cache, allocator, io, pack_index, win[rel..][0..avail], entry, object_offset, truncated_is_window_end)) |hdr| {
+            const payload = try allocator.alloc(u8, hdr.expected_size);
+            errdefer allocator.free(payload);
+            const win_data = win[rel + hdr.data_pos ..][0 .. avail - hdr.data_pos];
+            const try_window = !truncated_is_window_end or hdr.expected_size <= 16384 or win_data.len >= hdr.expected_size / 3 + 64;
+            if (try_window) {
+                if (zlib.inflateExact(win_data, payload)) |_| {
+                    return .{
+                        .kind = hdr.kind,
+                        .base_offset = hdr.base_offset,
+                        .payload = payload,
+                    };
+                } else |err| switch (err) {
+                    error.TruncatedInput => {
+                        if (!truncated_is_window_end) return error.InvalidPack;
+                    },
+                    else => return error.InvalidPack,
+                }
+            }
+            const data_offset = try std.math.add(u64, object_offset, hdr.data_pos);
+            if (data_offset < pack_end) {
+                const remaining = pack_end - data_offset;
+                const target_usize = @min(
+                    max_compressed_scratch_bytes,
+                    @max(@as(usize, 65536), try std.math.add(usize, hdr.expected_size, 1024)),
+                );
+                const read_len_u64 = @min(remaining, @as(u64, target_usize));
+                const read_len = std.math.cast(usize, read_len_u64) orelse return error.Overflow;
+                const scratch = try cache.ensureCompressedScratch(allocator, read_len);
+                const got = try entry.file.readPositionalAll(io, scratch[0..read_len], data_offset);
+                const scratch_truncated = data_offset + got < pack_end;
+                if (zlib.inflateExact(scratch[0..got], payload)) |_| {
+                    return .{
+                        .kind = hdr.kind,
+                        .base_offset = hdr.base_offset,
+                        .payload = payload,
+                    };
+                } else |err| switch (err) {
+                    error.TruncatedInput => {
+                        if (!scratch_truncated) return error.InvalidPack;
+                    },
+                    else => return error.InvalidPack,
+                }
+            }
+            allocator.free(payload);
         }
     }
     return readPackEntryFromFile(cache, allocator, io, pack_index, entry, pack_end, object_offset);
