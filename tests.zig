@@ -4,6 +4,7 @@ test {
     _ = @import("src/main.zig");
     _ = @import("src/cli.zig");
     _ = @import("src/config.zig");
+    _ = @import("src/sha1.zig");
     _ = @import("src/objects.zig");
     _ = @import("src/Repo.zig");
     _ = @import("src/pack.zig");

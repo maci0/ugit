@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Pure-Zig unrolled FIPS 180-4 SHA-1 implementation for Git object and pack checksums.
+const std = @import("std");
+
+pub const digest_length: usize = 20;
+pub const block_length: usize = 64;
+
+pub const Sha1 = struct {
+    state: [5]u32,
+    buf: [block_length]u8,
+    buf_len: usize,
+    total_len: u64,
+
+    pub fn init() Sha1 {
+        return .{
+            .state = .{
+                0x67452301,
+                0xEFCDAB89,
+                0x98BADCFE,
+                0x10325476,
+                0xC3D2E1F0,
+            },
+            .buf = @splat(0),
+            .buf_len = 0,
+            .total_len = 0,
+        };
+    }
+
+    pub fn update(self: *Sha1, input: []const u8) void {
+        if (input.len == 0) return;
+        self.total_len +%= input.len;
+        var pos: usize = 0;
+
+        if (self.buf_len > 0) {
+            const need = block_length - self.buf_len;
+            if (input.len < need) {
+                @memcpy(self.buf[self.buf_len..][0..input.len], input);
+                self.buf_len += input.len;
+                return;
+            }
+            @memcpy(self.buf[self.buf_len..][0..need], input[0..need]);
+            self.compress(&self.buf);
+            self.buf_len = 0;
+            pos = need;
+        }
+
+        while (pos + block_length <= input.len) : (pos += block_length) {
+            self.compress(input[pos..][0..block_length]);
+        }
+
+        const rem = input.len - pos;
+        if (rem > 0) {
+            @memcpy(self.buf[0..rem], input[pos..]);
+            self.buf_len = rem;
+        }
+    }
+
+    pub fn finalResult(self: *Sha1) [digest_length]u8 {
+        const bit_len: u64 = self.total_len *% 8;
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+
+        if (self.buf_len > 56) {
+            @memset(self.buf[self.buf_len..block_length], 0);
+            self.compress(&self.buf);
+            self.buf_len = 0;
+        }
+        @memset(self.buf[self.buf_len..56], 0);
+        std.mem.writeInt(u64, self.buf[56..64], bit_len, .big);
+        self.compress(&self.buf);
+
+        var out: [digest_length]u8 = @splat(0);
+        inline for (0..5) |i| {
+            std.mem.writeInt(u32, out[i * 4 ..][0..4], self.state[i], .big);
+        }
+        return out;
+    }
+
+    pub fn hash(input: []const u8) [digest_length]u8 {
+        var ctx = Sha1.init();
+        ctx.update(input);
+        return ctx.finalResult();
+    }
+
+    fn compress(self: *Sha1, block: *const [block_length]u8) void {
+        var w: [16]u32 = @splat(0);
+        inline for (0..16) |i| {
+            w[i] = std.mem.readInt(u32, block[i * 4 ..][0..4], .big);
+        }
+
+        var a = self.state[0];
+        var b = self.state[1];
+        var c = self.state[2];
+        var d = self.state[3];
+        var e = self.state[4];
+
+        inline for (0..20) |i| {
+            const wi = if (i < 16) w[i] else blk: {
+                const next = std.math.rotl(u32, w[(i - 3) & 15] ^ w[(i - 8) & 15] ^ w[(i - 14) & 15] ^ w[i & 15], 1);
+                w[i & 15] = next;
+                break :blk next;
+            };
+            const f = d ^ (b & (c ^ d));
+            const temp = std.math.rotl(u32, a, 5) +% f +% e +% 0x5A827999 +% wi;
+            e = d;
+            d = c;
+            c = std.math.rotl(u32, b, 30);
+            b = a;
+            a = temp;
+        }
+
+        inline for (20..40) |i| {
+            const wi = std.math.rotl(u32, w[(i - 3) & 15] ^ w[(i - 8) & 15] ^ w[(i - 14) & 15] ^ w[i & 15], 1);
+            w[i & 15] = wi;
+            const f = b ^ c ^ d;
+            const temp = std.math.rotl(u32, a, 5) +% f +% e +% 0x6ED9EBA1 +% wi;
+            e = d;
+            d = c;
+            c = std.math.rotl(u32, b, 30);
+            b = a;
+            a = temp;
+        }
+
+        inline for (40..60) |i| {
+            const wi = std.math.rotl(u32, w[(i - 3) & 15] ^ w[(i - 8) & 15] ^ w[(i - 14) & 15] ^ w[i & 15], 1);
+            w[i & 15] = wi;
+            const f = (b & c) | (d & (b | c));
+            const temp = std.math.rotl(u32, a, 5) +% f +% e +% 0x8F1BBCDC +% wi;
+            e = d;
+            d = c;
+            c = std.math.rotl(u32, b, 30);
+            b = a;
+            a = temp;
+        }
+
+        inline for (60..80) |i| {
+            const wi = std.math.rotl(u32, w[(i - 3) & 15] ^ w[(i - 8) & 15] ^ w[(i - 14) & 15] ^ w[i & 15], 1);
+            w[i & 15] = wi;
+            const f = b ^ c ^ d;
+            const temp = std.math.rotl(u32, a, 5) +% f +% e +% 0xCA62C1D6 +% wi;
+            e = d;
+            d = c;
+            c = std.math.rotl(u32, b, 30);
+            b = a;
+            a = temp;
+        }
+
+        self.state[0] +%= a;
+        self.state[1] +%= b;
+        self.state[2] +%= c;
+        self.state[3] +%= d;
+        self.state[4] +%= e;
+    }
+};
+
+test "Sha1 matches FIPS 180-4 vectors and std.crypto.hash.Sha1 across boundaries" {
+    const cases = [_]struct { input: []const u8, expected: []const u8 }{
+        .{ .input = "", .expected = "\xda\x39\xa3\xee\x5e\x6b\x4b\x0d\x32\x55\xbf\xef\x95\x60\x18\x90\xaf\xd8\x07\x09" },
+        .{ .input = "abc", .expected = "\xa9\x99\x3e\x36\x47\x06\x81\x6a\xba\x3e\x25\x71\x78\x50\xc2\x6c\x9c\xd0\xd8\x9d" },
+        .{
+            .input = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+            .expected = "\x84\x98\x3e\x44\x1c\x3b\xd2\x6e\xba\xae\x4a\xa1\xf9\x51\x29\xe5\xe5\x46\x70\xf1",
+        },
+    };
+    for (cases) |c| {
+        const got = Sha1.hash(c.input);
+        try std.testing.expectEqualSlices(u8, c.expected, &got);
+    }
+
+    // Cross-check chunked updates across 55, 56, 63, 64, 65, 128, 1024 byte boundaries.
+    var data: [1024]u8 = undefined;
+    for (&data, 0..) |*byte, i| {
+        byte.* = @truncate((i *% 37) ^ 0x5a);
+    }
+    const lengths = [_]usize{ 0, 1, 55, 56, 57, 63, 64, 65, 119, 120, 128, 1024 };
+    for (lengths) |len| {
+        var std_out: [20]u8 = undefined;
+        std.crypto.hash.Sha1.hash(data[0..len], &std_out, .{});
+        const fast_one = Sha1.hash(data[0..len]);
+        try std.testing.expectEqualSlices(u8, &std_out, &fast_one);
+
+        var ctx = Sha1.init();
+        var off: usize = 0;
+        while (off < len) {
+            const step = @min(len - off, 13);
+            ctx.update(data[off..][0..step]);
+            off += step;
+        }
+        const fast_chunked = ctx.finalResult();
+        try std.testing.expectEqualSlices(u8, &std_out, &fast_chunked);
+    }
+}

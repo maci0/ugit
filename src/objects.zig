@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Git object identities and bounded pack-delta decoding.
 const std = @import("std");
+const sha1 = @import("sha1.zig");
 
 pub const max_object_bytes: usize = 16 * 1024 * 1024;
 pub const Oid = [20]u8;
@@ -51,7 +52,7 @@ pub fn hash(kind: Kind, data: []const u8) !Oid {
     if (data.len > max_object_bytes) return error.ObjectTooLarge;
     var buffer: [64]u8 = undefined;
     const header = try std.mem.print(&buffer, "{s} {d}\x00", .{ @tagName(kind), data.len });
-    var sha = std.crypto.hash.Sha1.init(.{});
+    var sha = sha1.Sha1.init();
     sha.update(header);
     sha.update(data);
     return sha.finalResult();

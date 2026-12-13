@@ -487,35 +487,39 @@ fn decodeDynamicBlock(br: *BitReader, output: []u8, out_pos: *usize) InflateErro
 }
 
 fn adler32(bytes: []const u8) u32 {
+    const weights: @Vector(16, u32) = .{ 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1 };
     var a: u32 = 1;
     var b: u32 = 0;
     var offset: usize = 0;
     while (offset < bytes.len) {
-        const chunk_len = @min(bytes.len - offset, 5552);
+        // 2768 = 173 * 16 bytes; keeps 16 * reduce(v_prev) + b < 1.2e9 < 2^32 even for all-0xff input.
+        const chunk_len = @min(bytes.len - offset, 2768);
         const chunk = bytes[offset..][0..chunk_len];
-        var i: usize = 0;
-        while (i + 8 <= chunk_len) : (i += 8) {
-            const w = chunk[i..][0..8];
-            a += w[0];
-            b += a;
-            a += w[1];
-            b += a;
-            a += w[2];
-            b += a;
-            a += w[3];
-            b += a;
-            a += w[4];
-            b += a;
-            a += w[5];
-            b += a;
-            a += w[6];
-            b += a;
-            a += w[7];
-            b += a;
-        }
-        while (i < chunk_len) : (i += 1) {
-            a += chunk[i];
-            b += a;
+        const blocks = chunk_len / 16;
+        if (blocks > 0) {
+            const blocks_u32: u32 = @intCast(blocks);
+            b += a * (blocks_u32 * 16);
+            var v_sum: @Vector(16, u32) = @splat(0);
+            var v_prev: @Vector(16, u32) = @splat(0);
+            var i: usize = 0;
+            const vec_end = blocks * 16;
+            while (i < vec_end) : (i += 16) {
+                const v: @Vector(16, u8) = chunk[i..][0..16].*;
+                const vu: @Vector(16, u32) = v;
+                v_prev += v_sum;
+                v_sum += vu;
+            }
+            a += @reduce(.Add, v_sum);
+            b += @reduce(.Add, v_prev) * 16 + @reduce(.Add, v_sum * weights);
+            while (i < chunk_len) : (i += 1) {
+                a += chunk[i];
+                b += a;
+            }
+        } else {
+            for (chunk) |byte| {
+                a += byte;
+                b += a;
+            }
         }
         a %= 65521;
         b %= 65521;
