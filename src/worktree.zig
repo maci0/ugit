@@ -5,6 +5,7 @@ const Repo = @import("Repo.zig");
 const diff = @import("diff.zig");
 const graph = @import("graph.zig");
 const objects = @import("objects.zig");
+const pack = @import("pack.zig");
 
 pub const max_entries: usize = 500_000;
 
@@ -665,15 +666,79 @@ fn writeQuotedPath(out: *std.Io.Writer, path: []const u8, quote_path: bool, quot
     try out.writeByte('"');
 }
 
-/// Streams `ls-tree` output directly to `writer` using a bounded stack and fixed path buffer
-/// without building an intermediate entry slice or allocating per-file strings.
-pub fn streamLsTree(
+const LsTreeRootEntry = struct {
+    name: []const u8,
+    oid: objects.Oid,
+    mode: u32,
+    needs_quote: bool,
+    sub_idx: ?usize,
+};
+
+const LsTreeSubTask = struct {
+    name: []const u8,
+    oid: objects.Oid,
+    needs_quote: bool,
+};
+
+const LsTreeWorkContext = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    git: std.Io.Dir,
+    common: std.Io.Dir,
+    tasks: []const LsTreeSubTask,
+    outputs: [][]u8,
+    name_only: bool,
+    quote_path: bool,
+    next_task: std.atomic.Value(usize),
+};
+
+fn writeLsTreeEntry(
+    writer: *std.Io.Writer,
+    mode: u32,
+    oid: objects.Oid,
+    path: []const u8,
+    entry_needs_quote: bool,
+    name_only: bool,
+    quote_path: bool,
+) !void {
+    const kind_str: []const u8 = switch (mode) {
+        0o40000 => "tree",
+        0o100644, 0o100755, 0o120000 => "blob",
+        0o160000 => "commit",
+        else => return error.InvalidTree,
+    };
+    if (name_only) {
+        if (!entry_needs_quote) {
+            try writer.writeAll(path);
+            try writer.writeByte('\n');
+        } else {
+            try writeQuotedPath(writer, path, quote_path, false);
+            try writer.writeByte('\n');
+        }
+    } else {
+        const hex = objects.formatOid(oid);
+        try writer.print("{o:0>6} {s} {s}\t", .{ mode, kind_str, &hex });
+        if (!entry_needs_quote) {
+            try writer.writeAll(path);
+            try writer.writeByte('\n');
+        } else {
+            try writeQuotedPath(writer, path, quote_path, false);
+            try writer.writeByte('\n');
+        }
+    }
+}
+
+fn streamLsTreeSubtree(
     repo: Repo,
-    tree_oid: objects.Oid,
+    root_data: []u8,
+    prefix: []const u8,
+    prefix_needs_quote: bool,
     recursive: bool,
     name_only: bool,
     quote_path: bool,
     writer: *std.Io.Writer,
+    visited: *usize,
 ) !void {
     const Frame = struct {
         data: []u8,
@@ -683,33 +748,33 @@ pub fn streamLsTree(
     };
 
     var frames: [DirCache.max_depth]Frame = undefined;
-    var depth: usize = 0;
+    var depth: usize = 1;
+    frames[0] = .{
+        .data = root_data,
+        .offset = 0,
+        .prefix_len = prefix.len,
+        .prefix_needs_quote = prefix_needs_quote,
+    };
     defer {
-        while (depth > 0) {
+        while (depth > 1) {
             depth -= 1;
             repo.allocator.free(frames[depth].data);
         }
     }
 
-    const root_obj = try repo.object(tree_oid);
-    if (root_obj.kind != .tree) {
-        repo.allocator.free(root_obj.data);
-        return error.InvalidTree;
-    }
-    frames[0] = .{ .data = root_obj.data, .offset = 0, .prefix_len = 0, .prefix_needs_quote = false };
-    depth = 1;
-
     var path_buf: [4097]u8 = @splat(0);
-    var visited: usize = 0;
+    if (prefix.len > 4096) return error.UnsafeTreePath;
+    if (prefix.len > 0) @memcpy(path_buf[0..prefix.len], prefix);
+
     while (depth > 0) {
         const top = &frames[depth - 1];
         if (top.offset >= top.data.len) {
-            repo.allocator.free(top.data);
+            if (depth > 1) repo.allocator.free(top.data);
             depth -= 1;
             continue;
         }
-        visited += 1;
-        if (visited > max_entries) return error.TooManyFiles;
+        visited.* += 1;
+        if (visited.* > max_entries) return error.TooManyFiles;
 
         const rest = top.data[top.offset..];
         const space = findTreeSpace(rest) orelse return error.InvalidTree;
@@ -746,30 +811,165 @@ pub fn streamLsTree(
             continue;
         }
 
-        const kind_str: []const u8 = switch (mode) {
-            0o40000 => "tree",
-            0o100644, 0o100755, 0o120000 => "blob",
-            0o160000 => "commit",
-            else => return error.InvalidTree,
-        };
-        if (name_only) {
-            if (!entry_needs_quote) {
-                path_buf[full_len] = '\n';
-                try writer.writeAll(path_buf[0 .. full_len + 1]);
-            } else {
-                try writeQuotedPath(writer, full_path, quote_path, false);
-                try writer.writeByte('\n');
-            }
+        if (name_only and !entry_needs_quote) {
+            path_buf[full_len] = '\n';
+            try writer.writeAll(path_buf[0 .. full_len + 1]);
         } else {
-            const hex = objects.formatOid(oid);
-            try writer.print("{o:0>6} {s} {s}\t", .{ mode, kind_str, &hex });
-            if (!entry_needs_quote) {
-                path_buf[full_len] = '\n';
-                try writer.writeAll(path_buf[0 .. full_len + 1]);
-            } else {
-                try writeQuotedPath(writer, full_path, quote_path, false);
-                try writer.writeByte('\n');
-            }
+            try writeLsTreeEntry(writer, mode, oid, full_path, entry_needs_quote, name_only, quote_path);
+        }
+    }
+}
+
+fn lsTreeWorkerRun(ctx: *LsTreeWorkContext, repo: Repo, visited: *usize) !void {
+    for (0..ctx.tasks.len) |_| {
+        const idx = ctx.next_task.fetchAdd(1, .seq_cst);
+        if (idx >= ctx.tasks.len) break;
+        const task = ctx.tasks[idx];
+        const obj = try repo.object(task.oid);
+        defer repo.allocator.free(obj.data);
+        if (obj.kind != .tree) return error.InvalidTree;
+        var out: std.Io.Writer.Allocating = .init(ctx.allocator);
+        errdefer out.deinit();
+        try streamLsTreeSubtree(
+            repo,
+            obj.data,
+            task.name,
+            task.needs_quote,
+            true,
+            ctx.name_only,
+            ctx.quote_path,
+            &out.writer,
+            visited,
+        );
+        ctx.outputs[idx] = try out.toOwnedSlice();
+    }
+}
+
+fn lsTreeBgWorkerRun(ctx: *LsTreeWorkContext, visited: *usize) !void {
+    var worker_packs: pack.Cache = .init;
+    defer worker_packs.deinit(ctx.allocator, ctx.io);
+    const worker_repo: Repo = .{
+        .allocator = ctx.allocator,
+        .io = ctx.io,
+        .dir = ctx.dir,
+        .git = ctx.git,
+        .common = ctx.common,
+        .packs = &worker_packs,
+        .cg = null,
+    };
+    try lsTreeWorkerRun(ctx, worker_repo, visited);
+}
+
+/// Streams `ls-tree` output directly to `writer` using a bounded stack and fixed path buffer
+/// without building an intermediate entry slice or allocating per-file strings.
+pub fn streamLsTree(
+    repo: Repo,
+    tree_oid: objects.Oid,
+    recursive: bool,
+    name_only: bool,
+    quote_path: bool,
+    writer: *std.Io.Writer,
+) !void {
+    const root_obj = try repo.object(tree_oid);
+    defer repo.allocator.free(root_obj.data);
+    if (root_obj.kind != .tree) return error.InvalidTree;
+
+    if (!recursive) {
+        var visited: usize = 0;
+        return streamLsTreeSubtree(repo, root_obj.data, "", false, false, name_only, quote_path, writer, &visited);
+    }
+
+    // Parse root tree entries to see if there are enough top-level subtrees for 2-way concurrency.
+    var root_entries: std.ArrayList(LsTreeRootEntry) = .empty;
+    defer root_entries.deinit(repo.allocator);
+    var sub_tasks: std.ArrayList(LsTreeSubTask) = .empty;
+    defer sub_tasks.deinit(repo.allocator);
+
+    var parse_ok = true;
+    var offset: usize = 0;
+    while (offset < root_obj.data.len) {
+        if (root_entries.items.len >= max_entries) return error.TooManyFiles;
+        const rest = root_obj.data[offset..];
+        const space = findTreeSpace(rest) orelse {
+            parse_ok = false;
+            break;
+        };
+        const zero = std.mem.findScalarPos(u8, rest, space + 1, 0) orelse {
+            parse_ok = false;
+            break;
+        };
+        if (rest.len - zero - 1 < 20) {
+            parse_ok = false;
+            break;
+        }
+        const mode = parseOctalMode(rest[0..space]) catch {
+            parse_ok = false;
+            break;
+        };
+        const name = rest[space + 1 .. zero];
+        if (name.len > 4096) return error.UnsafeTreePath;
+        const oid: objects.Oid = rest[zero + 1 ..][0..20].*;
+        offset += zero + 21;
+        const needs_quote = pathNeedsQuote(name, quote_path, false);
+        var sub_idx: ?usize = null;
+        if (mode == 0o40000) {
+            sub_idx = sub_tasks.items.len;
+            try sub_tasks.append(repo.allocator, .{
+                .name = name,
+                .oid = oid,
+                .needs_quote = needs_quote,
+            });
+        }
+        try root_entries.append(repo.allocator, .{
+            .name = name,
+            .oid = oid,
+            .mode = mode,
+            .needs_quote = needs_quote,
+            .sub_idx = sub_idx,
+        });
+    }
+
+    if (!parse_ok or sub_tasks.items.len < 4) {
+        var visited: usize = 0;
+        return streamLsTreeSubtree(repo, root_obj.data, "", false, true, name_only, quote_path, writer, &visited);
+    }
+
+    const outputs = try repo.allocator.alloc([]u8, sub_tasks.items.len);
+    @memset(outputs, &.{});
+    defer {
+        for (outputs) |buf| {
+            if (buf.len > 0) repo.allocator.free(buf);
+        }
+        repo.allocator.free(outputs);
+    }
+
+    var ctx: LsTreeWorkContext = .{
+        .allocator = repo.allocator,
+        .io = repo.io,
+        .dir = repo.dir,
+        .git = repo.git,
+        .common = repo.common,
+        .tasks = sub_tasks.items,
+        .outputs = outputs,
+        .name_only = name_only,
+        .quote_path = quote_path,
+        .next_task = std.atomic.Value(usize).init(0),
+    };
+
+    var main_visited: usize = root_entries.items.len;
+    var bg_visited: usize = 0;
+    var worker = repo.io.async(lsTreeBgWorkerRun, .{ &ctx, &bg_visited });
+    const main_res = lsTreeWorkerRun(&ctx, repo, &main_visited);
+    const bg_res = worker.await(repo.io);
+    try main_res;
+    try bg_res;
+    if (try std.math.add(usize, main_visited, bg_visited) > max_entries) return error.TooManyFiles;
+
+    for (root_entries.items) |entry| {
+        if (entry.sub_idx) |si| {
+            try writer.writeAll(outputs[si]);
+        } else {
+            try writeLsTreeEntry(writer, entry.mode, entry.oid, entry.name, entry.needs_quote, name_only, quote_path);
         }
     }
 }

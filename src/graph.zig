@@ -454,9 +454,9 @@ const WalkNode = struct {
 };
 
 const FastWalkNode = struct {
-    generation: u32,
     time: i64,
-    parent_start: usize,
+    generation: u32,
+    parent_start: u32,
     parent_count: u8,
     color: u2,
     in_heap: bool,
@@ -534,7 +534,7 @@ fn aheadBehindFastWalk(
     var heap: std.ArrayList(u32) = .empty;
     defer heap.deinit(allocator);
 
-    const left_parent_start = edges.items.len;
+    const left_parent_start = std.math.cast(u32, edges.items.len) orelse return error.TooManyCommits;
     try edges.appendSlice(allocator, left_fc.parents[0..left_fc.parent_count]);
     const left_parent_count = std.math.cast(u8, left_fc.parent_count) orelse return error.TooManyParents;
     try nodes.append(allocator, .{
@@ -550,7 +550,7 @@ fn aheadBehindFastWalk(
     try idx_map.put(allocator, left_idx, 0);
     try heapPush(FastWalkNode, order_by_gen, allocator, &heap, nodes.items, 0);
 
-    const right_parent_start = edges.items.len;
+    const right_parent_start = std.math.cast(u32, edges.items.len) orelse return error.TooManyCommits;
     try edges.appendSlice(allocator, right_fc.parents[0..right_fc.parent_count]);
     const right_parent_count = std.math.cast(u8, right_fc.parent_count) orelse return error.TooManyParents;
     try nodes.append(allocator, .{
@@ -576,7 +576,7 @@ fn aheadBehindFastWalk(
         pops += 1;
         const idx = heapPop(FastWalkNode, order_by_gen, &heap, nodes.items) orelse break;
         const color = nodes.items[idx].color;
-        const parent_start = nodes.items[idx].parent_start;
+        const parent_start: usize = nodes.items[idx].parent_start;
         const parent_count: usize = nodes.items[idx].parent_count;
         nodes.items[idx].in_heap = false;
         if (color != 3) {
@@ -589,7 +589,34 @@ fn aheadBehindFastWalk(
 
         for (0..parent_count) |p_i| {
             const parent_cg_idx = edges.items[parent_start + p_i];
-            if (idx_map.get(parent_cg_idx)) |p_idx| {
+            const skip_new = color == 3 and non_common_in_heap == 0;
+            if (skip_new) {
+                if (idx_map.get(parent_cg_idx)) |p_idx| {
+                    const old_color = nodes.items[p_idx].color;
+                    const new_color = old_color | color;
+                    if (new_color != old_color) {
+                        nodes.items[p_idx].color = new_color;
+                        if (old_color != 3 and new_color == 3) {
+                            if (nodes.items[p_idx].in_heap) {
+                                non_common_in_heap -= 1;
+                                if (nodes.items[p_idx].expanded) {
+                                    nodes.items[p_idx].needs_repaint = true;
+                                    repaint_in_heap += 1;
+                                }
+                            } else if (nodes.items[p_idx].expanded) {
+                                nodes.items[p_idx].in_heap = true;
+                                nodes.items[p_idx].needs_repaint = true;
+                                repaint_in_heap += 1;
+                                try heapPush(FastWalkNode, order_by_gen, allocator, &heap, nodes.items, p_idx);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            const gop = try idx_map.getOrPut(allocator, parent_cg_idx);
+            if (gop.found_existing) {
+                const p_idx = gop.value_ptr.*;
                 const old_color = nodes.items[p_idx].color;
                 const new_color = old_color | color;
                 if (new_color != old_color) {
@@ -610,12 +637,11 @@ fn aheadBehindFastWalk(
                     }
                 }
             } else {
-                if (color == 3 and non_common_in_heap == 0) continue;
                 if (nodes.items.len >= max_commits) return error.TooManyCommits;
                 const fc = (try cg.loadFast(io, parent_cg_idx)) orelse return error.InvalidCommitGraph;
                 if (order_by_gen and fc.generation == 0) return error.MissingGeneration;
                 const new_idx = std.math.cast(u32, nodes.items.len) orelse return error.TooManyCommits;
-                const new_parent_start = edges.items.len;
+                const new_parent_start = std.math.cast(u32, edges.items.len) orelse return error.TooManyCommits;
                 try edges.appendSlice(allocator, fc.parents[0..fc.parent_count]);
                 const new_parent_count = std.math.cast(u8, fc.parent_count) orelse return error.TooManyParents;
                 try nodes.append(allocator, .{
@@ -628,7 +654,7 @@ fn aheadBehindFastWalk(
                     .expanded = false,
                     .needs_repaint = false,
                 });
-                try idx_map.put(allocator, parent_cg_idx, new_idx);
+                gop.value_ptr.* = new_idx;
                 try heapPush(FastWalkNode, order_by_gen, allocator, &heap, nodes.items, new_idx);
                 if (color != 3) non_common_in_heap += 1;
             }

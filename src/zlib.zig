@@ -377,13 +377,15 @@ fn decodeHuffmanBlock(
     output: []u8,
     out_pos: *usize,
 ) InflateError!void {
+    var local_br = br.*;
+    defer br.* = local_br;
     var pos = out_pos.*;
     if (pos > output.len) return error.OutputTooLarge;
     const max_remaining = output.len - pos;
     var step: usize = 0;
     while (step <= max_remaining) : (step += 1) {
-        if (br.nbits < 20) br.refill();
-        const sym = try lit_table.decode(br);
+        if (local_br.nbits < 15) local_br.refill();
+        const sym = try lit_table.decode(&local_br);
         if (sym < 256) {
             if (pos >= output.len) return error.OutputTooLarge;
             output[pos] = @truncate(sym);
@@ -398,23 +400,26 @@ fn decodeHuffmanBlock(
 
         const len_idx: usize = sym - 257;
         const extra_len_bits: u6 = len_extra[len_idx];
-        if (extra_len_bits > br.nbits) return error.TruncatedInput;
+        if (extra_len_bits > 0) {
+            if (local_br.nbits < extra_len_bits) local_br.refill();
+            if (extra_len_bits > local_br.nbits) return error.TruncatedInput;
+        }
         const extra_len_mask: u64 = (@as(u64, 1) << extra_len_bits) - 1;
-        const extra_len: usize = @truncate(br.bits & extra_len_mask);
-        br.bits >>= extra_len_bits;
-        br.nbits -= extra_len_bits;
+        const extra_len: usize = @truncate(local_br.bits & extra_len_mask);
+        local_br.bits >>= extra_len_bits;
+        local_br.nbits -= extra_len_bits;
         const length: usize = @as(usize, len_base[len_idx]) + extra_len;
         if (length > output.len - pos) return error.OutputTooLarge;
 
-        if (br.nbits < 28) br.refill();
-        const dist_sym = try dst_table.decode(br);
+        if (local_br.nbits < 28) local_br.refill();
+        const dist_sym = try dst_table.decode(&local_br);
         if (dist_sym >= 30) return error.InvalidDistance;
         const extra_dist_bits: u6 = dist_extra[dist_sym];
-        if (extra_dist_bits > br.nbits) return error.TruncatedInput;
+        if (extra_dist_bits > local_br.nbits) return error.TruncatedInput;
         const extra_dist_mask: u64 = (@as(u64, 1) << extra_dist_bits) - 1;
-        const extra_dist: usize = @truncate(br.bits & extra_dist_mask);
-        br.bits >>= extra_dist_bits;
-        br.nbits -= extra_dist_bits;
+        const extra_dist: usize = @truncate(local_br.bits & extra_dist_mask);
+        local_br.bits >>= extra_dist_bits;
+        local_br.nbits -= extra_dist_bits;
         const dist: usize = @as(usize, dist_base[dist_sym]) + extra_dist;
         if (dist > pos) return error.InvalidDistance;
 
