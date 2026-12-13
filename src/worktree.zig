@@ -5,7 +5,7 @@ const Repo = @import("Repo.zig");
 const graph = @import("graph.zig");
 const objects = @import("objects.zig");
 
-pub const max_entries: usize = 100000;
+pub const max_entries: usize = 500_000;
 
 pub const Entry = struct {
     path: []const u8,

@@ -4,7 +4,7 @@ const std = @import("std");
 const Repo = @import("Repo.zig");
 const objects = @import("objects.zig");
 const Oid = objects.Oid;
-pub const max_commits: usize = 100000;
+pub const max_commits: usize = 4_000_000;
 pub const max_parents: usize = 64;
 
 pub const Commit = struct {

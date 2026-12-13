@@ -53,6 +53,40 @@ pub const Pathspecs = struct {
         }
         return false;
     }
+
+    /// Returns false only when no file under directory `prefix` can possibly match.
+    pub fn mayMatchPrefix(self: *const Pathspecs, prefix: []const u8) bool {
+        if (prefix.len == 0) return true;
+        for (self.items[0..self.len]) |spec| {
+            if (!spec.exclude or spec.has_glob) continue;
+            if (spec.pattern.len == 0) return false;
+            if (prefix.len >= spec.pattern.len and
+                sliceEqual(prefix[0..spec.pattern.len], spec.pattern, spec.icase) and
+                (prefix.len == spec.pattern.len or prefix[spec.pattern.len] == '/'))
+            {
+                return false;
+            }
+        }
+        if (!self.has_positive) return true;
+        for (self.items[0..self.len]) |spec| {
+            if (spec.exclude) continue;
+            if (spec.has_glob or spec.pattern.len == 0) return true;
+            if (prefix.len >= spec.pattern.len) {
+                if (sliceEqual(prefix[0..spec.pattern.len], spec.pattern, spec.icase) and
+                    (prefix.len == spec.pattern.len or prefix[spec.pattern.len] == '/'))
+                {
+                    return true;
+                }
+            } else {
+                if (sliceEqual(spec.pattern[0..prefix.len], prefix, spec.icase) and
+                    spec.pattern[prefix.len] == '/')
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
 };
 
 fn parseOnePathspec(raw: []const u8) !Pathspec {
@@ -768,13 +802,293 @@ fn loadBlobBytes(repo: Repo, oid: objects.Oid) ![]u8 {
     return obj.data;
 }
 
-const TreeChange = struct {
+const max_tree_depth: usize = 256;
+
+pub const TreeChange = struct {
     path: []const u8,
     old_mode: ?u32,
     new_mode: ?u32,
     old_oid: objects.Oid,
     new_oid: objects.Oid,
 };
+
+const RawTreeEntry = struct {
+    mode: u32,
+    name: []const u8,
+    oid: objects.Oid,
+    is_tree: bool,
+};
+
+const TreeDiffFrame = struct {
+    prefix: []u8,
+    old_tree: ?objects.Oid,
+    new_tree: ?objects.Oid,
+    depth: usize,
+};
+
+fn compareGitTreeEntries(
+    a_name: []const u8,
+    a_is_tree: bool,
+    b_name: []const u8,
+    b_is_tree: bool,
+) std.math.Order {
+    const min_len = @min(a_name.len, b_name.len);
+    const cmp = std.mem.order(u8, a_name[0..min_len], b_name[0..min_len]);
+    if (cmp != .eq) return cmp;
+    if (a_name.len == b_name.len) {
+        if (a_is_tree == b_is_tree) return .eq;
+        return if (a_is_tree) .gt else .lt;
+    }
+    if (a_name.len < b_name.len) {
+        if (!a_is_tree) return .lt;
+        return std.math.order(@as(u8, '/'), b_name[min_len]);
+    }
+    if (!b_is_tree) return .gt;
+    return std.math.order(a_name[min_len], @as(u8, '/'));
+}
+
+fn nextTreeEntry(data: []const u8, pos: *usize) !?RawTreeEntry {
+    if (pos.* >= data.len) return null;
+    const rest = data[pos.*..];
+    const space = std.mem.findScalar(u8, rest, ' ') orelse return error.InvalidTree;
+    const zero = std.mem.findScalar(u8, rest, 0) orelse return error.InvalidTree;
+    if (zero <= space or rest.len - zero - 1 < 20) return error.InvalidTree;
+    const mode = std.fmt.parseInt(u32, rest[0..space], 8) catch return error.InvalidTree;
+    const name = rest[space + 1 .. zero];
+    if (std.mem.findScalar(u8, name, '/') != null or !worktree.validPath(name)) {
+        return error.UnsafeTreePath;
+    }
+    const is_tree = switch (mode) {
+        0o40000 => true,
+        0o100644, 0o100755, 0o120000 => false,
+        else => return error.UnsupportedTreeMode,
+    };
+    const oid: objects.Oid = rest[zero + 1 ..][0..20].*;
+    pos.* += zero + 21;
+    return .{
+        .mode = mode,
+        .name = name,
+        .oid = oid,
+        .is_tree = is_tree,
+    };
+}
+
+fn loadTreeBytes(repo: Repo, oid: objects.Oid) ![]u8 {
+    const obj = try repo.object(oid);
+    errdefer repo.allocator.free(obj.data);
+    if (obj.kind != .tree) return error.InvalidTree;
+    return obj.data;
+}
+
+fn formatChildPath(buf: []u8, prefix: []const u8, name: []const u8) ![]const u8 {
+    return std.mem.print(buf, "{s}{s}{s}", .{
+        prefix,
+        if (prefix.len == 0) "" else "/",
+        name,
+    }) catch return error.UnsafeTreePath;
+}
+
+fn pushTreeFrame(
+    allocator: std.mem.Allocator,
+    stack: *std.ArrayList(TreeDiffFrame),
+    prefix: []const u8,
+    old_tree: ?objects.Oid,
+    new_tree: ?objects.Oid,
+    depth: usize,
+) !void {
+    const copy = try allocator.dupe(u8, prefix);
+    errdefer allocator.free(copy);
+    try stack.append(allocator, .{
+        .prefix = copy,
+        .old_tree = old_tree,
+        .new_tree = new_tree,
+        .depth = depth,
+    });
+}
+
+fn appendTreeChange(
+    allocator: std.mem.Allocator,
+    changes: *std.ArrayList(TreeChange),
+    path: []const u8,
+    old_mode: ?u32,
+    new_mode: ?u32,
+    old_oid: objects.Oid,
+    new_oid: objects.Oid,
+) !void {
+    const copy = try allocator.dupe(u8, path);
+    errdefer allocator.free(copy);
+    try changes.append(allocator, .{
+        .path = copy,
+        .old_mode = old_mode,
+        .new_mode = new_mode,
+        .old_oid = old_oid,
+        .new_oid = new_oid,
+    });
+}
+
+fn treeChangeLess(_: void, a: TreeChange, b: TreeChange) bool {
+    return std.mem.order(u8, a.path, b.path) == .lt;
+}
+
+fn resolveCommitTreeOid(repo: Repo, rev_oid: objects.Oid) !objects.Oid {
+    const peeled = try graph.peelObject(repo, rev_oid);
+    defer repo.allocator.free(peeled.object.data);
+    var header: graph.CommitHeader = undefined;
+    try graph.parseCommitHeader(peeled.object.data, &header);
+    return header.tree;
+}
+
+/// Releases changes returned by `diffTreeObjects`.
+pub fn freeTreeChanges(allocator: std.mem.Allocator, changes: []TreeChange) void {
+    for (changes) |ch| allocator.free(ch.path);
+    allocator.free(changes);
+}
+
+fn diffTreeObjectsImpl(
+    repo: Repo,
+    old_tree_oid: ?objects.Oid,
+    new_tree_oid: ?objects.Oid,
+    pathspecs: *const Pathspecs,
+    changes_out: ?*std.ArrayList(TreeChange),
+) !bool {
+    if (old_tree_oid == null and new_tree_oid == null) return false;
+    if (old_tree_oid) |old_oid| {
+        if (new_tree_oid) |new_oid| {
+            if (std.mem.eql(u8, &old_oid, &new_oid)) return false;
+        }
+    }
+
+    var stack: std.ArrayList(TreeDiffFrame) = .empty;
+    defer {
+        for (stack.items) |item| repo.allocator.free(item.prefix);
+        stack.deinit(repo.allocator);
+    }
+    try pushTreeFrame(repo.allocator, &stack, "", old_tree_oid, new_tree_oid, 0);
+
+    var visited_entries: usize = 0;
+    var path_buf: [max_path_len]u8 = undefined;
+
+    while (stack.pop()) |frame| {
+        defer repo.allocator.free(frame.prefix);
+
+        if (frame.old_tree) |old_oid| {
+            if (frame.new_tree) |new_oid| {
+                if (std.mem.eql(u8, &old_oid, &new_oid)) continue;
+            }
+        }
+
+        const old_data: ?[]u8 = if (frame.old_tree) |oid| try loadTreeBytes(repo, oid) else null;
+        defer if (old_data) |bytes| repo.allocator.free(bytes);
+
+        const new_data: ?[]u8 = if (frame.new_tree) |oid| try loadTreeBytes(repo, oid) else null;
+        defer if (new_data) |bytes| repo.allocator.free(bytes);
+
+        const old_bytes: []const u8 = old_data orelse &.{};
+        const new_bytes: []const u8 = new_data orelse &.{};
+        var old_pos: usize = 0;
+        var new_pos: usize = 0;
+        var old_cur = try nextTreeEntry(old_bytes, &old_pos);
+        var new_cur = try nextTreeEntry(new_bytes, &new_pos);
+
+        while (old_cur != null or new_cur != null) {
+            if (visited_entries >= worktree.max_entries) return error.TooManyFiles;
+            visited_entries += 1;
+
+            const Side = enum { both, old_only, new_only };
+            const side: Side = if (old_cur) |oe| blk: {
+                if (new_cur) |ne| {
+                    break :blk switch (compareGitTreeEntries(oe.name, oe.is_tree, ne.name, ne.is_tree)) {
+                        .eq => .both,
+                        .lt => .old_only,
+                        .gt => .new_only,
+                    };
+                }
+                break :blk .old_only;
+            } else .new_only;
+
+            switch (side) {
+                .both => {
+                    const oe = old_cur orelse return error.InvalidTree;
+                    const ne = new_cur orelse return error.InvalidTree;
+                    if (oe.is_tree) {
+                        if (!std.mem.eql(u8, &oe.oid, &ne.oid)) {
+                            const child_path = try formatChildPath(&path_buf, frame.prefix, oe.name);
+                            if (pathspecs.mayMatchPrefix(child_path)) {
+                                if (frame.depth >= max_tree_depth) return error.PathTooDeep;
+                                try pushTreeFrame(repo.allocator, &stack, child_path, oe.oid, ne.oid, frame.depth + 1);
+                            }
+                        }
+                    } else if (oe.mode != ne.mode or !std.mem.eql(u8, &oe.oid, &ne.oid)) {
+                        const child_path = try formatChildPath(&path_buf, frame.prefix, oe.name);
+                        if (try pathspecs.matches(child_path)) {
+                            if (changes_out) |out| {
+                                try appendTreeChange(repo.allocator, out, child_path, oe.mode, ne.mode, oe.oid, ne.oid);
+                            } else {
+                                return true;
+                            }
+                        }
+                    }
+                    old_cur = try nextTreeEntry(old_bytes, &old_pos);
+                    new_cur = try nextTreeEntry(new_bytes, &new_pos);
+                },
+                .old_only => {
+                    const oe = old_cur orelse return error.InvalidTree;
+                    const child_path = try formatChildPath(&path_buf, frame.prefix, oe.name);
+                    if (oe.is_tree) {
+                        if (pathspecs.mayMatchPrefix(child_path)) {
+                            if (frame.depth >= max_tree_depth) return error.PathTooDeep;
+                            try pushTreeFrame(repo.allocator, &stack, child_path, oe.oid, null, frame.depth + 1);
+                        }
+                    } else if (try pathspecs.matches(child_path)) {
+                        if (changes_out) |out| {
+                            try appendTreeChange(repo.allocator, out, child_path, oe.mode, null, oe.oid, zero_oid);
+                        } else {
+                            return true;
+                        }
+                    }
+                    old_cur = try nextTreeEntry(old_bytes, &old_pos);
+                },
+                .new_only => {
+                    const ne = new_cur orelse return error.InvalidTree;
+                    const child_path = try formatChildPath(&path_buf, frame.prefix, ne.name);
+                    if (ne.is_tree) {
+                        if (pathspecs.mayMatchPrefix(child_path)) {
+                            if (frame.depth >= max_tree_depth) return error.PathTooDeep;
+                            try pushTreeFrame(repo.allocator, &stack, child_path, null, ne.oid, frame.depth + 1);
+                        }
+                    } else if (try pathspecs.matches(child_path)) {
+                        if (changes_out) |out| {
+                            try appendTreeChange(repo.allocator, out, child_path, null, ne.mode, zero_oid, ne.oid);
+                        } else {
+                            return true;
+                        }
+                    }
+                    new_cur = try nextTreeEntry(new_bytes, &new_pos);
+                },
+            }
+        }
+    }
+
+    return if (changes_out) |out| out.items.len > 0 else false;
+}
+
+/// Diffs two Git tree objects iteratively with subtree-OID pruning and pathspec filtering.
+/// Returns changes sorted by path ascending. Caller releases the result via `freeTreeChanges`.
+pub fn diffTreeObjects(
+    repo: Repo,
+    old_tree_oid: ?objects.Oid,
+    new_tree_oid: ?objects.Oid,
+    pathspecs: *const Pathspecs,
+) ![]TreeChange {
+    var changes: std.ArrayList(TreeChange) = .empty;
+    errdefer {
+        for (changes.items) |ch| repo.allocator.free(ch.path);
+        changes.deinit(repo.allocator);
+    }
+    _ = try diffTreeObjectsImpl(repo, old_tree_oid, new_tree_oid, pathspecs, &changes);
+    std.mem.sort(TreeChange, changes.items, {}, treeChangeLess);
+    return changes.toOwnedSlice(repo.allocator);
+}
 
 fn collectTreeChanges(
     allocator: std.mem.Allocator,
@@ -1181,13 +1495,11 @@ pub fn runDiff(
         const left_oid = try graph.resolveRev(repo, left_spec);
         const right_oid = try graph.resolveRev(repo, right_spec);
         const lca = try graph.mergeBase(repo, left_oid, right_oid) orelse return error.UnknownRef;
-        const left_tree = try worktree.tree(repo, lca);
-        defer worktree.free(repo, left_tree);
-        const right_tree = try worktree.tree(repo, right_oid);
-        defer worktree.free(repo, right_tree);
+        const left_tree_oid = try resolveCommitTreeOid(repo, lca);
+        const right_tree_oid = try resolveCommitTreeOid(repo, right_oid);
 
-        const changes = try collectTreeChanges(repo.allocator, left_tree, right_tree, pathspecs);
-        defer repo.allocator.free(changes);
+        const changes = try diffTreeObjects(repo, left_tree_oid, right_tree_oid, pathspecs);
+        defer freeTreeChanges(repo.allocator, changes);
         return emitTreeChanges(repo, changes, opts, writer);
     }
 
@@ -1196,13 +1508,11 @@ pub fn runDiff(
         const right_spec = if (dots + 2 >= rev.len) "HEAD" else rev[dots + 2 ..];
         const left_oid = try graph.resolveRev(repo, left_spec);
         const right_oid = try graph.resolveRev(repo, right_spec);
-        const left_tree = try worktree.tree(repo, left_oid);
-        defer worktree.free(repo, left_tree);
-        const right_tree = try worktree.tree(repo, right_oid);
-        defer worktree.free(repo, right_tree);
+        const left_tree_oid = try resolveCommitTreeOid(repo, left_oid);
+        const right_tree_oid = try resolveCommitTreeOid(repo, right_oid);
 
-        const changes = try collectTreeChanges(repo.allocator, left_tree, right_tree, pathspecs);
-        defer repo.allocator.free(changes);
+        const changes = try diffTreeObjects(repo, left_tree_oid, right_tree_oid, pathspecs);
+        defer freeTreeChanges(repo.allocator, changes);
         return emitTreeChanges(repo, changes, opts, writer);
     }
 
@@ -1511,16 +1821,13 @@ pub fn runShow(
 
     if (!opts.stat and !opts.patch) return;
 
-    const commit_tree = try worktree.tree(repo, peeled.oid);
-    defer worktree.free(repo, commit_tree);
-    const parent_tree = if (commit.parent_count > 0)
-        try worktree.tree(repo, commit.parents[0])
+    const parent_tree_oid: ?objects.Oid = if (commit.parent_count > 0)
+        try resolveCommitTreeOid(repo, commit.parents[0])
     else
-        try repo.allocator.alloc(worktree.Entry, 0);
-    defer worktree.free(repo, parent_tree);
+        null;
 
-    const changes = try collectTreeChanges(repo.allocator, parent_tree, commit_tree, pathspecs);
-    defer repo.allocator.free(changes);
+    const changes = try diffTreeObjects(repo, parent_tree_oid, commit.tree, pathspecs);
+    defer freeTreeChanges(repo.allocator, changes);
 
     if (opts.stat) {
         const sep = if (opts.pretty_tformat_short_iso and opts.patch) "---\n" else "\n";
@@ -1822,51 +2129,12 @@ pub fn commitTouchesPathspecs(repo: Repo, commit_oid: objects.Oid, pathspecs: *c
     var header: graph.CommitHeader = undefined;
     try graph.parseCommitHeader(peeled.object.data, &header);
 
-    const commit_tree = try worktree.tree(repo, peeled.oid);
-    defer worktree.free(repo, commit_tree);
+    const parent_tree_oid: ?objects.Oid = if (header.parent_count > 0)
+        try resolveCommitTreeOid(repo, header.parents[0])
+    else
+        null;
 
-    if (header.parent_count == 0) {
-        for (commit_tree) |entry| {
-            if (try pathspecs.matches(entry.path)) return true;
-        }
-        return false;
-    }
-
-    const parent_tree = try worktree.tree(repo, header.parents[0]);
-    defer worktree.free(repo, parent_tree);
-
-    var i: usize = 0;
-    var j: usize = 0;
-    while (i < parent_tree.len or j < commit_tree.len) {
-        if (i < parent_tree.len and j < commit_tree.len) {
-            switch (std.mem.order(u8, parent_tree[i].path, commit_tree[j].path)) {
-                .eq => {
-                    const o = parent_tree[i];
-                    const n = commit_tree[j];
-                    if ((o.mode != n.mode or !std.mem.eql(u8, &o.oid, &n.oid)) and try pathspecs.matches(o.path)) {
-                        return true;
-                    }
-                    i += 1;
-                    j += 1;
-                },
-                .lt => {
-                    if (try pathspecs.matches(parent_tree[i].path)) return true;
-                    i += 1;
-                },
-                .gt => {
-                    if (try pathspecs.matches(commit_tree[j].path)) return true;
-                    j += 1;
-                },
-            }
-        } else if (i < parent_tree.len) {
-            if (try pathspecs.matches(parent_tree[i].path)) return true;
-            i += 1;
-        } else {
-            if (try pathspecs.matches(commit_tree[j].path)) return true;
-            j += 1;
-        }
-    }
-    return false;
+    return diffTreeObjectsImpl(repo, parent_tree_oid, header.tree, pathspecs, null);
 }
 
 pub const LogDiffMode = enum {
@@ -1898,16 +2166,13 @@ pub fn writeCommitDiff(
     var header: graph.CommitHeader = undefined;
     try graph.parseCommitHeader(peeled.object.data, &header);
 
-    const commit_tree = try worktree.tree(repo, peeled.oid);
-    defer worktree.free(repo, commit_tree);
-    const parent_tree = if (header.parent_count > 0)
-        try worktree.tree(repo, header.parents[0])
+    const parent_tree_oid: ?objects.Oid = if (header.parent_count > 0)
+        try resolveCommitTreeOid(repo, header.parents[0])
     else
-        try repo.allocator.alloc(worktree.Entry, 0);
-    defer worktree.free(repo, parent_tree);
+        null;
 
-    const changes = try collectTreeChanges(repo.allocator, parent_tree, commit_tree, pathspecs);
-    defer repo.allocator.free(changes);
+    const changes = try diffTreeObjects(repo, parent_tree_oid, header.tree, pathspecs);
+    defer freeTreeChanges(repo.allocator, changes);
     if (changes.len == 0) return;
 
     _ = try emitTreeChanges(repo, changes, .{
@@ -2221,4 +2486,46 @@ test "diffLines trims common prefix/suffix and handles Wyhash Myers core" {
             out.written(),
         );
     }
+}
+
+test "compareGitTreeEntries follows Git tree sort order with virtual trailing slash" {
+    _ = &diffTreeObjects;
+    _ = &freeTreeChanges;
+
+    // File "foo" < file "foo-bar" < dir "foo/" < file "foo0" < file "foo_bar"
+    try std.testing.expectEqual(std.math.Order.lt, compareGitTreeEntries("foo", false, "foo-bar", false));
+    try std.testing.expectEqual(std.math.Order.lt, compareGitTreeEntries("foo-bar", false, "foo", true));
+    try std.testing.expectEqual(std.math.Order.gt, compareGitTreeEntries("foo", true, "foo-bar", false));
+    try std.testing.expectEqual(std.math.Order.lt, compareGitTreeEntries("foo", true, "foo0", false));
+    try std.testing.expectEqual(std.math.Order.lt, compareGitTreeEntries("foo", true, "foo_bar", false));
+    try std.testing.expectEqual(std.math.Order.lt, compareGitTreeEntries("foo", false, "foo", true));
+    try std.testing.expectEqual(std.math.Order.gt, compareGitTreeEntries("foo", true, "foo", false));
+    try std.testing.expectEqual(std.math.Order.eq, compareGitTreeEntries("foo", true, "foo", true));
+    try std.testing.expectEqual(std.math.Order.eq, compareGitTreeEntries("foo", false, "foo", false));
+}
+
+test "Pathspecs.mayMatchPrefix prunes unrelated subtrees soundly" {
+    const pos = try Pathspecs.parse(&.{ "drivers/net/ethernet", ":(exclude)drivers/net/ethernet/vendor" });
+    try std.testing.expect(pos.mayMatchPrefix(""));
+    try std.testing.expect(pos.mayMatchPrefix("drivers"));
+    try std.testing.expect(pos.mayMatchPrefix("drivers/net"));
+    try std.testing.expect(pos.mayMatchPrefix("drivers/net/ethernet"));
+    try std.testing.expect(pos.mayMatchPrefix("drivers/net/ethernet/intel"));
+    try std.testing.expect(!pos.mayMatchPrefix("drivers/net/ethernet/vendor"));
+    try std.testing.expect(!pos.mayMatchPrefix("drivers/net/ethernet/vendor/sub"));
+    try std.testing.expect(!pos.mayMatchPrefix("drivers/gpu"));
+    try std.testing.expect(!pos.mayMatchPrefix("arch"));
+    try std.testing.expect(!pos.mayMatchPrefix("drivers2"));
+
+    const icase = try Pathspecs.parse(&.{":(icase)SRC/MAIN.ZIG"});
+    try std.testing.expect(icase.mayMatchPrefix("src"));
+    try std.testing.expect(!icase.mayMatchPrefix("lib"));
+
+    const glob = try Pathspecs.parse(&.{"*.zig"});
+    try std.testing.expect(glob.mayMatchPrefix("any/dir"));
+
+    const neg_only = try Pathspecs.parse(&.{":!secret"});
+    try std.testing.expect(neg_only.mayMatchPrefix("src"));
+    try std.testing.expect(!neg_only.mayMatchPrefix("secret"));
+    try std.testing.expect(!neg_only.mayMatchPrefix("secret/nested"));
 }

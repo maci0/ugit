@@ -108,10 +108,12 @@ safe against a hostile process concurrently rewriting the same repository.
 | Pathspecs | 256 pathspecs, 4096 bytes per pathspec |
 | Diff lines / Myers edit distance | 200,000 lines, 1024 edit distance (fallback to delete-all/insert-all) |
 | Inflated object | 16 MiB |
-| Pack / metadata file | 64 MiB |
+| Local pack / index file (streamed) | 16 GiB, 32,000,000 objects (seeked `.idx` above 2 MiB) |
+| Network transfer pack / metadata file | 64 MiB, 1,000,000 objects |
 | Ref advertisement | 8 MiB |
-| Pack objects | 1,000,000 |
-| Refs / paths / commits | 100,000 each |
+| Refs | 100,000 |
+| Worktree / index paths | 500,000 |
+| Commits | 4,000,000 |
 | Delta depth | 64 |
 | Aggregate inflated delta chain | 64 MiB |
 | Commit parents | 64 |
