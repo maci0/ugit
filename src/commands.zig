@@ -48,6 +48,29 @@ fn compareDirPrefixToEntry(dir_path: []const u8, entry: worktree.Entry) std.math
     return if (entry.path.len == dir_path.len + 1) .eq else .lt;
 }
 
+fn compareDirEndToEntry(dir_path: []const u8, entry: worktree.Entry) std.math.Order {
+    const min_len = @min(dir_path.len, entry.path.len);
+    const prefix_ord = std.mem.order(u8, dir_path[0..min_len], entry.path[0..min_len]);
+    if (prefix_ord != .eq) return prefix_ord;
+    if (entry.path.len <= dir_path.len) return .gt;
+    const next_byte = entry.path[dir_path.len];
+    if ('0' < next_byte) return .lt;
+    if ('0' > next_byte) return .gt;
+    return if (entry.path.len == dir_path.len + 1) .eq else .lt;
+}
+
+fn dirEntrySlice(entries: []const worktree.Entry, dir_path: []const u8) []const worktree.Entry {
+    const start = std.sort.lowerBound(worktree.Entry, entries, dir_path, compareDirPrefixToEntry);
+    if (start >= entries.len) return entries[entries.len..entries.len];
+    const first = entries[start].path;
+    if (first.len <= dir_path.len or !std.mem.startsWith(u8, first, dir_path) or first[dir_path.len] != '/') {
+        return entries[start..start];
+    }
+    const rest = entries[start..];
+    const len = std.sort.lowerBound(worktree.Entry, rest, dir_path, compareDirEndToEntry);
+    return rest[0..len];
+}
+
 fn isTracked(entries: []const worktree.Entry, path: []const u8) bool {
     const idx = std.sort.lowerBound(worktree.Entry, entries, path, comparePathToEntry);
     return idx < entries.len and std.mem.eql(u8, entries[idx].path, path);
@@ -185,54 +208,74 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                 defer if (current) |name| allocator.free(name);
                 try branchStatus(repo, current, head_oid, output);
             }
-            var head_iter = try worktree.TreeIter.init(repo, head_oid);
-            defer head_iter.deinit();
-            var head_cur = try head_iter.next();
+            var head_header: graph.CommitHeader = undefined;
+            _ = try graph.peelCommitHeader(repo, head_oid, &head_header);
+            const head_tree_oid = head_header.tree;
+            const head_matches_index = if (idx.root_tree_oid) |root_oid|
+                std.mem.eql(u8, &root_oid, &head_tree_oid)
+            else
+                false;
             var dir_cache = worktree.DirCache.init(repo);
             defer dir_cache.deinit();
-            var ei: usize = 0;
-            while (ei < entries.len or head_cur != null) {
-                const cmp: std.math.Order = if (head_cur) |he|
-                    (if (ei == entries.len) .gt else std.mem.order(u8, entries[ei].path, he.path))
-                else
-                    .lt;
-
-                switch (cmp) {
-                    .lt => {
-                        const entry = entries[ei];
-                        ei += 1;
-                        if (pathspecs.len > 0 and !try pathspecs.matches(entry.path)) continue;
-                        const inspected = try worktree.inspectEntry(repo, &dir_cache, entry, idx.mtime_ns);
-                        const marker = worktreeMarker(entry, inspected);
-                        try output.print("A{c} ", .{marker});
+            if (head_matches_index) {
+                for (entries) |entry| {
+                    if (pathspecs.len > 0 and !try pathspecs.matches(entry.path)) continue;
+                    const inspected = try worktree.inspectEntry(repo, &dir_cache, entry, idx.mtime_ns);
+                    const marker = worktreeMarker(entry, inspected);
+                    if (marker != ' ') {
+                        try output.print(" {c} ", .{marker});
                         try writePath(output, entry.path, invocation.quote_path);
                         try output.writeByte('\n');
-                    },
-                    .gt => {
-                        const head_entry = head_cur orelse break;
-                        if (pathspecs.len == 0 or try pathspecs.matches(head_entry.path)) {
-                            try output.writeAll("D  ");
-                            try writePath(output, head_entry.path, invocation.quote_path);
-                            try output.writeByte('\n');
-                        }
-                        head_cur = try head_iter.next();
-                    },
-                    .eq => {
-                        const entry = entries[ei];
-                        const head_entry = head_cur orelse break;
-                        ei += 1;
-                        if (pathspecs.len == 0 or try pathspecs.matches(entry.path)) {
-                            const stage_marker: u8 = if (std.mem.eql(u8, &entry.oid, &head_entry.oid) and entry.mode == head_entry.mode) ' ' else 'M';
+                    }
+                }
+            } else {
+                var head_iter = try worktree.TreeIter.initTree(repo, head_tree_oid);
+                defer head_iter.deinit();
+                var head_cur = try head_iter.next();
+                var ei: usize = 0;
+                while (ei < entries.len or head_cur != null) {
+                    const cmp: std.math.Order = if (head_cur) |he|
+                        (if (ei == entries.len) .gt else std.mem.order(u8, entries[ei].path, he.path))
+                    else
+                        .lt;
+
+                    switch (cmp) {
+                        .lt => {
+                            const entry = entries[ei];
+                            ei += 1;
+                            if (pathspecs.len > 0 and !try pathspecs.matches(entry.path)) continue;
                             const inspected = try worktree.inspectEntry(repo, &dir_cache, entry, idx.mtime_ns);
                             const marker = worktreeMarker(entry, inspected);
-                            if (marker != ' ' or stage_marker != ' ') {
-                                try output.print("{c}{c} ", .{ stage_marker, marker });
-                                try writePath(output, entry.path, invocation.quote_path);
+                            try output.print("A{c} ", .{marker});
+                            try writePath(output, entry.path, invocation.quote_path);
+                            try output.writeByte('\n');
+                        },
+                        .gt => {
+                            const head_entry = head_cur orelse break;
+                            if (pathspecs.len == 0 or try pathspecs.matches(head_entry.path)) {
+                                try output.writeAll("D  ");
+                                try writePath(output, head_entry.path, invocation.quote_path);
                                 try output.writeByte('\n');
                             }
-                        }
-                        head_cur = try head_iter.next();
-                    },
+                            head_cur = try head_iter.next();
+                        },
+                        .eq => {
+                            const entry = entries[ei];
+                            const head_entry = head_cur orelse break;
+                            ei += 1;
+                            if (pathspecs.len == 0 or try pathspecs.matches(entry.path)) {
+                                const stage_marker: u8 = if (std.mem.eql(u8, &entry.oid, &head_entry.oid) and entry.mode == head_entry.mode) ' ' else 'M';
+                                const inspected = try worktree.inspectEntry(repo, &dir_cache, entry, idx.mtime_ns);
+                                const marker = worktreeMarker(entry, inspected);
+                                if (marker != ' ' or stage_marker != ' ') {
+                                    try output.print("{c}{c} ", .{ stage_marker, marker });
+                                    try writePath(output, entry.path, invocation.quote_path);
+                                    try output.writeByte('\n');
+                                }
+                            }
+                            head_cur = try head_iter.next();
+                        },
+                    }
                 }
             }
             var matcher = try ignore.Matcher.init(repo);
@@ -250,6 +293,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
             var walker = try repo.dir.walk(allocator);
             defer Repo.finishWalk(&walker, io);
             var visited: usize = 0;
+            var cached_dir_buf: [4096]u8 = @splat(0);
+            var cached_dir_len: usize = 0;
+            var cached_slice: []const worktree.Entry = entries;
             while (try walker.next(io)) |entry| {
                 visited += 1;
                 if (visited > worktree.max_entries) return error.TooManyFiles;
@@ -257,7 +303,21 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                     if (entry.kind == .directory) walker.leave(io);
                     continue;
                 }
-                if (isTracked(entries, entry.path)) continue;
+                const dir_prefix = if (std.mem.findScalarLast(u8, entry.path, '/')) |slash| entry.path[0..slash] else "";
+                if (dir_prefix.len != cached_dir_len or !std.mem.eql(u8, dir_prefix, cached_dir_buf[0..cached_dir_len])) {
+                    if (dir_prefix.len == 0) {
+                        cached_dir_len = 0;
+                        cached_slice = entries;
+                    } else if (dir_prefix.len <= cached_dir_buf.len) {
+                        @memcpy(cached_dir_buf[0..dir_prefix.len], dir_prefix);
+                        cached_dir_len = dir_prefix.len;
+                        cached_slice = dirEntrySlice(entries, dir_prefix);
+                    } else {
+                        cached_dir_len = 0;
+                        cached_slice = entries;
+                    }
+                }
+                if (cached_slice.len > 0 and isTracked(cached_slice, entry.path)) continue;
                 if (try matcher.isIgnored(entry.path, entry.kind == .directory)) {
                     if (show_ignored and (pathspecs.len == 0 or try pathspecs.matches(entry.path))) {
                         try ignored_paths.ensureUnusedCapacity(allocator, 1);
@@ -268,7 +328,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                     continue;
                 }
                 if (entry.kind == .directory) {
-                    if (!hasTrackedDescendant(entries, entry.path)) {
+                    if (cached_slice.len == 0 or !hasTrackedDescendant(cached_slice, entry.path)) {
                         const collapse_dir = pathspecs.len == 0 or try pathspecs.matches(entry.path);
                         if (collapse_dir) {
                             if (try hasUntrackedFile(repo, &matcher, &pathspecs, entry.path)) {

@@ -34,6 +34,7 @@ pub const BorrowedIndex = struct {
     entries: []Entry,
     backing: []u8,
     mtime_ns: i96,
+    root_tree_oid: ?objects.Oid = null,
 
     pub fn deinit(self: BorrowedIndex, allocator: std.mem.Allocator) void {
         allocator.free(self.entries);
@@ -310,11 +311,13 @@ pub fn indexBorrowed(repo: Repo) !BorrowedIndex {
 
     const body_end = backing.len - 20;
     var offset: usize = 12;
+    var has_conflict_stage = false;
     for (0..count) |_| {
         if (offset > body_end or body_end - offset < 63) return error.InvalidIndex;
         const header = backing[offset..][0..62];
         const flags = std.mem.readInt(u16, header[60..62], .big);
         const stage: u2 = @truncate((flags >> 12) & 3);
+        if (stage != 0) has_conflict_stage = true;
         const extra: usize = if ((flags & 0x4000) != 0) 2 else 0;
         const name_start = offset + 62 + extra;
         if (name_start >= body_end) return error.InvalidIndex;
@@ -362,11 +365,42 @@ pub fn indexBorrowed(repo: Repo) !BorrowedIndex {
         offset += (entry_size + 7) & ~@as(usize, 7);
     }
     if (offset > body_end) return error.InvalidIndex;
+    var root_tree_oid: ?objects.Oid = null;
+    if (!has_conflict_stage) {
+        const max_index_extensions: usize = 64;
+        var ext_count: usize = 0;
+        while (ext_count < max_index_extensions and body_end - offset >= 8) : (ext_count += 1) {
+            const ext_sig = backing[offset..][0..4];
+            const ext_len = std.math.cast(usize, std.mem.readInt(u32, backing[offset + 4 ..][0..4], .big)) orelse break;
+            const data_start = offset + 8;
+            if (ext_len > body_end - data_start) break;
+            if (std.mem.eql(u8, ext_sig, "TREE")) {
+                root_tree_oid = parseRootCacheTree(backing[data_start..][0..ext_len], entries.items.len);
+                break;
+            }
+            offset = data_start + ext_len;
+        }
+    }
     return .{
         .entries = try entries.toOwnedSlice(repo.allocator),
         .backing = backing,
         .mtime_ns = stat.mtime.nanoseconds,
+        .root_tree_oid = root_tree_oid,
     };
+}
+
+fn parseRootCacheTree(ext_data: []const u8, expected_entries: usize) ?objects.Oid {
+    if (ext_data.len < 2 or ext_data[0] != 0) return null;
+    const nl = std.mem.findScalarPos(u8, ext_data, 1, '\n') orelse return null;
+    const header = ext_data[1..nl];
+    const space = std.mem.findScalar(u8, header, ' ') orelse return null;
+    const count = std.fmt.parseInt(i64, header[0..space], 10) catch return null;
+    if (count < 0) return null;
+    const count_usize = std.math.cast(usize, count) orelse return null;
+    if (count_usize != expected_entries) return null;
+    _ = std.fmt.parseInt(usize, header[space + 1 ..], 10) catch return null;
+    if (ext_data.len - nl - 1 < 20) return null;
+    return ext_data[nl + 1 ..][0..20].*;
 }
 
 fn writeIndexPath(out: *std.Io.Writer, path: []const u8, quote_path: bool) !void {
@@ -1081,6 +1115,33 @@ test "stat cache honors racy-git boundary and metadata match" {
     try std.testing.expect(!statMatchesEntry(stat, entry, 0o100755, 101 * std.time.ns_per_s));
     // No index mtime -> cache miss
     try std.testing.expect(!statMatchesEntry(stat, entry, 0o100644, null));
+}
+
+test "parseRootCacheTree accepts valid root TREE and rejects invalidated entries" {
+    const expected_oid: objects.Oid = .{
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x20,
+        0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0,
+    };
+    var valid_buf: [64]u8 = undefined;
+    valid_buf[0] = 0;
+    const header = try std.mem.print(valid_buf[1..], "42 3\n", .{});
+    const oid_start = 1 + header.len;
+    @memcpy(valid_buf[oid_start..][0..20], &expected_oid);
+    const valid_data = valid_buf[0 .. oid_start + 20];
+
+    if (parseRootCacheTree(valid_data, 42)) |parsed| {
+        try std.testing.expectEqualSlices(u8, &expected_oid, &parsed);
+    } else {
+        return error.TestExpectedEqual;
+    }
+    // Entry count mismatch -> null
+    try std.testing.expect(parseRootCacheTree(valid_data, 41) == null);
+    // Truncated OID -> null
+    try std.testing.expect(parseRootCacheTree(valid_data[0 .. valid_data.len - 1], 42) == null);
+    // Invalidated cache-tree (-1) -> null
+    try std.testing.expect(parseRootCacheTree("\x00-1 3\n", 42) == null);
+    // Non-root path component -> null
+    try std.testing.expect(parseRootCacheTree("sub\x0042 0\n01234567890123456789", 42) == null);
 }
 
 pub fn fileMode(repo: Repo, path: []const u8) !?u32 {
