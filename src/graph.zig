@@ -481,12 +481,15 @@ fn heapPush(
 ) !void {
     try heap.append(allocator, index);
     var i = heap.items.len - 1;
+    const item_node = nodes[index];
     while (i > 0) {
         const parent = (i - 1) / 2;
-        if (!nodeHigher(NodeType, order_by_gen, nodes[heap.items[i]], nodes[heap.items[parent]])) break;
-        std.mem.swap(u32, &heap.items[parent], &heap.items[i]);
+        const parent_idx = heap.items[parent];
+        if (!nodeHigher(NodeType, order_by_gen, item_node, nodes[parent_idx])) break;
+        heap.items[i] = parent_idx;
         i = parent;
     }
+    heap.items[i] = index;
 }
 
 fn heapPop(
@@ -498,22 +501,75 @@ fn heapPop(
     if (heap.items.len == 0) return null;
     const top = heap.items[0];
     const last = heap.pop() orelse return top;
-    if (heap.items.len == 0) return top;
-    heap.items[0] = last;
+    const len = heap.items.len;
+    if (len == 0) return top;
+    const last_node = nodes[last];
     var i: usize = 0;
-    while (i * 2 + 1 < heap.items.len) {
+    while (i * 2 + 1 < len) {
         const left = i * 2 + 1;
         const right = left + 1;
         var largest = left;
-        if (right < heap.items.len and nodeHigher(NodeType, order_by_gen, nodes[heap.items[right]], nodes[heap.items[left]])) {
-            largest = right;
+        var largest_idx = heap.items[left];
+        var largest_node = nodes[largest_idx];
+        if (right < len) {
+            const right_idx = heap.items[right];
+            const right_node = nodes[right_idx];
+            if (nodeHigher(NodeType, order_by_gen, right_node, largest_node)) {
+                largest = right;
+                largest_idx = right_idx;
+                largest_node = right_node;
+            }
         }
-        if (!nodeHigher(NodeType, order_by_gen, nodes[heap.items[largest]], nodes[heap.items[i]])) break;
-        std.mem.swap(u32, &heap.items[i], &heap.items[largest]);
+        if (!nodeHigher(NodeType, order_by_gen, largest_node, last_node)) break;
+        heap.items[i] = largest_idx;
         i = largest;
     }
+    heap.items[i] = last;
     return top;
 }
+
+const CommitIndexMap = struct {
+    const page_shift: u6 = 12;
+    const page_size: usize = 1 << page_shift;
+    const page_mask: usize = page_size - 1;
+    const empty_val: u32 = std.math.maxInt(u32);
+
+    pages: []?*[page_size]u32,
+
+    fn init(allocator: std.mem.Allocator, total_commits: usize) !CommitIndexMap {
+        const num_pages = (total_commits + page_size - 1) / page_size;
+        const pages = try allocator.alloc(?*[page_size]u32, @max(num_pages, 1));
+        @memset(pages, null);
+        return .{ .pages = pages };
+    }
+
+    fn deinit(self: *CommitIndexMap, allocator: std.mem.Allocator) void {
+        for (self.pages) |maybe_page| {
+            if (maybe_page) |page| allocator.destroy(page);
+        }
+        allocator.free(self.pages);
+    }
+
+    inline fn get(self: *const CommitIndexMap, cg_idx: u32) ?u32 {
+        const p_idx: usize = @as(usize, cg_idx) >> page_shift;
+        if (p_idx >= self.pages.len) return null;
+        const page = self.pages[p_idx] orelse return null;
+        const val = page[@as(usize, cg_idx) & page_mask];
+        return if (val == empty_val) null else val;
+    }
+
+    fn put(self: *CommitIndexMap, allocator: std.mem.Allocator, cg_idx: u32, node_idx: u32) !void {
+        const p_idx: usize = @as(usize, cg_idx) >> page_shift;
+        if (p_idx >= self.pages.len) return error.InvalidCommitGraph;
+        const page = self.pages[p_idx] orelse blk: {
+            const fresh = try allocator.create([page_size]u32);
+            @memset(fresh, empty_val);
+            self.pages[p_idx] = fresh;
+            break :blk fresh;
+        };
+        page[@as(usize, cg_idx) & page_mask] = node_idx;
+    }
+};
 
 fn aheadBehindFastWalk(
     comptime order_by_gen: bool,
@@ -525,7 +581,7 @@ fn aheadBehindFastWalk(
     right_idx: u32,
     right_fc: commit_graph.FastCommit,
 ) !AheadBehind {
-    var idx_map: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    var idx_map = try CommitIndexMap.init(allocator, cg.total_commits);
     defer idx_map.deinit(allocator);
     var nodes: std.ArrayList(FastWalkNode) = .empty;
     defer nodes.deinit(allocator);
@@ -589,34 +645,7 @@ fn aheadBehindFastWalk(
 
         for (0..parent_count) |p_i| {
             const parent_cg_idx = edges.items[parent_start + p_i];
-            const skip_new = color == 3 and non_common_in_heap == 0;
-            if (skip_new) {
-                if (idx_map.get(parent_cg_idx)) |p_idx| {
-                    const old_color = nodes.items[p_idx].color;
-                    const new_color = old_color | color;
-                    if (new_color != old_color) {
-                        nodes.items[p_idx].color = new_color;
-                        if (old_color != 3 and new_color == 3) {
-                            if (nodes.items[p_idx].in_heap) {
-                                non_common_in_heap -= 1;
-                                if (nodes.items[p_idx].expanded) {
-                                    nodes.items[p_idx].needs_repaint = true;
-                                    repaint_in_heap += 1;
-                                }
-                            } else if (nodes.items[p_idx].expanded) {
-                                nodes.items[p_idx].in_heap = true;
-                                nodes.items[p_idx].needs_repaint = true;
-                                repaint_in_heap += 1;
-                                try heapPush(FastWalkNode, order_by_gen, allocator, &heap, nodes.items, p_idx);
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-            const gop = try idx_map.getOrPut(allocator, parent_cg_idx);
-            if (gop.found_existing) {
-                const p_idx = gop.value_ptr.*;
+            if (idx_map.get(parent_cg_idx)) |p_idx| {
                 const old_color = nodes.items[p_idx].color;
                 const new_color = old_color | color;
                 if (new_color != old_color) {
@@ -637,6 +666,7 @@ fn aheadBehindFastWalk(
                     }
                 }
             } else {
+                if (color == 3 and non_common_in_heap == 0) continue;
                 if (nodes.items.len >= max_commits) return error.TooManyCommits;
                 const fc = (try cg.loadFast(io, parent_cg_idx)) orelse return error.InvalidCommitGraph;
                 if (order_by_gen and fc.generation == 0) return error.MissingGeneration;
@@ -654,7 +684,7 @@ fn aheadBehindFastWalk(
                     .expanded = false,
                     .needs_repaint = false,
                 });
-                gop.value_ptr.* = new_idx;
+                try idx_map.put(allocator, parent_cg_idx, new_idx);
                 try heapPush(FastWalkNode, order_by_gen, allocator, &heap, nodes.items, new_idx);
                 if (color != 3) non_common_in_heap += 1;
             }

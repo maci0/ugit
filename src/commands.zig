@@ -122,7 +122,8 @@ const FastStat = struct {
     mode: u32,
     size: u64,
     inode: u64,
-    mtime_ns: i96,
+    mtime_sec: i64,
+    mtime_nsec: u32,
 };
 
 fn modeFromStat(stat: std.Io.File.Stat) ?u32 {
@@ -161,13 +162,13 @@ fn statFastInDir(io: std.Io, dir: std.Io.Dir, name: []const u8) !?FastStat {
                     .file => if ((stx.mode & 0o111) != 0) 0o100755 else 0o100644,
                     .block_device, .character_device, .directory, .named_pipe, .unix_domain_socket, .whiteout, .door, .event_port, .unknown => 0,
                 };
-                const mtime_ns: i96 = @as(i96, stx.mtime.sec) * std.time.ns_per_s + @as(i96, stx.mtime.nsec);
                 return .{
                     .kind = kind,
                     .mode = mode,
                     .size = stx.size,
                     .inode = stx.ino,
-                    .mtime_ns = mtime_ns,
+                    .mtime_sec = stx.mtime.sec,
+                    .mtime_nsec = stx.mtime.nsec,
                 };
             },
             .NOENT => return null,
@@ -179,12 +180,16 @@ fn statFastInDir(io: std.Io, dir: std.Io.Dir, name: []const u8) !?FastStat {
         error.FileNotFound => return null,
         else => return err,
     };
+    const ns = stat.mtime.nanoseconds;
+    const sec: i64 = if (ns >= 0) @intCast(@divTrunc(@as(u96, @intCast(ns)), std.time.ns_per_s)) else -1;
+    const nsec: u32 = if (ns >= 0) @intCast(@rem(@as(u96, @intCast(ns)), std.time.ns_per_s)) else 0;
     return .{
         .kind = stat.kind,
         .mode = modeFromStat(stat) orelse 0,
         .size = stat.size,
         .inode = stat.inode,
-        .mtime_ns = stat.mtime.nanoseconds,
+        .mtime_sec = sec,
+        .mtime_nsec = nsec,
     };
 }
 
@@ -193,17 +198,18 @@ fn statMatchesEntry(stat: FastStat, entry: worktree.Entry, mode: u32, index_mtim
     if (entry.mode != mode) return false;
     if (stat.size != entry.file_size) return false;
     if (entry.ino != 0 and @as(u32, @truncate(stat.inode)) != entry.ino) return false;
+    if (stat.mtime_sec < 0) return false;
+    if (stat.mtime_sec != @as(i64, entry.mtime_sec)) return false;
+    if (entry.mtime_nsec != 0 and stat.mtime_nsec != entry.mtime_nsec) return false;
     const idx_ns = index_mtime_ns orelse return false;
-    if (stat.mtime_ns < 0 or idx_ns <= 0) return false;
-    if (stat.mtime_ns >= idx_ns) return false;
-
-    if (entry.mtime_nsec != 0) {
-        const expected_ns: i96 = @as(i96, entry.mtime_sec) * std.time.ns_per_s + @as(i96, entry.mtime_nsec);
-        return stat.mtime_ns == expected_ns;
+    if (idx_ns <= 0) return false;
+    const stat_ns: i96 = @as(i96, stat.mtime_sec) * std.time.ns_per_s + @as(i96, stat.mtime_nsec);
+    if (stat_ns >= idx_ns) return false;
+    if (entry.mtime_nsec == 0) {
+        const sec_end: i96 = @as(i96, entry.mtime_sec + 1) * std.time.ns_per_s;
+        return sec_end <= idx_ns;
     }
-    const sec_start: i96 = @as(i96, entry.mtime_sec) * std.time.ns_per_s;
-    const sec_end: i96 = sec_start + std.time.ns_per_s;
-    return stat.mtime_ns >= sec_start and stat.mtime_ns < sec_end and sec_end <= idx_ns;
+    return true;
 }
 
 fn hashOpenFile(io: std.Io, file: std.Io.File, expected_size: u64) !objects.Oid {

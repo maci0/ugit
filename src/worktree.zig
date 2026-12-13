@@ -77,8 +77,27 @@ fn validSegment(seg: []const u8) bool {
 
 pub fn validPath(path: []const u8) bool {
     if (path.len == 0 or path.len > 4096 or path[0] == '/') return false;
+    const v_zero: @Vector(16, u8) = @splat(0);
+    const v_bslash: @Vector(16, u8) = @splat('\\');
+    const v_slash: @Vector(16, u8) = @splat('/');
     var seg_start: usize = 0;
-    for (path, 0..) |b, i| {
+    var i: usize = 0;
+    while (i + 16 <= path.len) {
+        const chunk: @Vector(16, u8) = path[i..][0..16].*;
+        const bad: u16 = @bitCast((chunk == v_zero) | (chunk == v_bslash));
+        if (bad != 0) return false;
+        var slashes: u16 = @bitCast(chunk == v_slash);
+        while (slashes != 0) {
+            const bit = @ctz(slashes);
+            const slash_pos = i + @as(usize, bit);
+            if (!validSegment(path[seg_start..slash_pos])) return false;
+            seg_start = slash_pos + 1;
+            slashes &= slashes - 1;
+        }
+        i += 16;
+    }
+    while (i < path.len) : (i += 1) {
+        const b = path[i];
         if (b == 0 or b == '\\') return false;
         if (b == '/') {
             if (!validSegment(path[seg_start..i])) return false;
@@ -631,14 +650,26 @@ const quote_lut_utf8: [256]u8 = blk: {
 };
 
 fn pathNeedsQuote(path: []const u8, quote_path: bool, quote_space: bool) bool {
-    const lut = if (quote_path) &quote_lut_ascii else &quote_lut_utf8;
     if (!quote_space) {
+        const v_32: @Vector(16, u8) = @splat(32);
+        const v_127: @Vector(16, u8) = @splat(127);
+        const v_bslash: @Vector(16, u8) = @splat('\\');
+        const v_quote: @Vector(16, u8) = @splat('"');
+        var i: usize = 0;
+        while (i + 16 <= path.len) : (i += 16) {
+            const v: @Vector(16, u8) = path[i..][0..16].*;
+            const hi_mask = if (quote_path) (v >= v_127) else (v == v_127);
+            const bad = (v < v_32) | hi_mask | (v == v_bslash) | (v == v_quote);
+            if (@reduce(.Or, bad)) return true;
+        }
+        const lut = if (quote_path) &quote_lut_ascii else &quote_lut_utf8;
         var mask: u8 = 0;
-        for (path) |byte| {
-            mask |= lut[byte];
+        while (i < path.len) : (i += 1) {
+            mask |= lut[path[i]];
         }
         return mask != 0;
     }
+    const lut = if (quote_path) &quote_lut_ascii else &quote_lut_utf8;
     for (path) |byte| {
         if (lut[byte] != 0 or byte == 32) return true;
     }

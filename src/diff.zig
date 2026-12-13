@@ -585,6 +585,13 @@ fn trimCommonBytes(old_data: []const u8, new_data: []const u8, context_lines: us
 
     var old_end = old_data.len;
     var new_end = new_data.len;
+    while (old_end - start >= 16 and new_end - start >= 16) {
+        const a: @Vector(16, u8) = old_data[old_end - 16 ..][0..16].*;
+        const b: @Vector(16, u8) = new_data[new_end - 16 ..][0..16].*;
+        if (!@reduce(.And, a == b)) break;
+        old_end -= 16;
+        new_end -= 16;
+    }
     while (old_end > start and new_end > start and old_data[old_end - 1] == new_data[new_end - 1]) {
         old_end -= 1;
         new_end -= 1;
