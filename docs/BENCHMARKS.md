@@ -29,10 +29,10 @@ Repository scale: **1,510,518 commits**, **97,402 tracked files**, **2.4 GB** of
 
 | Command | `ugit` Wall | `git` Wall | Speed vs `git` | `ugit` Peak RSS | `git` Peak RSS | RSS vs `git` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `show --stat --patch ... HEAD` | **95.39 ms** | 896.50 ms | **9.40×** | **4.17 MB** | 293.90 MB | **-98.6%** |
-| `show-ref --tags` | **3.15 ms** | 24.26 ms | **7.71×** | **1.49 MB** | 136.33 MB | **-98.9%** |
-| `merge-base HEAD~10 HEAD~50` | **2.82 ms** | 10.18 ms | **3.62×** | **1.24 MB** | 41.75 MB | **-97.0%** |
-| `merge-base --is-ancestor HEAD~100 HEAD` | **2.40 ms** | 8.19 ms | **3.42×** | **1.24 MB** | 23.41 MB | **-94.7%** |
+| `show --stat --patch ... HEAD` | **93.97 ms** | 902.90 ms | **9.61×** | **4.17 MB** | 293.90 MB | **-98.6%** |
+| `show-ref --tags` | **3.24 ms** | 27.44 ms | **8.47×** | **1.49 MB** | 136.33 MB | **-98.9%** |
+| `merge-base HEAD~10 HEAD~50` | **2.46 ms** | 10.16 ms | **4.13×** | **1.24 MB** | 41.75 MB | **-97.0%** |
+| `merge-base --is-ancestor HEAD~100 HEAD` | **2.22 ms** | 8.57 ms | **3.86×** | **1.24 MB** | 23.41 MB | **-94.7%** |
 | `symbolic-ref --quiet HEAD` | **1.29 ms** | 4.13 ms | **3.19×** | **0.99 MB** | 1.38 MB | **-28.1%** |
 | `rev-parse HEAD` | **1.25 ms** | 3.95 ms | **3.16×** | **0.99 MB** | 1.66 MB | **-40.3%** |
 | `cat-file -t HEAD` | **1.74 ms** | 4.60 ms | **2.65×** | **1.24 MB** | 2.43 MB | **-49.0%** |
@@ -41,17 +41,17 @@ Repository scale: **1,510,518 commits**, **97,402 tracked files**, **2.4 GB** of
 | `ls-files` (97,402 files) | **28.48 ms** | 41.94 ms | **1.47×** | **11.18 MB** | 27.21 MB | **-58.9%** |
 | `log --oneline -n 50` | **8.87 ms** | 11.82 ms | **1.33×** | **2.05 MB** | 33.30 MB | **-93.8%** |
 | `log --oneline -n 500` | 47.11 ms | 40.40 ms | 0.86× | **3.18 MB** | 150.70 MB | **-97.9%** |
-| `rev-list --left-right --count HEAD~100...HEAD` | 30.92 ms | 22.99 ms | 0.74× | **1.74 MB** | 90.96 MB | **-98.1%** |
+| `rev-list --left-right --count HEAD~100...HEAD` | 28.31 ms | 22.50 ms | 0.79× | **1.82 MB** | 90.94 MB | **-98.0%** |
+| `status --porcelain -b` (97,402 files) | 585.72 ms | 409.90 ms | 0.70× | **19.00 MB** | 27.59 MB | **-31.1%** |
 | `diff --shortstat HEAD~1..HEAD` | 55.35 ms | 30.41 ms | 0.55× | **3.73 MB** | 10.13 MB | **-63.2%** |
-| `status --porcelain -b` (97,402 files) | 738.66 ms | 405.39 ms | 0.55× | **19.11 MB** | 27.59 MB | **-30.7%** |
 | `diff HEAD~1..HEAD` | 57.55 ms | 25.44 ms | 0.44× | **3.73 MB** | 11.75 MB | **-68.3%** |
 | `ls-tree -r --name-only HEAD` (97,402 files) | 308.37 ms | 118.31 ms | 0.38× | **3.74 MB** | 215.71 MB | **-98.3%** |
 
 ### Key Takeaways on the Linux Kernel
-- **17/17 Linux kernel commands use less peak RSS than system `git`** (**-28.1% to -98.9% less RAM**) and **11/17 are faster in wall time than `git`** (up to **9.40× faster**).
-- **Direct `u32` commit-graph index walks + 256 KiB `CDAT`/`OIDL` page cache** (`src/commit_graph.zig`, `src/graph.zig`) cut `merge-base HEAD~10 HEAD~50` to **2.82 ms** (**3.62× faster than `git`**, **178× faster** than pre-R5, `-97.0%` RAM), `merge-base --is-ancestor` to **2.40 ms** (**3.42× faster than `git`**, `-94.7%` RAM), and `rev-list --left-right --count` to **30.92 ms** (**17.1× faster** than R5, `-98.1%` RAM).
-- **`.git/index` `TREE` cache-tree root OID fast path + per-directory tracked slice caching** cut `status --porcelain -b` (97,402 files) by **348 ms** (`1,086.6 ms → 738.66 ms`, `-30.7%` RAM vs `git`).
-- **Zero-alloc `streamLsFiles`** + single-pass `validPath` delivers **28.48 ms** `ls-files` (**1.47× faster than `git`**, `-58.9%` RAM).
+- **17/17 Linux kernel commands use less peak RSS than system `git`** (**-28.1% to -98.9% less RAM**) and **11/17 are faster in wall time than `git`** (up to **9.61× faster**).
+- **Direct `u32` commit-graph index walks + generation-ordered `merge-base` + 256 KiB `CDAT`/`OIDL` page cache** (`src/commit_graph.zig`, `src/graph.zig`) cut `merge-base HEAD~10 HEAD~50` to **2.46 ms** (**4.13× faster than `git`**, `-97.0%` RAM), `merge-base --is-ancestor` to **2.22 ms** (**3.86× faster than `git`**, `-94.7%` RAM), and `rev-list --left-right --count` to **28.31 ms** (`-98.0%` RAM).
+- **Single-pass unified `status` directory walk + `.git/index` `TREE` cache-tree root OID fast path** cut `status --porcelain -b` (97,402 files) by **501 ms** (`1,086.6 ms → 585.72 ms`, `-31.1%` RAM vs `git`).
+- **Pack-first object lookup + lazy-inflate `log` + zero-alloc `streamLsFiles`** delivers **28.48 ms** `ls-files` (**1.47× faster than `git`**) and **93.97 ms** `show HEAD` (**9.61× faster than `git`**).
 
 ---
 

@@ -297,34 +297,34 @@ pub fn refs(self: Repo) ![]Ref {
 }
 
 pub fn hasObject(self: Repo, oid: objects.Oid) !bool {
+    if (try self.packs.has(self.allocator, self.io, self.common, oid)) return true;
     const hex = objects.formatOid(oid);
     var path_buf: [64]u8 = undefined;
     const path = try std.mem.print(&path_buf, "objects/{s}/{s}", .{ hex[0..2], hex[2..] });
     if (self.common.statFile(self.io, path, .{})) |_| {
         return true;
     } else |err| switch (err) {
-        error.FileNotFound => {},
+        error.FileNotFound => return false,
         else => return err,
     }
-    return self.packs.has(self.allocator, self.io, self.common, oid);
 }
 
 /// Caller frees object.data.
 pub fn object(self: Repo, oid: objects.Oid) !Object {
+    if (try self.packs.find(self.allocator, self.io, self.common, oid)) |packed_object| {
+        errdefer self.allocator.free(packed_object.data);
+        if (!packed_object.verified) {
+            const actual = try objects.hash(packed_object.kind, packed_object.data);
+            if (!std.mem.eql(u8, &actual, &oid)) return error.InvalidObject;
+            self.packs.markVerified(packed_object.pack_index, packed_object.offset, oid);
+        }
+        return .{ .kind = packed_object.kind, .data = packed_object.data };
+    }
     const hex = objects.formatOid(oid);
     var path_buf: [64]u8 = undefined;
     const path = try std.mem.print(&path_buf, "objects/{s}/{s}", .{ hex[0..2], hex[2..] });
     const file = self.common.openFile(self.io, path, .{}) catch |err| switch (err) {
-        error.FileNotFound => {
-            const packed_object = try self.packs.find(self.allocator, self.io, self.common, oid) orelse return error.UnknownObject;
-            errdefer self.allocator.free(packed_object.data);
-            if (!packed_object.verified) {
-                const actual = try objects.hash(packed_object.kind, packed_object.data);
-                if (!std.mem.eql(u8, &actual, &oid)) return error.InvalidObject;
-                self.packs.markVerified(packed_object.pack_index, packed_object.offset, oid);
-            }
-            return .{ .kind = packed_object.kind, .data = packed_object.data };
-        },
+        error.FileNotFound => return error.UnknownObject,
         else => return err,
     };
     defer file.close(self.io);

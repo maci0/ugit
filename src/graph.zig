@@ -453,18 +453,48 @@ const WalkNode = struct {
     needs_repaint: bool,
 };
 
-fn heapPush(comptime NodeType: type, allocator: std.mem.Allocator, heap: *std.ArrayList(u32), nodes: []const NodeType, index: u32) !void {
+const FastWalkNode = struct {
+    generation: u32,
+    time: i64,
+    parent_start: usize,
+    parent_count: u8,
+    color: u2,
+    in_heap: bool,
+    expanded: bool,
+    needs_repaint: bool,
+};
+
+fn nodeHigher(comptime NodeType: type, comptime order_by_gen: bool, a: NodeType, b: NodeType) bool {
+    if (order_by_gen) {
+        if (a.generation != b.generation) return a.generation > b.generation;
+    }
+    return a.time > b.time;
+}
+
+fn heapPush(
+    comptime NodeType: type,
+    comptime order_by_gen: bool,
+    allocator: std.mem.Allocator,
+    heap: *std.ArrayList(u32),
+    nodes: []const NodeType,
+    index: u32,
+) !void {
     try heap.append(allocator, index);
     var i = heap.items.len - 1;
     while (i > 0) {
         const parent = (i - 1) / 2;
-        if (nodes[heap.items[parent]].time >= nodes[heap.items[i]].time) break;
+        if (!nodeHigher(NodeType, order_by_gen, nodes[heap.items[i]], nodes[heap.items[parent]])) break;
         std.mem.swap(u32, &heap.items[parent], &heap.items[i]);
         i = parent;
     }
 }
 
-fn heapPop(comptime NodeType: type, heap: *std.ArrayList(u32), nodes: []const NodeType) ?u32 {
+fn heapPop(
+    comptime NodeType: type,
+    comptime order_by_gen: bool,
+    heap: *std.ArrayList(u32),
+    nodes: []const NodeType,
+) ?u32 {
     if (heap.items.len == 0) return null;
     const top = heap.items[0];
     const last = heap.pop() orelse return top;
@@ -475,35 +505,29 @@ fn heapPop(comptime NodeType: type, heap: *std.ArrayList(u32), nodes: []const No
         const left = i * 2 + 1;
         const right = left + 1;
         var largest = left;
-        if (right < heap.items.len and nodes[heap.items[right]].time > nodes[heap.items[left]].time) {
+        if (right < heap.items.len and nodeHigher(NodeType, order_by_gen, nodes[heap.items[right]], nodes[heap.items[left]])) {
             largest = right;
         }
-        if (nodes[heap.items[i]].time >= nodes[heap.items[largest]].time) break;
+        if (!nodeHigher(NodeType, order_by_gen, nodes[heap.items[largest]], nodes[heap.items[i]])) break;
         std.mem.swap(u32, &heap.items[i], &heap.items[largest]);
         i = largest;
     }
     return top;
 }
 
-/// Computes commits reachable only from `left_idx` (`ahead`) and only from `right_idx` (`behind`)
-/// directly on commit-graph `u32` global indices without OID lookups.
-pub fn aheadBehindFast(
+fn aheadBehindFastWalk(
+    comptime order_by_gen: bool,
     allocator: std.mem.Allocator,
     cg: *commit_graph.Chain,
     io: std.Io,
     left_idx: u32,
+    left_fc: commit_graph.FastCommit,
     right_idx: u32,
+    right_fc: commit_graph.FastCommit,
 ) !AheadBehind {
-    if (left_idx == right_idx) {
-        return .{ .ahead = 0, .behind = 0 };
-    }
-
-    const left_fc = (try cg.loadFast(io, left_idx)) orelse return error.InvalidCommitGraph;
-    const right_fc = (try cg.loadFast(io, right_idx)) orelse return error.InvalidCommitGraph;
-
     var idx_map: std.AutoHashMapUnmanaged(u32, u32) = .empty;
     defer idx_map.deinit(allocator);
-    var nodes: std.ArrayList(WalkNode) = .empty;
+    var nodes: std.ArrayList(FastWalkNode) = .empty;
     defer nodes.deinit(allocator);
     var edges: std.ArrayList(u32) = .empty;
     defer edges.deinit(allocator);
@@ -514,6 +538,7 @@ pub fn aheadBehindFast(
     try edges.appendSlice(allocator, left_fc.parents[0..left_fc.parent_count]);
     const left_parent_count = std.math.cast(u8, left_fc.parent_count) orelse return error.TooManyParents;
     try nodes.append(allocator, .{
+        .generation = left_fc.generation,
         .time = left_fc.committer_time,
         .parent_start = left_parent_start,
         .parent_count = left_parent_count,
@@ -523,12 +548,13 @@ pub fn aheadBehindFast(
         .needs_repaint = false,
     });
     try idx_map.put(allocator, left_idx, 0);
-    try heapPush(WalkNode, allocator, &heap, nodes.items, 0);
+    try heapPush(FastWalkNode, order_by_gen, allocator, &heap, nodes.items, 0);
 
     const right_parent_start = edges.items.len;
     try edges.appendSlice(allocator, right_fc.parents[0..right_fc.parent_count]);
     const right_parent_count = std.math.cast(u8, right_fc.parent_count) orelse return error.TooManyParents;
     try nodes.append(allocator, .{
+        .generation = right_fc.generation,
         .time = right_fc.committer_time,
         .parent_start = right_parent_start,
         .parent_count = right_parent_count,
@@ -538,7 +564,7 @@ pub fn aheadBehindFast(
         .needs_repaint = false,
     });
     try idx_map.put(allocator, right_idx, 1);
-    try heapPush(WalkNode, allocator, &heap, nodes.items, 1);
+    try heapPush(FastWalkNode, order_by_gen, allocator, &heap, nodes.items, 1);
 
     var non_common_in_heap: usize = 2;
     var repaint_in_heap: usize = 0;
@@ -548,7 +574,7 @@ pub fn aheadBehindFast(
     while (non_common_in_heap > 0 or repaint_in_heap > 0) {
         if (pops >= max_pops) return error.TooManyCommits;
         pops += 1;
-        const idx = heapPop(WalkNode, &heap, nodes.items) orelse break;
+        const idx = heapPop(FastWalkNode, order_by_gen, &heap, nodes.items) orelse break;
         const color = nodes.items[idx].color;
         const parent_start = nodes.items[idx].parent_start;
         const parent_count: usize = nodes.items[idx].parent_count;
@@ -579,7 +605,7 @@ pub fn aheadBehindFast(
                             nodes.items[p_idx].in_heap = true;
                             nodes.items[p_idx].needs_repaint = true;
                             repaint_in_heap += 1;
-                            try heapPush(WalkNode, allocator, &heap, nodes.items, p_idx);
+                            try heapPush(FastWalkNode, order_by_gen, allocator, &heap, nodes.items, p_idx);
                         }
                     }
                 }
@@ -587,11 +613,13 @@ pub fn aheadBehindFast(
                 if (color == 3 and non_common_in_heap == 0) continue;
                 if (nodes.items.len >= max_commits) return error.TooManyCommits;
                 const fc = (try cg.loadFast(io, parent_cg_idx)) orelse return error.InvalidCommitGraph;
+                if (order_by_gen and fc.generation == 0) return error.MissingGeneration;
                 const new_idx = std.math.cast(u32, nodes.items.len) orelse return error.TooManyCommits;
                 const new_parent_start = edges.items.len;
                 try edges.appendSlice(allocator, fc.parents[0..fc.parent_count]);
                 const new_parent_count = std.math.cast(u8, fc.parent_count) orelse return error.TooManyParents;
                 try nodes.append(allocator, .{
+                    .generation = fc.generation,
                     .time = fc.committer_time,
                     .parent_start = new_parent_start,
                     .parent_count = new_parent_count,
@@ -601,7 +629,7 @@ pub fn aheadBehindFast(
                     .needs_repaint = false,
                 });
                 try idx_map.put(allocator, parent_cg_idx, new_idx);
-                try heapPush(WalkNode, allocator, &heap, nodes.items, new_idx);
+                try heapPush(FastWalkNode, order_by_gen, allocator, &heap, nodes.items, new_idx);
                 if (color != 3) non_common_in_heap += 1;
             }
         }
@@ -613,6 +641,25 @@ pub fn aheadBehindFast(
         if (node.color == 1) ahead += 1 else if (node.color == 2) behind += 1;
     }
     return .{ .ahead = ahead, .behind = behind };
+}
+
+/// Computes commits reachable only from `left_idx` (`ahead`) and only from `right_idx` (`behind`)
+/// directly on commit-graph `u32` global indices without OID lookups.
+pub fn aheadBehindFast(
+    allocator: std.mem.Allocator,
+    cg: *commit_graph.Chain,
+    io: std.Io,
+    left_idx: u32,
+    right_idx: u32,
+) !AheadBehind {
+    if (left_idx == right_idx) {
+        return .{ .ahead = 0, .behind = 0 };
+    }
+
+    const left_fc = (try cg.loadFast(io, left_idx)) orelse return error.InvalidCommitGraph;
+    const right_fc = (try cg.loadFast(io, right_idx)) orelse return error.InvalidCommitGraph;
+
+    return aheadBehindFastWalk(false, allocator, cg, io, left_idx, left_fc, right_idx, right_fc);
 }
 
 /// Computes commits reachable only from `left` (`ahead`) and only from `right` (`behind`)
@@ -662,7 +709,7 @@ pub fn aheadBehind(repo: Repo, left: Oid, right: Oid) !AheadBehind {
         .needs_repaint = false,
     });
     try oid_to_idx.put(repo.allocator, left_oid, 0);
-    try heapPush(WalkNode, repo.allocator, &heap, nodes.items, 0);
+    try heapPush(WalkNode, false, repo.allocator, &heap, nodes.items, 0);
 
     const right_parent_start = edges.items.len;
     try edges.appendSlice(repo.allocator, right_header.parents[0..right_header.parent_count]);
@@ -677,7 +724,7 @@ pub fn aheadBehind(repo: Repo, left: Oid, right: Oid) !AheadBehind {
         .needs_repaint = false,
     });
     try oid_to_idx.put(repo.allocator, right_oid, 1);
-    try heapPush(WalkNode, repo.allocator, &heap, nodes.items, 1);
+    try heapPush(WalkNode, false, repo.allocator, &heap, nodes.items, 1);
 
     var header: CommitHeader = undefined;
     var non_common_in_heap: usize = 2;
@@ -688,7 +735,7 @@ pub fn aheadBehind(repo: Repo, left: Oid, right: Oid) !AheadBehind {
     while (non_common_in_heap > 0 or repaint_in_heap > 0) {
         if (pops >= max_pops) return error.TooManyCommits;
         pops += 1;
-        const idx = heapPop(WalkNode, &heap, nodes.items) orelse break;
+        const idx = heapPop(WalkNode, false, &heap, nodes.items) orelse break;
         const color = nodes.items[idx].color;
         const parent_start = nodes.items[idx].parent_start;
         const parent_count: usize = nodes.items[idx].parent_count;
@@ -719,7 +766,7 @@ pub fn aheadBehind(repo: Repo, left: Oid, right: Oid) !AheadBehind {
                             nodes.items[p_idx].in_heap = true;
                             nodes.items[p_idx].needs_repaint = true;
                             repaint_in_heap += 1;
-                            try heapPush(WalkNode, repo.allocator, &heap, nodes.items, p_idx);
+                            try heapPush(WalkNode, false, repo.allocator, &heap, nodes.items, p_idx);
                         }
                     }
                 }
@@ -741,7 +788,7 @@ pub fn aheadBehind(repo: Repo, left: Oid, right: Oid) !AheadBehind {
                     .needs_repaint = false,
                 });
                 try oid_to_idx.put(repo.allocator, parent_oid, new_idx);
-                try heapPush(WalkNode, repo.allocator, &heap, nodes.items, new_idx);
+                try heapPush(WalkNode, false, repo.allocator, &heap, nodes.items, new_idx);
                 if (color != 3) non_common_in_heap += 1;
             }
         }
@@ -778,6 +825,7 @@ fn candidateNewer(_: void, a: MergeBaseCandidate, b: MergeBaseCandidate) bool {
 
 const FastMergeBaseNode = struct {
     cg_idx: u32,
+    generation: u32,
     time: i64,
     parent_start: usize,
     parent_count: u8,
@@ -798,22 +846,16 @@ fn fastCandidateNewer(_: void, a: FastMergeBaseCandidate, b: FastMergeBaseCandid
     return std.mem.order(u8, &a.oid, &b.oid) == .lt;
 }
 
-/// Computes the best (lowest) common ancestor of `left_idx` and `right_idx` directly on
-/// commit-graph `u32` global indices, resolving the winning OID once at the end.
-pub fn mergeBaseFast(
+fn mergeBaseFastWalk(
+    comptime order_by_gen: bool,
     allocator: std.mem.Allocator,
     cg: *commit_graph.Chain,
     io: std.Io,
     left_idx: u32,
+    left_fc: commit_graph.FastCommit,
     right_idx: u32,
+    right_fc: commit_graph.FastCommit,
 ) !?Oid {
-    if (left_idx == right_idx) {
-        return (try cg.oidAt(io, left_idx)) orelse return error.InvalidCommitGraph;
-    }
-
-    const left_fc = (try cg.loadFast(io, left_idx)) orelse return error.InvalidCommitGraph;
-    const right_fc = (try cg.loadFast(io, right_idx)) orelse return error.InvalidCommitGraph;
-
     const flag_left: u3 = 1;
     const flag_right: u3 = 2;
     const flag_both: u3 = 3;
@@ -833,6 +875,7 @@ pub fn mergeBaseFast(
     const left_parent_count = std.math.cast(u8, left_fc.parent_count) orelse return error.TooManyParents;
     try nodes.append(allocator, .{
         .cg_idx = left_idx,
+        .generation = left_fc.generation,
         .time = left_fc.committer_time,
         .parent_start = left_parent_start,
         .parent_count = left_parent_count,
@@ -842,13 +885,14 @@ pub fn mergeBaseFast(
         .needs_repaint = false,
     });
     try idx_map.put(allocator, left_idx, 0);
-    try heapPush(FastMergeBaseNode, allocator, &heap, nodes.items, 0);
+    try heapPush(FastMergeBaseNode, order_by_gen, allocator, &heap, nodes.items, 0);
 
     const right_parent_start = edges.items.len;
     try edges.appendSlice(allocator, right_fc.parents[0..right_fc.parent_count]);
     const right_parent_count = std.math.cast(u8, right_fc.parent_count) orelse return error.TooManyParents;
     try nodes.append(allocator, .{
         .cg_idx = right_idx,
+        .generation = right_fc.generation,
         .time = right_fc.committer_time,
         .parent_start = right_parent_start,
         .parent_count = right_parent_count,
@@ -858,7 +902,7 @@ pub fn mergeBaseFast(
         .needs_repaint = false,
     });
     try idx_map.put(allocator, right_idx, 1);
-    try heapPush(FastMergeBaseNode, allocator, &heap, nodes.items, 1);
+    try heapPush(FastMergeBaseNode, order_by_gen, allocator, &heap, nodes.items, 1);
 
     var active_in_heap: usize = 2;
     var repaint_in_heap: usize = 0;
@@ -868,7 +912,7 @@ pub fn mergeBaseFast(
     while (active_in_heap > 0 or repaint_in_heap > 0) {
         if (pops >= max_pops) return error.TooManyCommits;
         pops += 1;
-        const idx = heapPop(FastMergeBaseNode, &heap, nodes.items) orelse break;
+        const idx = heapPop(FastMergeBaseNode, order_by_gen, &heap, nodes.items) orelse break;
         const flags = nodes.items[idx].flags;
         const parent_start = nodes.items[idx].parent_start;
         const parent_count: usize = nodes.items[idx].parent_count;
@@ -916,19 +960,21 @@ pub fn mergeBaseFast(
                             nodes.items[p_idx].needs_repaint = true;
                             repaint_in_heap += 1;
                         }
-                        try heapPush(FastMergeBaseNode, allocator, &heap, nodes.items, p_idx);
+                        try heapPush(FastMergeBaseNode, order_by_gen, allocator, &heap, nodes.items, p_idx);
                     }
                 }
             } else {
                 if ((prop_flags & flag_stale) != 0 and active_in_heap == 0) continue;
                 if (nodes.items.len >= max_commits) return error.TooManyCommits;
                 const fc = (try cg.loadFast(io, parent_cg_idx)) orelse return error.InvalidCommitGraph;
+                if (order_by_gen and fc.generation == 0) return error.MissingGeneration;
                 const new_idx = std.math.cast(u32, nodes.items.len) orelse return error.TooManyCommits;
                 const new_parent_start = edges.items.len;
                 try edges.appendSlice(allocator, fc.parents[0..fc.parent_count]);
                 const new_parent_count = std.math.cast(u8, fc.parent_count) orelse return error.TooManyParents;
                 try nodes.append(allocator, .{
                     .cg_idx = parent_cg_idx,
+                    .generation = fc.generation,
                     .time = fc.committer_time,
                     .parent_start = new_parent_start,
                     .parent_count = new_parent_count,
@@ -938,7 +984,7 @@ pub fn mergeBaseFast(
                     .needs_repaint = false,
                 });
                 try idx_map.put(allocator, parent_cg_idx, new_idx);
-                try heapPush(FastMergeBaseNode, allocator, &heap, nodes.items, new_idx);
+                try heapPush(FastMergeBaseNode, order_by_gen, allocator, &heap, nodes.items, new_idx);
                 if ((prop_flags & flag_stale) == 0) active_in_heap += 1;
             }
         }
@@ -977,6 +1023,31 @@ pub fn mergeBaseFast(
         if (!redundant) return cand.oid;
     }
     return candidates.items[0].oid;
+}
+
+/// Computes the best (lowest) common ancestor of `left_idx` and `right_idx` directly on
+/// commit-graph `u32` global indices, resolving the winning OID once at the end.
+pub fn mergeBaseFast(
+    allocator: std.mem.Allocator,
+    cg: *commit_graph.Chain,
+    io: std.Io,
+    left_idx: u32,
+    right_idx: u32,
+) !?Oid {
+    if (left_idx == right_idx) {
+        return (try cg.oidAt(io, left_idx)) orelse return error.InvalidCommitGraph;
+    }
+
+    const left_fc = (try cg.loadFast(io, left_idx)) orelse return error.InvalidCommitGraph;
+    const right_fc = (try cg.loadFast(io, right_idx)) orelse return error.InvalidCommitGraph;
+
+    if (left_fc.generation > 0 and right_fc.generation > 0) {
+        return mergeBaseFastWalk(true, allocator, cg, io, left_idx, left_fc, right_idx, right_fc) catch |err| switch (err) {
+            error.MissingGeneration => mergeBaseFastWalk(false, allocator, cg, io, left_idx, left_fc, right_idx, right_fc),
+            else => return err,
+        };
+    }
+    return mergeBaseFastWalk(false, allocator, cg, io, left_idx, left_fc, right_idx, right_fc);
 }
 
 /// Computes the best (lowest) common ancestor of `left_input` and `right_input`,
@@ -1032,7 +1103,7 @@ pub fn mergeBase(repo: Repo, left_input: Oid, right_input: Oid) !?Oid {
         .needs_repaint = false,
     });
     try oid_to_idx.put(repo.allocator, left_oid, 0);
-    try heapPush(MergeBaseNode, repo.allocator, &heap, nodes.items, 0);
+    try heapPush(MergeBaseNode, false, repo.allocator, &heap, nodes.items, 0);
 
     const right_parent_start = edges.items.len;
     try edges.appendSlice(repo.allocator, right_header.parents[0..right_header.parent_count]);
@@ -1048,7 +1119,7 @@ pub fn mergeBase(repo: Repo, left_input: Oid, right_input: Oid) !?Oid {
         .needs_repaint = false,
     });
     try oid_to_idx.put(repo.allocator, right_oid, 1);
-    try heapPush(MergeBaseNode, repo.allocator, &heap, nodes.items, 1);
+    try heapPush(MergeBaseNode, false, repo.allocator, &heap, nodes.items, 1);
 
     var header: CommitHeader = undefined;
     var active_in_heap: usize = 2;
@@ -1059,7 +1130,7 @@ pub fn mergeBase(repo: Repo, left_input: Oid, right_input: Oid) !?Oid {
     while (active_in_heap > 0 or repaint_in_heap > 0) {
         if (pops >= max_pops) return error.TooManyCommits;
         pops += 1;
-        const idx = heapPop(MergeBaseNode, &heap, nodes.items) orelse break;
+        const idx = heapPop(MergeBaseNode, false, &heap, nodes.items) orelse break;
         const flags = nodes.items[idx].flags;
         const parent_start = nodes.items[idx].parent_start;
         const parent_count: usize = nodes.items[idx].parent_count;
@@ -1103,7 +1174,7 @@ pub fn mergeBase(repo: Repo, left_input: Oid, right_input: Oid) !?Oid {
                             nodes.items[p_idx].needs_repaint = true;
                             repaint_in_heap += 1;
                         }
-                        try heapPush(MergeBaseNode, repo.allocator, &heap, nodes.items, p_idx);
+                        try heapPush(MergeBaseNode, false, repo.allocator, &heap, nodes.items, p_idx);
                     }
                 }
             } else {
@@ -1125,7 +1196,7 @@ pub fn mergeBase(repo: Repo, left_input: Oid, right_input: Oid) !?Oid {
                     .needs_repaint = false,
                 });
                 try oid_to_idx.put(repo.allocator, parent_oid, new_idx);
-                try heapPush(MergeBaseNode, repo.allocator, &heap, nodes.items, new_idx);
+                try heapPush(MergeBaseNode, false, repo.allocator, &heap, nodes.items, new_idx);
                 if ((prop_flags & flag_stale) == 0) active_in_heap += 1;
             }
         }
@@ -1683,4 +1754,128 @@ test "commit-graph u32 fast paths for aheadBehind, mergeBase, contains, and reso
     try std.testing.expectEqual(oids[7], try resolveRev(repo, "HEAD^2"));
     try std.testing.expectEqual(oids[0], try resolveRev(repo, "HEAD^2~1"));
     try std.testing.expectEqual(oids[8], try resolveRev(repo, "HEAD~0"));
+}
+
+test "generation-ordered aheadBehindFast and mergeBaseFast handle clock skew and gen=0 fallback" {
+    const pack = @import("pack.zig");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const none: u32 = 0x70000000;
+    const oids: [5]Oid = .{
+        .{ 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        .{ 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
+        .{ 0x30, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 },
+        .{ 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3 },
+        .{ 0x50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4 },
+    };
+
+    // Case 1: severe timestamp clock skew (children have older timestamps than ancestors),
+    // valid strictly increasing generation numbers: 0 (root) <- 1 (base) <- 2 (left) <- 4 (tip), 1 <- 3 (right).
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, ".git/objects/info");
+
+        try writeSyntheticCommitGraph(
+            allocator,
+            io,
+            tmp.dir,
+            ".git/objects/info/commit-graph",
+            &oids,
+            &.{ none, 0, 1, 1, 2 },
+            &.{ none, none, none, none, none },
+            &.{ 1, 2, 3, 3, 4 },
+            &.{ 5000, 4000, 100, 3000, 50 },
+        );
+
+        const dir = try tmp.dir.openDir(io, ".", .{ .iterate = true });
+        defer dir.close(io);
+        const git = try dir.openDir(io, ".git", .{ .iterate = true });
+        defer git.close(io);
+        const common = try git.openDir(io, ".", .{ .iterate = true });
+        defer common.close(io);
+        const packs = try allocator.create(pack.Cache);
+        packs.* = .init;
+        defer {
+            packs.deinit(allocator, io);
+            allocator.destroy(packs);
+        }
+        const cg = try allocator.create(commit_graph.Chain);
+        cg.* = .init;
+        defer {
+            cg.deinit(allocator, io);
+            allocator.destroy(cg);
+        }
+        const repo: Repo = .{
+            .allocator = allocator,
+            .io = io,
+            .dir = dir,
+            .git = git,
+            .common = common,
+            .packs = packs,
+            .cg = cg,
+        };
+
+        const ab = try aheadBehind(repo, oids[4], oids[3]);
+        try std.testing.expectEqual(@as(usize, 2), ab.ahead);
+        try std.testing.expectEqual(@as(usize, 1), ab.behind);
+        const ab_anc = try aheadBehind(repo, oids[4], oids[1]);
+        try std.testing.expectEqual(@as(usize, 2), ab_anc.ahead);
+        try std.testing.expectEqual(@as(usize, 0), ab_anc.behind);
+        try std.testing.expectEqual(@as(?Oid, oids[1]), try mergeBase(repo, oids[4], oids[3]));
+        try std.testing.expectEqual(@as(?Oid, oids[1]), try mergeBase(repo, oids[4], oids[1]));
+    }
+
+    // Case 2: generation == 0 encountered mid-walk falls back cleanly to timestamp-ordered walk.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, ".git/objects/info");
+
+        try writeSyntheticCommitGraph(
+            allocator,
+            io,
+            tmp.dir,
+            ".git/objects/info/commit-graph",
+            &oids,
+            &.{ none, 0, 1, 1, 2 },
+            &.{ none, none, none, none, none },
+            &.{ 0, 0, 0, 3, 4 },
+            &.{ 100, 200, 300, 350, 400 },
+        );
+
+        const dir = try tmp.dir.openDir(io, ".", .{ .iterate = true });
+        defer dir.close(io);
+        const git = try dir.openDir(io, ".git", .{ .iterate = true });
+        defer git.close(io);
+        const common = try git.openDir(io, ".", .{ .iterate = true });
+        defer common.close(io);
+        const packs = try allocator.create(pack.Cache);
+        packs.* = .init;
+        defer {
+            packs.deinit(allocator, io);
+            allocator.destroy(packs);
+        }
+        const cg = try allocator.create(commit_graph.Chain);
+        cg.* = .init;
+        defer {
+            cg.deinit(allocator, io);
+            allocator.destroy(cg);
+        }
+        const repo: Repo = .{
+            .allocator = allocator,
+            .io = io,
+            .dir = dir,
+            .git = git,
+            .common = common,
+            .packs = packs,
+            .cg = cg,
+        };
+
+        const ab = try aheadBehind(repo, oids[4], oids[3]);
+        try std.testing.expectEqual(@as(usize, 2), ab.ahead);
+        try std.testing.expectEqual(@as(usize, 1), ab.behind);
+        try std.testing.expectEqual(@as(?Oid, oids[1]), try mergeBase(repo, oids[4], oids[3]));
+    }
 }
