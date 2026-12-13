@@ -73,18 +73,14 @@ pub fn applyDelta(allocator: std.mem.Allocator, base: []const u8, delta: []const
         if ((opcode & 0x80) != 0) {
             var offset: u32 = 0;
             var length: u32 = 0;
-            for (0..4) |i| {
-                const flag_shift = std.math.cast(u3, i) orelse return error.Overflow;
-                if ((opcode & (@as(u8, 1) << flag_shift)) != 0) {
-                    const shift = std.math.cast(u5, i * 8) orelse return error.Overflow;
-                    offset |= @as(u32, try cursor.byte()) << shift;
+            inline for (0..4) |i| {
+                if ((opcode & (@as(u8, 1) << i)) != 0) {
+                    offset |= @as(u32, try cursor.byte()) << (i * 8);
                 }
             }
-            for (0..3) |i| {
-                const flag_shift = std.math.cast(u3, i + 4) orelse return error.Overflow;
-                if ((opcode & (@as(u8, 1) << flag_shift)) != 0) {
-                    const shift = std.math.cast(u5, i * 8) orelse return error.Overflow;
-                    length |= @as(u32, try cursor.byte()) << shift;
+            inline for (0..3) |i| {
+                if ((opcode & (@as(u8, 1) << (i + 4))) != 0) {
+                    length |= @as(u32, try cursor.byte()) << (i * 8);
                 }
             }
             if (length == 0) length = 0x10000;

@@ -8,7 +8,7 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("ugit: {s}\n", .{@errorName(err)});
         std.process.exit(128);
     };
-    var buffer: [4096]u8 = undefined;
+    var buffer: [32768]u8 = undefined;
     var writer = std.Io.File.stdout().writer(init.io, &buffer);
     const code = @import("commands.zig").run(init.gpa, init.io, invocation, &writer.interface) catch |err| {
         switch (err) {

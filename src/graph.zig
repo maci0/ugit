@@ -13,8 +13,76 @@ pub const Commit = struct {
     parent_count: usize,
     timestamp: i64,
     author: []const u8,
+    author_time: i64 = 0,
+    author_tz: []const u8 = "+0000",
     message: []const u8,
 };
+
+pub const CommitHeader = struct {
+    tree: Oid,
+    parents: [max_parents]Oid,
+    parent_count: usize,
+    committer_time: i64,
+};
+
+pub const PeeledObject = struct {
+    oid: Oid,
+    object: Repo.Object,
+};
+
+pub const AheadBehind = struct {
+    ahead: usize,
+    behind: usize,
+};
+
+fn validTimezone(tz: []const u8) bool {
+    if (tz.len != 5) return false;
+    if (tz[0] != '+' and tz[0] != '-') return false;
+    for (tz[1..5]) |c| {
+        if (!std.ascii.isDigit(c)) return false;
+    }
+    return true;
+}
+
+/// Parses only the commit header up to the first blank line without scanning the message body
+/// or zeroing unused parent slots. Only `out.parents[0..out.parent_count]` are initialized.
+pub fn parseCommitHeader(data: []const u8, out: *CommitHeader) !void {
+    out.parent_count = 0;
+    out.committer_time = 0;
+    var has_tree = false;
+    var has_author = false;
+    var has_committer = false;
+    var found_separator = false;
+    var pos: usize = 0;
+    while (pos < data.len) {
+        const nl = std.mem.findScalarPos(u8, data, pos, '\n') orelse break;
+        const line = data[pos..nl];
+        pos = nl + 1;
+        if (line.len == 0) {
+            found_separator = true;
+            break;
+        }
+        if (std.mem.startsWith(u8, line, "tree ")) {
+            out.tree = try objects.parseOid(line[5..]);
+            has_tree = true;
+        } else if (std.mem.startsWith(u8, line, "parent ")) {
+            if (out.parent_count == max_parents) return error.TooManyParents;
+            out.parents[out.parent_count] = try objects.parseOid(line[7..]);
+            out.parent_count += 1;
+        } else if (std.mem.startsWith(u8, line, "author ")) {
+            const email = std.mem.find(u8, line, " <") orelse return error.InvalidCommit;
+            if (email < 7) return error.InvalidCommit;
+            has_author = true;
+        } else if (std.mem.startsWith(u8, line, "committer ")) {
+            const end_email = std.mem.find(u8, line, "> ") orelse return error.InvalidCommit;
+            const tail = line[end_email + 2 ..];
+            const space = std.mem.findScalar(u8, tail, ' ') orelse return error.InvalidCommit;
+            out.committer_time = try std.fmt.parseInt(i64, tail[0..space], 10);
+            has_committer = true;
+        }
+    }
+    if (!found_separator or !has_tree or !has_author or !has_committer) return error.InvalidCommit;
+}
 
 /// Returned slices borrow data. All wire fields are validated before use.
 pub fn parseCommit(data: []const u8) !Commit {
@@ -24,6 +92,8 @@ pub fn parseCommit(data: []const u8) !Commit {
         .parent_count = 0,
         .timestamp = 0,
         .author = "",
+        .author_time = 0,
+        .author_tz = "+0000",
         .message = "",
     };
     var has_tree = false;
@@ -44,6 +114,13 @@ pub fn parseCommit(data: []const u8) !Commit {
             const email = std.mem.find(u8, line, " <") orelse return error.InvalidCommit;
             if (email < 7) return error.InvalidCommit;
             result.author = line[7..email];
+            const end_email = std.mem.find(u8, line[email..], "> ") orelse return error.InvalidCommit;
+            const tail = line[email + end_email + 2 ..];
+            const space = std.mem.findScalar(u8, tail, ' ') orelse return error.InvalidCommit;
+            result.author_time = try std.fmt.parseInt(i64, tail[0..space], 10);
+            const tz = tail[space + 1 ..];
+            if (!validTimezone(tz)) return error.InvalidCommit;
+            result.author_tz = tz;
             has_author = true;
         } else if (std.mem.startsWith(u8, line, "committer ")) {
             const end_email = std.mem.find(u8, line, "> ") orelse return error.InvalidCommit;
@@ -57,21 +134,90 @@ pub fn parseCommit(data: []const u8) !Commit {
     return result;
 }
 
-pub fn peel(repo: Repo, start: Oid) !Oid {
+/// Peels tags to the target commit and returns both the commit OID and its loaded object.
+/// Caller frees `result.object.data` with `repo.allocator`.
+pub fn peelObject(repo: Repo, start: Oid) !PeeledObject {
     var oid = start;
     for (0..16) |_| {
         const object = try repo.object(oid);
-        defer repo.allocator.free(object.data);
         switch (object.kind) {
-            .commit => return oid,
+            .commit => return .{ .oid = oid, .object = object },
             .tag => {
+                defer repo.allocator.free(object.data);
                 if (!std.mem.startsWith(u8, object.data, "object ") or object.data.len < 48 or object.data[47] != '\n') return error.InvalidTag;
                 oid = try objects.parseOid(object.data[7..47]);
             },
-            .blob, .tree => return error.NotCommit,
+            .blob, .tree => {
+                repo.allocator.free(object.data);
+                return error.NotCommit;
+            },
         }
     }
     return error.TagChainTooDeep;
+}
+
+pub fn peel(repo: Repo, start: Oid) !Oid {
+    const peeled = try peelObject(repo, start);
+    repo.allocator.free(peeled.object.data);
+    return peeled.oid;
+}
+
+/// Resolves a revision with optional iterative `~[N]`, `^[N]`, and `^{commit}` suffixes.
+pub fn resolveRev(repo: Repo, input: []const u8) !objects.Oid {
+    const first_op = std.mem.findAny(u8, input, "~^") orelse return repo.resolve(input);
+    const ops = input[first_op..];
+    if (std.mem.eql(u8, ops, "^{commit}")) return repo.resolve(input);
+    if (first_op == 0) return error.UnknownRef;
+
+    var current = try repo.resolve(input[0..first_op]);
+    var pos: usize = 0;
+    var total_steps: usize = 0;
+    var header: CommitHeader = undefined;
+    while (pos < ops.len) {
+        const op = ops[pos];
+        pos += 1;
+        if (op == '~') {
+            const start = pos;
+            while (pos < ops.len and std.ascii.isDigit(ops[pos])) pos += 1;
+            const count: usize = if (pos == start) 1 else std.fmt.parseInt(usize, ops[start..pos], 10) catch return error.UnknownRef;
+            if (count == 0) {
+                current = try peel(repo, current);
+            } else {
+                total_steps = try std.math.add(usize, total_steps, count);
+                if (total_steps > max_commits) return error.TooManyCommits;
+                for (0..count) |_| {
+                    const peeled = try peelObject(repo, current);
+                    defer repo.allocator.free(peeled.object.data);
+                    try parseCommitHeader(peeled.object.data, &header);
+                    if (header.parent_count == 0) return error.UnknownRef;
+                    current = header.parents[0];
+                }
+            }
+        } else if (op == '^') {
+            if (std.mem.startsWith(u8, ops[pos..], "{commit}")) {
+                pos += 8;
+                current = try peel(repo, current);
+                continue;
+            }
+            const start = pos;
+            while (pos < ops.len and std.ascii.isDigit(ops[pos])) pos += 1;
+            const parent_num: usize = if (pos == start) 1 else std.fmt.parseInt(usize, ops[start..pos], 10) catch return error.UnknownRef;
+            if (parent_num == 0) {
+                current = try peel(repo, current);
+            } else {
+                total_steps = try std.math.add(usize, total_steps, 1);
+                if (total_steps > max_commits) return error.TooManyCommits;
+                const peeled = try peelObject(repo, current);
+                defer repo.allocator.free(peeled.object.data);
+                try parseCommitHeader(peeled.object.data, &header);
+                if (parent_num > header.parent_count) return error.UnknownRef;
+                current = header.parents[parent_num - 1];
+            }
+        } else {
+            return error.UnknownRef;
+        }
+    }
+    return current;
 }
 
 /// Returns owned OIDs, freed by the caller. Includes the starting commit.
@@ -79,62 +225,520 @@ pub fn reachable(repo: Repo, start: Oid) ![]Oid {
     var seen: std.AutoHashMapUnmanaged(Oid, void) = .empty;
     defer seen.deinit(repo.allocator);
     var pending: std.ArrayList(Oid) = .empty;
-    defer pending.deinit(repo.allocator);
-    try pending.append(repo.allocator, try peel(repo, start));
+    errdefer pending.deinit(repo.allocator);
+
+    const first = try peelObject(repo, start);
+    var first_object: ?Repo.Object = first.object;
+    defer if (first_object) |obj| repo.allocator.free(obj.data);
+
+    try seen.put(repo.allocator, first.oid, {});
+    try pending.append(repo.allocator, first.oid);
+
+    var header: CommitHeader = undefined;
     var cursor: usize = 0;
     while (cursor < pending.items.len) : (cursor += 1) {
         const oid = pending.items[cursor];
-        if (seen.contains(oid)) continue;
-        if (seen.count() >= max_commits) return error.TooManyCommits;
-        try seen.put(repo.allocator, oid, {});
-        const object = try repo.object(oid);
+        const object = if (first_object) |cached| blk: {
+            first_object = null;
+            break :blk cached;
+        } else try repo.object(oid);
         defer repo.allocator.free(object.data);
         if (object.kind != .commit) return error.NotCommit;
-        const commit = try parseCommit(object.data);
-        for (commit.parents[0..commit.parent_count]) |parent| {
-            if (pending.items.len >= max_commits * max_parents) return error.TooManyCommits;
-            if (!seen.contains(parent)) try pending.append(repo.allocator, parent);
+        try parseCommitHeader(object.data, &header);
+        for (header.parents[0..header.parent_count]) |parent| {
+            const gop = try seen.getOrPut(repo.allocator, parent);
+            if (gop.found_existing) continue;
+            if (pending.items.len >= max_commits) return error.TooManyCommits;
+            try pending.append(repo.allocator, parent);
         }
     }
-    const result = try repo.allocator.alloc(Oid, seen.count());
-    var keys = seen.keyIterator();
-    var index: usize = 0;
-    while (keys.next()) |oid| {
-        result[index] = oid.*;
-        index += 1;
-    }
-    return result;
+    return pending.toOwnedSlice(repo.allocator);
 }
 
 pub fn contains(repo: Repo, ancestor: Oid, descendant: Oid) !bool {
     const ancestor_commit = try peel(repo, ancestor);
-    const commits = try reachable(repo, descendant);
-    defer repo.allocator.free(commits);
-    for (commits) |oid| if (std.mem.eql(u8, &ancestor_commit, &oid)) return true;
+    const descendant_peeled = try peelObject(repo, descendant);
+    var first_object: ?Repo.Object = descendant_peeled.object;
+    defer if (first_object) |obj| repo.allocator.free(obj.data);
+
+    if (std.mem.eql(u8, &ancestor_commit, &descendant_peeled.oid)) return true;
+
+    var seen: std.AutoHashMapUnmanaged(Oid, void) = .empty;
+    defer seen.deinit(repo.allocator);
+    var pending: std.ArrayList(Oid) = .empty;
+    defer pending.deinit(repo.allocator);
+
+    try seen.put(repo.allocator, descendant_peeled.oid, {});
+    try pending.append(repo.allocator, descendant_peeled.oid);
+
+    var header: CommitHeader = undefined;
+    var cursor: usize = 0;
+    while (cursor < pending.items.len) : (cursor += 1) {
+        const oid = pending.items[cursor];
+        const object = if (first_object) |cached| blk: {
+            first_object = null;
+            break :blk cached;
+        } else try repo.object(oid);
+        defer repo.allocator.free(object.data);
+        if (object.kind != .commit) return error.NotCommit;
+        try parseCommitHeader(object.data, &header);
+        for (header.parents[0..header.parent_count]) |parent| {
+            if (std.mem.eql(u8, &parent, &ancestor_commit)) return true;
+            const gop = try seen.getOrPut(repo.allocator, parent);
+            if (gop.found_existing) continue;
+            if (pending.items.len >= max_commits) return error.TooManyCommits;
+            try pending.append(repo.allocator, parent);
+        }
+    }
     return false;
 }
 
-pub fn differenceCount(repo: Repo, excluded: ?Oid, tip: Oid) !usize {
-    const included = try reachable(repo, tip);
-    defer repo.allocator.free(included);
-    var excluded_set: std.AutoHashMapUnmanaged(Oid, void) = .empty;
-    defer excluded_set.deinit(repo.allocator);
-    if (excluded) |base| {
-        const excluded_oids = try reachable(repo, base);
-        defer repo.allocator.free(excluded_oids);
-        for (excluded_oids) |oid| try excluded_set.put(repo.allocator, oid, {});
+const WalkNode = struct {
+    time: i64,
+    parent_start: usize,
+    parent_count: u8,
+    color: u2,
+    in_heap: bool,
+    expanded: bool,
+    needs_repaint: bool,
+};
+
+fn heapPush(allocator: std.mem.Allocator, heap: *std.ArrayList(u32), nodes: []const WalkNode, index: u32) !void {
+    try heap.append(allocator, index);
+    var i = heap.items.len - 1;
+    while (i > 0) {
+        const parent = (i - 1) / 2;
+        if (nodes[heap.items[parent]].time >= nodes[heap.items[i]].time) break;
+        std.mem.swap(u32, &heap.items[parent], &heap.items[i]);
+        i = parent;
     }
-    var count: usize = 0;
-    for (included) |oid| if (!excluded_set.contains(oid)) {
-        count += 1;
-    };
-    return count;
 }
 
+fn heapPop(heap: *std.ArrayList(u32), nodes: []const WalkNode) ?u32 {
+    if (heap.items.len == 0) return null;
+    const top = heap.items[0];
+    const last = heap.pop() orelse return top;
+    if (heap.items.len == 0) return top;
+    heap.items[0] = last;
+    var i: usize = 0;
+    while (i * 2 + 1 < heap.items.len) {
+        const left = i * 2 + 1;
+        const right = left + 1;
+        var largest = left;
+        if (right < heap.items.len and nodes[heap.items[right]].time > nodes[heap.items[left]].time) {
+            largest = right;
+        }
+        if (nodes[heap.items[i]].time >= nodes[heap.items[largest]].time) break;
+        std.mem.swap(u32, &heap.items[i], &heap.items[largest]);
+        i = largest;
+    }
+    return top;
+}
+
+/// Computes commits reachable only from `left` (`ahead`) and only from `right` (`behind`)
+/// in a single bounded two-color timestamp-ordered walk.
+pub fn aheadBehind(repo: Repo, left: Oid, right: Oid) !AheadBehind {
+    const left_peeled = try peelObject(repo, left);
+    defer repo.allocator.free(left_peeled.object.data);
+    const right_peeled = try peelObject(repo, right);
+    defer repo.allocator.free(right_peeled.object.data);
+
+    if (std.mem.eql(u8, &left_peeled.oid, &right_peeled.oid)) {
+        return .{ .ahead = 0, .behind = 0 };
+    }
+
+    var oid_to_idx: std.AutoHashMapUnmanaged(Oid, u32) = .empty;
+    defer oid_to_idx.deinit(repo.allocator);
+    var nodes: std.ArrayList(WalkNode) = .empty;
+    defer nodes.deinit(repo.allocator);
+    var edges: std.ArrayList(Oid) = .empty;
+    defer edges.deinit(repo.allocator);
+    var heap: std.ArrayList(u32) = .empty;
+    defer heap.deinit(repo.allocator);
+
+    var header: CommitHeader = undefined;
+
+    try parseCommitHeader(left_peeled.object.data, &header);
+    const left_parent_start = edges.items.len;
+    try edges.appendSlice(repo.allocator, header.parents[0..header.parent_count]);
+    const left_parent_count = std.math.cast(u8, header.parent_count) orelse return error.TooManyParents;
+    try nodes.append(repo.allocator, .{
+        .time = header.committer_time,
+        .parent_start = left_parent_start,
+        .parent_count = left_parent_count,
+        .color = 1,
+        .in_heap = true,
+        .expanded = false,
+        .needs_repaint = false,
+    });
+    try oid_to_idx.put(repo.allocator, left_peeled.oid, 0);
+    try heapPush(repo.allocator, &heap, nodes.items, 0);
+
+    try parseCommitHeader(right_peeled.object.data, &header);
+    const right_parent_start = edges.items.len;
+    try edges.appendSlice(repo.allocator, header.parents[0..header.parent_count]);
+    const right_parent_count = std.math.cast(u8, header.parent_count) orelse return error.TooManyParents;
+    try nodes.append(repo.allocator, .{
+        .time = header.committer_time,
+        .parent_start = right_parent_start,
+        .parent_count = right_parent_count,
+        .color = 2,
+        .in_heap = true,
+        .expanded = false,
+        .needs_repaint = false,
+    });
+    try oid_to_idx.put(repo.allocator, right_peeled.oid, 1);
+    try heapPush(repo.allocator, &heap, nodes.items, 1);
+
+    var non_common_in_heap: usize = 2;
+    var repaint_in_heap: usize = 0;
+
+    const max_pops = max_commits * 2;
+    var pops: usize = 0;
+    while (non_common_in_heap > 0 or repaint_in_heap > 0) {
+        if (pops >= max_pops) return error.TooManyCommits;
+        pops += 1;
+        const idx = heapPop(&heap, nodes.items) orelse break;
+        const color = nodes.items[idx].color;
+        const parent_start = nodes.items[idx].parent_start;
+        const parent_count: usize = nodes.items[idx].parent_count;
+        nodes.items[idx].in_heap = false;
+        if (color != 3) {
+            non_common_in_heap -= 1;
+        } else if (nodes.items[idx].needs_repaint) {
+            nodes.items[idx].needs_repaint = false;
+            repaint_in_heap -= 1;
+        }
+        nodes.items[idx].expanded = true;
+
+        for (0..parent_count) |p_i| {
+            const parent_oid = edges.items[parent_start + p_i];
+            if (oid_to_idx.get(parent_oid)) |p_idx| {
+                const old_color = nodes.items[p_idx].color;
+                const new_color = old_color | color;
+                if (new_color != old_color) {
+                    nodes.items[p_idx].color = new_color;
+                    if (old_color != 3 and new_color == 3) {
+                        if (nodes.items[p_idx].in_heap) {
+                            non_common_in_heap -= 1;
+                            if (nodes.items[p_idx].expanded) {
+                                nodes.items[p_idx].needs_repaint = true;
+                                repaint_in_heap += 1;
+                            }
+                        } else if (nodes.items[p_idx].expanded) {
+                            nodes.items[p_idx].in_heap = true;
+                            nodes.items[p_idx].needs_repaint = true;
+                            repaint_in_heap += 1;
+                            try heapPush(repo.allocator, &heap, nodes.items, p_idx);
+                        }
+                    }
+                }
+            } else {
+                if (color == 3 and non_common_in_heap == 0) continue;
+                if (nodes.items.len >= max_commits) return error.TooManyCommits;
+                const object = try repo.object(parent_oid);
+                defer repo.allocator.free(object.data);
+                if (object.kind != .commit) return error.NotCommit;
+                try parseCommitHeader(object.data, &header);
+                const new_idx = std.math.cast(u32, nodes.items.len) orelse return error.TooManyCommits;
+                const new_parent_start = edges.items.len;
+                try edges.appendSlice(repo.allocator, header.parents[0..header.parent_count]);
+                const new_parent_count = std.math.cast(u8, header.parent_count) orelse return error.TooManyParents;
+                try nodes.append(repo.allocator, .{
+                    .time = header.committer_time,
+                    .parent_start = new_parent_start,
+                    .parent_count = new_parent_count,
+                    .color = color,
+                    .in_heap = true,
+                    .expanded = false,
+                    .needs_repaint = false,
+                });
+                try oid_to_idx.put(repo.allocator, parent_oid, new_idx);
+                try heapPush(repo.allocator, &heap, nodes.items, new_idx);
+                if (color != 3) non_common_in_heap += 1;
+            }
+        }
+    }
+
+    var ahead: usize = 0;
+    var behind: usize = 0;
+    for (nodes.items) |node| {
+        if (node.color == 1) ahead += 1 else if (node.color == 2) behind += 1;
+    }
+    return .{ .ahead = ahead, .behind = behind };
+}
+
+pub fn differenceCount(repo: Repo, excluded: ?Oid, tip: Oid) !usize {
+    if (excluded) |base| {
+        const counts = try aheadBehind(repo, tip, base);
+        return counts.ahead;
+    }
+    const included = try reachable(repo, tip);
+    defer repo.allocator.free(included);
+    return included.len;
+}
+
+/// In-memory commit graph rooted at a single tip for O(C + T) tag/describe queries.
+pub const CommitGraph = struct {
+    pub const Node = struct {
+        oid: Oid,
+        committer_time: i64,
+        parent_start: usize,
+        parent_count: u8,
+    };
+
+    nodes: []Node,
+    parents: []u32,
+    oid_to_index: std.AutoHashMapUnmanaged(Oid, u32),
+
+    pub fn build(repo: Repo, tip: Oid) !CommitGraph {
+        var oid_to_index: std.AutoHashMapUnmanaged(Oid, u32) = .empty;
+        errdefer oid_to_index.deinit(repo.allocator);
+        var nodes: std.ArrayList(Node) = .empty;
+        errdefer nodes.deinit(repo.allocator);
+        var parent_oids: std.ArrayList(Oid) = .empty;
+        defer parent_oids.deinit(repo.allocator);
+
+        const first = try peelObject(repo, tip);
+        var first_object: ?Repo.Object = first.object;
+        defer if (first_object) |obj| repo.allocator.free(obj.data);
+
+        try oid_to_index.put(repo.allocator, first.oid, 0);
+        try nodes.append(repo.allocator, .{
+            .oid = first.oid,
+            .committer_time = 0,
+            .parent_start = 0,
+            .parent_count = 0,
+        });
+
+        var header: CommitHeader = undefined;
+        var cursor: usize = 0;
+        while (cursor < nodes.items.len) : (cursor += 1) {
+            const oid = nodes.items[cursor].oid;
+            const object = if (first_object) |cached| blk: {
+                first_object = null;
+                break :blk cached;
+            } else try repo.object(oid);
+            defer repo.allocator.free(object.data);
+            if (object.kind != .commit) return error.NotCommit;
+            try parseCommitHeader(object.data, &header);
+
+            const p_start = parent_oids.items.len;
+            const p_count = std.math.cast(u8, header.parent_count) orelse return error.TooManyParents;
+            nodes.items[cursor].committer_time = header.committer_time;
+            nodes.items[cursor].parent_start = p_start;
+            nodes.items[cursor].parent_count = p_count;
+
+            for (header.parents[0..header.parent_count]) |parent| {
+                try parent_oids.append(repo.allocator, parent);
+                const gop = try oid_to_index.getOrPut(repo.allocator, parent);
+                if (gop.found_existing) continue;
+                if (nodes.items.len >= max_commits) return error.TooManyCommits;
+                const new_idx = std.math.cast(u32, nodes.items.len) orelse return error.TooManyCommits;
+                gop.value_ptr.* = new_idx;
+                try nodes.append(repo.allocator, .{
+                    .oid = parent,
+                    .committer_time = 0,
+                    .parent_start = 0,
+                    .parent_count = 0,
+                });
+            }
+        }
+
+        const parents = try repo.allocator.alloc(u32, parent_oids.items.len);
+        errdefer repo.allocator.free(parents);
+        for (parent_oids.items, 0..) |p_oid, i| {
+            parents[i] = oid_to_index.get(p_oid) orelse return error.InvalidCommit;
+        }
+        const owned_nodes = try nodes.toOwnedSlice(repo.allocator);
+        return .{
+            .nodes = owned_nodes,
+            .parents = parents,
+            .oid_to_index = oid_to_index,
+        };
+    }
+
+    pub fn deinit(self: *CommitGraph, allocator: std.mem.Allocator) void {
+        allocator.free(self.nodes);
+        allocator.free(self.parents);
+        self.oid_to_index.deinit(allocator);
+    }
+
+    pub fn indexOf(self: *const CommitGraph, oid: Oid) ?u32 {
+        return self.oid_to_index.get(oid);
+    }
+
+    pub fn contains(self: *const CommitGraph, oid: Oid) bool {
+        return self.oid_to_index.contains(oid);
+    }
+
+    /// Returns the number of commits in this graph not reachable from `ancestor_oid`,
+    /// or `null` if `ancestor_oid` is not in this graph.
+    pub fn distanceFrom(self: *const CommitGraph, allocator: std.mem.Allocator, ancestor_oid: Oid) !?usize {
+        const start_idx = self.oid_to_index.get(ancestor_oid) orelse return null;
+        if (start_idx == 0) return 0;
+
+        const visited = try allocator.alloc(bool, self.nodes.len);
+        defer allocator.free(visited);
+        @memset(visited, false);
+
+        var queue = try std.ArrayList(u32).initCapacity(allocator, @min(self.nodes.len, 256));
+        defer queue.deinit(allocator);
+
+        visited[start_idx] = true;
+        try queue.append(allocator, start_idx);
+
+        var cursor: usize = 0;
+        while (cursor < queue.items.len) : (cursor += 1) {
+            const idx = queue.items[cursor];
+            const node = self.nodes[idx];
+            const p_slice = self.parents[node.parent_start..][0..node.parent_count];
+            for (p_slice) |p_idx| {
+                if (visited[p_idx]) continue;
+                visited[p_idx] = true;
+                try queue.append(allocator, p_idx);
+            }
+        }
+        return self.nodes.len - queue.items.len;
+    }
+
+    /// Returns an owned boolean slice of length `self.nodes.len` where `result[i]` is true
+    /// iff `start_oid` is an ancestor of `self.nodes[i]`. Caller frees with `allocator`.
+    pub fn descendantsOf(self: *const CommitGraph, allocator: std.mem.Allocator, start_oid: Oid) ![]bool {
+        const result = try allocator.alloc(bool, self.nodes.len);
+        errdefer allocator.free(result);
+        @memset(result, false);
+
+        const start_idx = self.oid_to_index.get(start_oid) orelse return result;
+
+        // Build reverse adjacency list (parent -> children) in CSR layout.
+        const child_counts = try allocator.alloc(usize, self.nodes.len);
+        defer allocator.free(child_counts);
+        @memset(child_counts, 0);
+        for (self.parents) |p_idx| {
+            child_counts[p_idx] += 1;
+        }
+
+        const offsets = try allocator.alloc(usize, self.nodes.len + 1);
+        defer allocator.free(offsets);
+        var total: usize = 0;
+        for (child_counts, 0..) |count, i| {
+            offsets[i] = total;
+            total += count;
+        }
+        offsets[self.nodes.len] = total;
+
+        const children = try allocator.alloc(u32, total);
+        defer allocator.free(children);
+        const write_pos = try allocator.alloc(usize, self.nodes.len);
+        defer allocator.free(write_pos);
+        @memcpy(write_pos, offsets[0..self.nodes.len]);
+
+        for (self.nodes, 0..) |node, child_i| {
+            const child_idx = std.math.cast(u32, child_i) orelse return error.TooManyCommits;
+            const p_slice = self.parents[node.parent_start..][0..node.parent_count];
+            for (p_slice) |p_idx| {
+                children[write_pos[p_idx]] = child_idx;
+                write_pos[p_idx] += 1;
+            }
+        }
+
+        var queue = try std.ArrayList(u32).initCapacity(allocator, @min(self.nodes.len, 256));
+        defer queue.deinit(allocator);
+        result[start_idx] = true;
+        try queue.append(allocator, start_idx);
+
+        var cursor: usize = 0;
+        while (cursor < queue.items.len) : (cursor += 1) {
+            const idx = queue.items[cursor];
+            const c_slice = children[offsets[idx]..offsets[idx + 1]];
+            for (c_slice) |c_idx| {
+                if (result[c_idx]) continue;
+                result[c_idx] = true;
+                try queue.append(allocator, c_idx);
+            }
+        }
+        return result;
+    }
+};
+
 test "commit parser validates parent fields and borrows metadata" {
-    const parsed = try parseCommit("tree 0000000000000000000000000000000000000000\nauthor Test <test@example.invalid> 123 +0000\ncommitter Test <test@example.invalid> 123 +0000\n\nsubject\n\nbody\n");
+    _ = &resolveRev;
+    const parsed = try parseCommit("tree 0000000000000000000000000000000000000000\nauthor Test <test@example.invalid> 100 -0700\ncommitter Test <test@example.invalid> 123 +0000\n\nsubject\n\nbody\n");
     try std.testing.expectEqualStrings("Test", parsed.author);
+    try std.testing.expectEqual(@as(i64, 100), parsed.author_time);
+    try std.testing.expectEqualStrings("-0700", parsed.author_tz);
     try std.testing.expectEqual(@as(i64, 123), parsed.timestamp);
     try std.testing.expectEqualStrings("subject\n\nbody\n", parsed.message);
     try std.testing.expectError(error.InvalidCommit, parseCommit("author broken\n\nmessage"));
+    try std.testing.expectError(error.InvalidCommit, parseCommit("tree 0000000000000000000000000000000000000000\nauthor Test <test@example.invalid> 100 UTC\ncommitter Test <test@example.invalid> 123 +0000\n\nsubject\n"));
+}
+
+test "parseCommitHeader extracts tree, parents, and committer_time without scanning body" {
+    var header: CommitHeader = undefined;
+    try parseCommitHeader(
+        "tree 1111111111111111111111111111111111111111\n" ++
+            "parent 2222222222222222222222222222222222222222\n" ++
+            "parent 3333333333333333333333333333333333333333\n" ++
+            "author Test <test@example.invalid> 100 +0000\n" ++
+            "committer Test <test@example.invalid> 456 +0000\n\n" ++
+            "tree invalid_in_body\ncommitter broken\n",
+        &header,
+    );
+    try std.testing.expectEqual(@as(usize, 2), header.parent_count);
+    try std.testing.expectEqual(@as(i64, 456), header.committer_time);
+    try std.testing.expectEqual(try objects.parseOid("1111111111111111111111111111111111111111"), header.tree);
+    try std.testing.expectEqual(try objects.parseOid("2222222222222222222222222222222222222222"), header.parents[0]);
+    try std.testing.expectEqual(try objects.parseOid("3333333333333333333333333333333333333333"), header.parents[1]);
+    try std.testing.expectError(error.InvalidCommit, parseCommitHeader("tree 1111111111111111111111111111111111111111\n", &header));
+}
+
+test "CommitGraph computes distanceFrom and descendantsOf on a diamond DAG" {
+    _ = &CommitGraph.build;
+    const allocator = std.testing.allocator;
+    const oid0: Oid = @splat(0);
+    const oid1: Oid = @splat(1);
+    const oid2: Oid = @splat(2);
+    const oid3: Oid = @splat(3);
+    const missing: Oid = @splat(9);
+
+    // Diamond: 0 (tip) -> 1, 2; 1 -> 3; 2 -> 3 (root)
+    var cg: CommitGraph = .{ .nodes = &.{}, .parents = &.{}, .oid_to_index = .empty };
+    defer cg.deinit(allocator);
+
+    cg.nodes = try allocator.alloc(CommitGraph.Node, 4);
+    cg.nodes[0] = .{ .oid = oid0, .committer_time = 40, .parent_start = 0, .parent_count = 2 };
+    cg.nodes[1] = .{ .oid = oid1, .committer_time = 30, .parent_start = 2, .parent_count = 1 };
+    cg.nodes[2] = .{ .oid = oid2, .committer_time = 20, .parent_start = 3, .parent_count = 1 };
+    cg.nodes[3] = .{ .oid = oid3, .committer_time = 10, .parent_start = 4, .parent_count = 0 };
+
+    cg.parents = try allocator.alloc(u32, 4);
+    cg.parents[0] = 1;
+    cg.parents[1] = 2;
+    cg.parents[2] = 3;
+    cg.parents[3] = 3;
+
+    try cg.oid_to_index.put(allocator, oid0, 0);
+    try cg.oid_to_index.put(allocator, oid1, 1);
+    try cg.oid_to_index.put(allocator, oid2, 2);
+    try cg.oid_to_index.put(allocator, oid3, 3);
+
+    try std.testing.expect(cg.contains(oid3));
+    try std.testing.expect(!cg.contains(missing));
+    try std.testing.expectEqual(@as(?u32, 2), cg.indexOf(oid2));
+    try std.testing.expectEqual(@as(?usize, 0), try cg.distanceFrom(allocator, oid0));
+    try std.testing.expectEqual(@as(?usize, 2), try cg.distanceFrom(allocator, oid1));
+    try std.testing.expectEqual(@as(?usize, 3), try cg.distanceFrom(allocator, oid3));
+    try std.testing.expectEqual(@as(?usize, null), try cg.distanceFrom(allocator, missing));
+
+    const desc1 = try cg.descendantsOf(allocator, oid1);
+    defer allocator.free(desc1);
+    try std.testing.expect(desc1[0]);
+    try std.testing.expect(desc1[1]);
+    try std.testing.expect(!desc1[2]);
+    try std.testing.expect(!desc1[3]);
+
+    const desc3 = try cg.descendantsOf(allocator, oid3);
+    defer allocator.free(desc3);
+    for (desc3) |v| try std.testing.expect(v);
 }

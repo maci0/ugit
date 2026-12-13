@@ -6,19 +6,36 @@ const graph = @import("graph.zig");
 const objects = @import("objects.zig");
 
 pub const max_entries: usize = 100000;
-pub const Entry = struct { path: []const u8, oid: objects.Oid, mode: u32 };
+
+pub const Entry = struct {
+    path: []const u8,
+    oid: objects.Oid,
+    mode: u32,
+    ctime_sec: u32 = 0,
+    ctime_nsec: u32 = 0,
+    mtime_sec: u32 = 0,
+    mtime_nsec: u32 = 0,
+    dev: u32 = 0,
+    ino: u32 = 0,
+    uid: u32 = 0,
+    gid: u32 = 0,
+    file_size: u32 = 0,
+    has_stat: bool = false,
+};
+
+pub const IndexData = struct {
+    entries: []Entry,
+    mtime_ns: i96,
+};
+
+pub const EntryInspection = struct {
+    mode: ?u32,
+    oid: ?objects.Oid,
+};
 
 pub fn free(repo: Repo, entries: []Entry) void {
     for (entries) |entry| repo.allocator.free(entry.path);
     repo.allocator.free(entries);
-}
-
-fn append(repo: Repo, entries: *std.ArrayList(Entry), path: []const u8, oid: objects.Oid, mode: u32) !void {
-    if (entries.items.len >= max_entries) return error.TooManyFiles;
-    if (!validPath(path)) return error.UnsafeTreePath;
-    const copy = try repo.allocator.dupe(u8, path);
-    errdefer repo.allocator.free(copy);
-    try entries.append(repo.allocator, .{ .path = copy, .oid = oid, .mode = mode });
 }
 
 pub fn validPath(path: []const u8) bool {
@@ -30,9 +47,11 @@ pub fn validPath(path: []const u8) bool {
 
 /// Caller releases the returned entries with free.
 pub fn tree(repo: Repo, commit_oid: objects.Oid) ![]Entry {
-    const commit_object = try repo.object(try graph.peel(repo, commit_oid));
-    defer repo.allocator.free(commit_object.data);
-    const commit = try graph.parseCommit(commit_object.data);
+    const peeled = try graph.peelObject(repo, commit_oid);
+    defer repo.allocator.free(peeled.object.data);
+    var header: graph.CommitHeader = undefined;
+    try graph.parseCommitHeader(peeled.object.data, &header);
+
     const Pending = struct { oid: objects.Oid, path: []const u8 };
     var pending: std.ArrayList(Pending) = .empty;
     defer {
@@ -42,12 +61,15 @@ pub fn tree(repo: Repo, commit_oid: objects.Oid) ![]Entry {
     try pending.ensureUnusedCapacity(repo.allocator, 1);
     // misra-lint: allow try_before_release Ownership moves into pending without a fallible step; pending's defer frees every path.
     const root_path = try repo.allocator.dupe(u8, "");
-    pending.appendAssumeCapacity(.{ .oid = commit.tree, .path = root_path });
+    pending.appendAssumeCapacity(.{ .oid = header.tree, .path = root_path });
+
     var result: std.ArrayList(Entry) = .empty;
     errdefer {
         for (result.items) |item| repo.allocator.free(item.path);
         result.deinit(repo.allocator);
     }
+
+    var path_buf: [4096]u8 = undefined;
     var next: usize = 0;
     while (next < pending.items.len) : (next += 1) {
         const item = pending.items[next];
@@ -63,8 +85,11 @@ pub fn tree(repo: Repo, commit_oid: objects.Oid) ![]Entry {
             const mode = try std.fmt.parseInt(u32, rest[0..space], 8);
             const name = rest[space + 1 .. zero];
             if (std.mem.findScalar(u8, name, '/') != null or !validPath(name)) return error.UnsafeTreePath;
-            const path = try repo.allocator.print("{s}{s}{s}", .{ item.path, if (item.path.len == 0) "" else "/", name });
-            defer repo.allocator.free(path);
+            const path = std.mem.print(&path_buf, "{s}{s}{s}", .{
+                item.path,
+                if (item.path.len == 0) "" else "/",
+                name,
+            }) catch return error.UnsafeTreePath;
             const oid: objects.Oid = rest[zero + 1 ..][0..20].*;
             if (mode == 0o40000) {
                 if (pending.items.len >= max_entries) return error.TooManyFiles;
@@ -72,7 +97,10 @@ pub fn tree(repo: Repo, commit_oid: objects.Oid) ![]Entry {
                 errdefer repo.allocator.free(path_copy);
                 try pending.append(repo.allocator, .{ .oid = oid, .path = path_copy });
             } else if (mode == 0o100644 or mode == 0o100755 or mode == 0o120000) {
-                try append(repo, &result, path, oid, mode);
+                if (result.items.len >= max_entries) return error.TooManyFiles;
+                const path_copy = try repo.allocator.dupe(u8, path);
+                errdefer repo.allocator.free(path_copy);
+                try result.append(repo.allocator, .{ .path = path_copy, .oid = oid, .mode = mode });
             } else return error.UnsupportedTreeMode;
             position += zero + 21;
         }
@@ -91,13 +119,20 @@ fn less(_: void, a: Entry, b: Entry) bool {
     return std.mem.order(u8, a.path, b.path) == .lt;
 }
 
-/// Caller releases the returned entries with free. Accepts Git index versions 2/3.
-pub fn index(repo: Repo) ![]Entry {
-    const bytes = repo.read("index") catch |err| switch (err) {
-        error.FileNotFound => return repo.allocator.alloc(Entry, 0),
+/// Caller releases `result.entries` with `free`. Accepts Git index versions 2/3.
+/// Also returns the index file's modification time in nanoseconds for racy-git checks.
+pub fn indexWithMeta(repo: Repo) !IndexData {
+    const file = repo.git.openFile(repo.io, "index", .{}) catch |err| switch (err) {
+        error.FileNotFound => return .{ .entries = try repo.allocator.alloc(Entry, 0), .mtime_ns = 0 },
         else => return err,
     };
+    defer file.close(repo.io);
+    const stat = try file.stat(repo.io);
+    var read_buf: [16384]u8 = undefined;
+    var file_reader = file.reader(repo.io, &read_buf);
+    const bytes = try file_reader.interface.allocRemaining(repo.allocator, .limited(Repo.max_file_bytes));
     defer repo.allocator.free(bytes);
+
     if (bytes.len < 32 or !std.mem.eql(u8, bytes[0..4], "DIRC")) return error.InvalidIndex;
     const version = std.mem.readInt(u32, bytes[4..8], .big);
     if (version != 2 and version != 3) return error.UnsupportedIndexVersion;
@@ -106,28 +141,77 @@ pub fn index(repo: Repo) ![]Entry {
     if (!std.mem.eql(u8, &digest, bytes[bytes.len - 20 ..])) return error.InvalidIndex;
     const count = std.mem.readInt(u32, bytes[8..12], .big);
     if (count > max_entries) return error.TooManyFiles;
-    var entries: std.ArrayList(Entry) = .empty;
+
+    var entries = try std.ArrayList(Entry).initCapacity(repo.allocator, count);
     errdefer {
         for (entries.items) |entry| repo.allocator.free(entry.path);
         entries.deinit(repo.allocator);
     }
+
+    const body_end = bytes.len - 20;
     var offset: usize = 12;
     for (0..count) |_| {
-        if (offset > bytes.len - 20 or bytes.len - 20 - offset < 63) return error.InvalidIndex;
+        if (offset > body_end or body_end - offset < 63) return error.InvalidIndex;
         const header = bytes[offset..][0..62];
         const flags = std.mem.readInt(u16, header[60..62], .big);
         if ((flags & 0x3000) != 0) return error.UnmergedIndex;
         const extra: usize = if ((flags & 0x4000) != 0) 2 else 0;
         const name_start = offset + 62 + extra;
-        if (name_start >= bytes.len - 20) return error.InvalidIndex;
-        const length = std.mem.findScalar(u8, bytes[name_start .. bytes.len - 20], 0) orelse return error.InvalidIndex;
+        if (name_start >= body_end) return error.InvalidIndex;
+
+        const flag_len: usize = flags & 0x0fff;
+        const remaining = body_end - name_start;
+        const length = if (flag_len < 0x0fff) blk: {
+            if (flag_len >= remaining or bytes[name_start + flag_len] != 0) return error.InvalidIndex;
+            break :blk flag_len;
+        } else std.mem.findScalar(u8, bytes[name_start..body_end], 0) orelse return error.InvalidIndex;
+
         if (length > 4096) return error.UnsafeTreePath;
-        try append(repo, &entries, bytes[name_start..][0..length], header[40..60].*, std.mem.readInt(u32, header[24..28], .big));
+        const name = bytes[name_start..][0..length];
+        if (!validPath(name)) return error.UnsafeTreePath;
+
+        const ctime_sec = std.mem.readInt(u32, header[0..4], .big);
+        const ctime_nsec = std.mem.readInt(u32, header[4..8], .big);
+        const mtime_sec = std.mem.readInt(u32, header[8..12], .big);
+        const mtime_nsec = std.mem.readInt(u32, header[12..16], .big);
+        const dev = std.mem.readInt(u32, header[16..20], .big);
+        const ino = std.mem.readInt(u32, header[20..24], .big);
+        const mode = std.mem.readInt(u32, header[24..28], .big);
+        const uid = std.mem.readInt(u32, header[28..32], .big);
+        const gid = std.mem.readInt(u32, header[32..36], .big);
+        const file_size = std.mem.readInt(u32, header[36..40], .big);
+        const has_stat = (mtime_sec != 0 or file_size != 0 or ino != 0);
+
+        const copy = try repo.allocator.dupe(u8, name);
+        entries.appendAssumeCapacity(.{
+            .path = copy,
+            .oid = header[40..60].*,
+            .mode = mode,
+            .ctime_sec = ctime_sec,
+            .ctime_nsec = ctime_nsec,
+            .mtime_sec = mtime_sec,
+            .mtime_nsec = mtime_nsec,
+            .dev = dev,
+            .ino = ino,
+            .uid = uid,
+            .gid = gid,
+            .file_size = file_size,
+            .has_stat = has_stat,
+        });
         const entry_size = 62 + extra + length + 1;
         offset += (entry_size + 7) & ~@as(usize, 7);
     }
-    if (offset > bytes.len - 20) return error.InvalidIndex;
-    return entries.toOwnedSlice(repo.allocator);
+    if (offset > body_end) return error.InvalidIndex;
+    return .{
+        .entries = try entries.toOwnedSlice(repo.allocator),
+        .mtime_ns = stat.mtime.nanoseconds,
+    };
+}
+
+/// Caller releases the returned entries with free. Accepts Git index versions 2/3.
+pub fn index(repo: Repo) ![]Entry {
+    const data = try indexWithMeta(repo);
+    return data.entries;
 }
 
 pub const Parent = struct {
@@ -156,6 +240,172 @@ pub fn parent(repo: Repo, path: []const u8, create: bool) !Parent {
     return .{ .dir = dir, .name = name };
 }
 
+/// Bounded stack of open worktree directory handles (never follows symlinks).
+/// Reuses open parent handles across sorted paths.
+pub const DirCache = struct {
+    pub const max_depth: usize = 256;
+
+    const Frame = struct {
+        dir: std.Io.Dir,
+        prefix_len: usize,
+    };
+
+    io: std.Io,
+    root: std.Io.Dir,
+    path_buf: [4096]u8 = undefined,
+    path_len: usize = 0,
+    frames: [max_depth]Frame = undefined,
+    depth: usize = 0,
+
+    pub fn init(repo: Repo) DirCache {
+        return .{
+            .io = repo.io,
+            .root = repo.dir,
+        };
+    }
+
+    pub fn deinit(self: *DirCache) void {
+        while (self.depth > 0) {
+            self.depth -= 1;
+            self.frames[self.depth].dir.close(self.io);
+        }
+        self.path_len = 0;
+    }
+
+    /// Resolves parent directory for `path` without following symlinks.
+    /// Returned `dir` handle is borrowed from `self` until the next `resolveParent` or `deinit`.
+    pub fn resolveParent(self: *DirCache, path: []const u8) !Parent {
+        if (!validPath(path)) return error.UnsafeTreePath;
+        const last_slash = std.mem.findScalarLast(u8, path, '/') orelse {
+            return .{ .dir = self.root, .name = path };
+        };
+        const dir_path = path[0..last_slash];
+        const name = path[last_slash + 1 ..];
+
+        while (self.depth > 0) {
+            const top = self.frames[self.depth - 1];
+            if (dir_path.len >= top.prefix_len and
+                std.mem.eql(u8, dir_path[0..top.prefix_len], self.path_buf[0..top.prefix_len]) and
+                (dir_path.len == top.prefix_len or dir_path[top.prefix_len] == '/'))
+            {
+                break;
+            }
+            self.depth -= 1;
+            self.frames[self.depth].dir.close(self.io);
+        }
+        self.path_len = if (self.depth > 0) self.frames[self.depth - 1].prefix_len else 0;
+
+        if (self.path_len == dir_path.len) {
+            return .{ .dir = self.frames[self.depth - 1].dir, .name = name };
+        }
+
+        const rest = if (self.path_len == 0) dir_path else dir_path[self.path_len + 1 ..];
+        var parts = std.mem.splitScalar(u8, rest, '/');
+        while (parts.next()) |part| {
+            if (self.depth >= max_depth) return error.PathTooDeep;
+            const current_dir = if (self.depth == 0) self.root else self.frames[self.depth - 1].dir;
+            const child = try current_dir.openDir(self.io, part, .{ .follow_symlinks = false });
+            errdefer child.close(self.io);
+            const extra_slash: usize = if (self.path_len > 0) 1 else 0;
+            const next_len = try std.math.add(usize, self.path_len, extra_slash + part.len);
+            if (next_len > self.path_buf.len) return error.UnsafeTreePath;
+            if (extra_slash == 1) {
+                self.path_buf[self.path_len] = '/';
+                self.path_len += 1;
+            }
+            @memcpy(self.path_buf[self.path_len..][0..part.len], part);
+            self.path_len += part.len;
+            self.frames[self.depth] = .{ .dir = child, .prefix_len = self.path_len };
+            self.depth += 1;
+        }
+        return .{ .dir = self.frames[self.depth - 1].dir, .name = name };
+    }
+};
+
+fn hashOpenFile(io: std.Io, file: std.Io.File, expected_size: u64) !objects.Oid {
+    if (expected_size > objects.max_object_bytes) return error.ObjectTooLarge;
+    var header_buf: [64]u8 = undefined;
+    const header = try std.mem.print(&header_buf, "blob {d}\x00", .{expected_size});
+    var sha = std.crypto.hash.Sha1.init(.{});
+    sha.update(header);
+
+    var read_buf: [16384]u8 = undefined;
+    var total_read: u64 = 0;
+    var zero_reads: usize = 0;
+    while (total_read <= expected_size) {
+        const n = file.readStreaming(io, &.{&read_buf}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        if (n == 0) {
+            zero_reads += 1;
+            if (zero_reads >= 16) return error.InputOutput;
+            continue;
+        }
+        zero_reads = 0;
+        total_read = try std.math.add(u64, total_read, n);
+        if (total_read > objects.max_object_bytes) return error.ObjectTooLarge;
+        sha.update(read_buf[0..n]);
+    }
+    if (total_read != expected_size) return error.InvalidObject;
+    return sha.finalResult();
+}
+
+fn statMatchesEntry(stat: std.Io.File.Stat, entry: Entry, mode: u32, index_mtime_ns: ?i96) bool {
+    if (!entry.has_stat) return false;
+    if (entry.mode != mode) return false;
+    if (stat.size != entry.file_size) return false;
+    if (entry.ino != 0 and @as(u32, @truncate(stat.inode)) != entry.ino) return false;
+    const idx_ns = index_mtime_ns orelse return false;
+    if (stat.mtime.nanoseconds < 0 or idx_ns <= 0) return false;
+    if (stat.mtime.nanoseconds >= idx_ns) return false;
+
+    const u_ns = std.math.cast(u96, stat.mtime.nanoseconds) orelse return false;
+    const sec = u_ns / std.time.ns_per_s;
+    const nsec = u_ns % std.time.ns_per_s;
+    if (sec != entry.mtime_sec) return false;
+    if (entry.mtime_nsec != 0) {
+        return nsec == entry.mtime_nsec;
+    }
+    const u_idx_ns = std.math.cast(u96, idx_ns) orelse return false;
+    const idx_sec = u_idx_ns / std.time.ns_per_s;
+    return sec < idx_sec;
+}
+
+fn modeFromStat(stat: std.Io.File.Stat) ?u32 {
+    return switch (stat.kind) {
+        .sym_link => 0o120000,
+        .file => if ((stat.permissions.toMode() & 0o111) != 0) @as(u32, 0o100755) else @as(u32, 0o100644),
+        .block_device, .character_device, .directory, .named_pipe, .unix_domain_socket, .whiteout, .door, .event_port, .unknown => null,
+    };
+}
+
+/// Inspects a worktree entry using a shared `DirCache` and optional index mtime for stat-cache hits.
+/// When `entry.has_stat` matches `(mode, mtime, size, ino)` and is strictly older than `index_mtime_ns`,
+/// returns `entry.oid` without opening or hashing the file.
+pub fn inspectEntry(repo: Repo, dir_cache: *DirCache, entry: Entry, index_mtime_ns: ?i96) !EntryInspection {
+    const p = dir_cache.resolveParent(entry.path) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir, error.SymLinkLoop => return .{ .mode = null, .oid = null },
+        else => return err,
+    };
+    const stat = p.dir.statFile(repo.io, p.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return .{ .mode = null, .oid = null },
+        else => return err,
+    };
+    const mode = modeFromStat(stat) orelse return .{ .mode = null, .oid = null };
+    if (stat.kind == .sym_link) {
+        var buf: [4096]u8 = undefined;
+        const length = try p.dir.readLink(repo.io, p.name, &buf);
+        return .{ .mode = mode, .oid = try objects.hash(.blob, buf[0..length]) };
+    }
+    if (statMatchesEntry(stat, entry, mode, index_mtime_ns)) {
+        return .{ .mode = mode, .oid = entry.oid };
+    }
+    const file = try p.dir.openFile(repo.io, p.name, .{});
+    defer file.close(repo.io);
+    return .{ .mode = mode, .oid = try hashOpenFile(repo.io, file, stat.size) };
+}
+
 pub fn worktreeOid(repo: Repo, entry: Entry) !?objects.Oid {
     const p = parent(repo, entry.path, false) catch |err| switch (err) {
         error.FileNotFound, error.NotDir, error.SymLinkLoop => return null,
@@ -172,34 +422,120 @@ pub fn worktreeOid(repo: Repo, entry: Entry) !?objects.Oid {
         return try objects.hash(.blob, buf[0..length]);
     }
     if (stat.kind != .file) return null;
-    const data = try p.dir.readFileAlloc(repo.io, p.name, repo.allocator, .limited(objects.max_object_bytes));
-    defer repo.allocator.free(data);
-    return try objects.hash(.blob, data);
+    const file = try p.dir.openFile(repo.io, p.name, .{});
+    defer file.close(repo.io);
+    return try hashOpenFile(repo.io, file, stat.size);
+}
+
+const IndexWriter = struct {
+    io: std.Io,
+    file: std.Io.File,
+    sha: std.crypto.hash.Sha1,
+    buf: [16384]u8,
+    len: usize,
+
+    fn init(io: std.Io, file: std.Io.File) IndexWriter {
+        return .{
+            .io = io,
+            .file = file,
+            .sha = std.crypto.hash.Sha1.init(.{}),
+            .buf = undefined,
+            .len = 0,
+        };
+    }
+
+    fn writeAll(self: *IndexWriter, bytes: []const u8) !void {
+        self.sha.update(bytes);
+        try self.writeRaw(bytes);
+    }
+
+    fn writeRaw(self: *IndexWriter, bytes: []const u8) !void {
+        var slice = bytes;
+        while (slice.len > 0) {
+            if (self.len == self.buf.len) try self.flush();
+            const take = @min(slice.len, self.buf.len - self.len);
+            @memcpy(self.buf[self.len..][0..take], slice[0..take]);
+            self.len += take;
+            slice = slice[take..];
+        }
+    }
+
+    fn flush(self: *IndexWriter) !void {
+        if (self.len == 0) return;
+        try self.file.writeStreamingAll(self.io, self.buf[0..self.len]);
+        self.len = 0;
+    }
+};
+
+fn splitTimestamp(ns: i96) struct { sec: u32, nsec: u32 } {
+    if (ns <= 0) return .{ .sec = 0, .nsec = 0 };
+    const u_ns = std.math.cast(u96, ns) orelse return .{ .sec = 0, .nsec = 0 };
+    return .{
+        .sec = @truncate(u_ns / std.time.ns_per_s),
+        .nsec = @truncate(u_ns % std.time.ns_per_s),
+    };
 }
 
 pub fn writeIndex(repo: Repo, entries: []const Entry, lock: std.Io.File) !void {
-    var bytes: std.Io.Writer.Allocating = .init(repo.allocator);
-    defer bytes.deinit();
-    try bytes.writer.writeAll("DIRC\x00\x00\x00\x02");
+    var writer = IndexWriter.init(repo.io, lock);
+    var dir_cache = DirCache.init(repo);
+    defer dir_cache.deinit();
+
+    var file_header: [12]u8 = undefined;
+    @memcpy(file_header[0..8], "DIRC\x00\x00\x00\x02");
     const count = std.math.cast(u32, entries.len) orelse return error.TooManyFiles;
-    try bytes.writer.writeInt(u32, count, .big);
+    std.mem.writeInt(u32, file_header[8..12], count, .big);
+    try writer.writeAll(&file_header);
+
+    const zeros: [8]u8 = @splat(0);
     for (entries) |entry| {
-        const start = bytes.written().len;
         var header: [62]u8 = @splat(0);
+        if (entry.has_stat) {
+            std.mem.writeInt(u32, header[0..4], entry.ctime_sec, .big);
+            std.mem.writeInt(u32, header[4..8], entry.ctime_nsec, .big);
+            std.mem.writeInt(u32, header[8..12], entry.mtime_sec, .big);
+            std.mem.writeInt(u32, header[12..16], entry.mtime_nsec, .big);
+            std.mem.writeInt(u32, header[16..20], entry.dev, .big);
+            std.mem.writeInt(u32, header[20..24], entry.ino, .big);
+            std.mem.writeInt(u32, header[28..32], entry.uid, .big);
+            std.mem.writeInt(u32, header[32..36], entry.gid, .big);
+            std.mem.writeInt(u32, header[36..40], entry.file_size, .big);
+        } else if (dir_cache.resolveParent(entry.path)) |p| {
+            const stat_opt: ?std.Io.File.Stat = p.dir.statFile(repo.io, p.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => null,
+                else => return err,
+            };
+            if (stat_opt) |stat| {
+                if (stat.kind == .file or stat.kind == .sym_link) {
+                    const ctime = splitTimestamp(stat.ctime.nanoseconds);
+                    const mtime = splitTimestamp(stat.mtime.nanoseconds);
+                    std.mem.writeInt(u32, header[0..4], ctime.sec, .big);
+                    std.mem.writeInt(u32, header[4..8], ctime.nsec, .big);
+                    std.mem.writeInt(u32, header[8..12], mtime.sec, .big);
+                    std.mem.writeInt(u32, header[12..16], mtime.nsec, .big);
+                    std.mem.writeInt(u32, header[20..24], @truncate(stat.inode), .big);
+                    std.mem.writeInt(u32, header[36..40], @truncate(stat.size), .big);
+                }
+            }
+        } else |err| switch (err) {
+            error.FileNotFound, error.NotDir, error.SymLinkLoop => {},
+            else => return err,
+        }
+
         std.mem.writeInt(u32, header[24..28], entry.mode, .big);
         @memcpy(header[40..60], &entry.oid);
         const length = std.math.cast(u16, @min(entry.path.len, 0xfff)) orelse return error.UnsafeTreePath;
         std.mem.writeInt(u16, header[60..62], length, .big);
-        try bytes.writer.writeAll(&header);
-        try bytes.writer.writeAll(entry.path);
-        try bytes.writer.writeByte(0);
-        const remainder = (bytes.written().len - start) % 8;
-        if (remainder != 0) try bytes.writer.splatByteAll(0, 8 - remainder);
+
+        try writer.writeAll(&header);
+        try writer.writeAll(entry.path);
+        const entry_len = 62 + entry.path.len + 1;
+        const pad = (8 - (entry_len % 8)) % 8;
+        try writer.writeAll(zeros[0 .. 1 + pad]);
     }
-    var digest: objects.Oid = undefined;
-    std.crypto.hash.Sha1.hash(bytes.written(), &digest, .{});
-    try bytes.writer.writeAll(&digest);
-    try lock.writeStreamingAll(repo.io, bytes.written());
+    const digest = writer.sha.finalResult();
+    try writer.writeRaw(&digest);
+    try writer.flush();
     try lock.sync(repo.io);
     try repo.git.rename("index.lock", repo.git, "index", repo.io);
 }
@@ -208,8 +544,8 @@ pub fn writeIndex(repo: Repo, entries: []const Entry, lock: std.Io.File) !void {
 pub fn install(repo: Repo, entry: Entry, data: []const u8) !void {
     const p = try parent(repo, entry.path, true);
     defer p.dir.close(repo.io);
-    const temporary = try repo.allocator.print(".ugit-{s}.lock", .{p.name});
-    defer repo.allocator.free(temporary);
+    var temp_buf: [512]u8 = undefined;
+    const temporary = std.mem.print(&temp_buf, ".ugit-{s}.lock", .{p.name}) catch return error.UnsafeTreePath;
     var renamed = false;
     defer if (!renamed) p.dir.deleteFile(repo.io, temporary) catch |err| std.log.err("remove worktree lock: {s}", .{@errorName(err)});
     if (entry.mode == 0o120000) {
@@ -220,7 +556,6 @@ pub fn install(repo: Repo, entry: Entry, data: []const u8) !void {
         defer file.close(repo.io);
         try file.writeStreamingAll(repo.io, data);
         try file.setPermissions(repo.io, if (entry.mode == 0o100755) .fromMode(0o755) else .fromMode(0o644));
-        try file.sync(repo.io);
     }
     try p.dir.rename(temporary, p.dir, p.name, repo.io);
     renamed = true;
@@ -229,6 +564,39 @@ pub fn install(repo: Repo, entry: Entry, data: []const u8) !void {
 test "tree paths cannot target Git metadata or escape worktree" {
     for ([_][]const u8{ ".git/config", "a/.GIT/hooks", "../file", "a//b", "/absolute" }) |path| try std.testing.expect(!validPath(path));
     try std.testing.expect(validPath("src/main.zig"));
+}
+
+test "stat cache honors racy-git boundary and metadata match" {
+    _ = &inspectEntry;
+    const entry: Entry = .{
+        .path = "a.txt",
+        .oid = @splat(0),
+        .mode = 0o100644,
+        .mtime_sec = 100,
+        .mtime_nsec = 500,
+        .ino = 42,
+        .file_size = 12,
+        .has_stat = true,
+    };
+    const stat: std.Io.File.Stat = .{
+        .inode = 42,
+        .nlink = 1,
+        .size = 12,
+        .permissions = .fromMode(0o644),
+        .kind = .file,
+        .atime = null,
+        .mtime = .{ .nanoseconds = 100 * std.time.ns_per_s + 500 },
+        .ctime = .{ .nanoseconds = 100 * std.time.ns_per_s + 500 },
+        .block_size = 4096,
+    };
+    // Strictly older than index mtime -> cache hit
+    try std.testing.expect(statMatchesEntry(stat, entry, 0o100644, 100 * std.time.ns_per_s + 501));
+    // Same timestamp as index (racy git) -> cache miss
+    try std.testing.expect(!statMatchesEntry(stat, entry, 0o100644, 100 * std.time.ns_per_s + 500));
+    // Mode mismatch -> cache miss
+    try std.testing.expect(!statMatchesEntry(stat, entry, 0o100755, 101 * std.time.ns_per_s));
+    // No index mtime -> cache miss
+    try std.testing.expect(!statMatchesEntry(stat, entry, 0o100644, null));
 }
 
 pub fn fileMode(repo: Repo, path: []const u8) !?u32 {
@@ -241,9 +609,5 @@ pub fn fileMode(repo: Repo, path: []const u8) !?u32 {
         error.FileNotFound => return null,
         else => return err,
     };
-    return switch (stat.kind) {
-        .sym_link => 0o120000,
-        .file => if ((stat.permissions.toMode() & 0o111) != 0) @as(u32, 0o100755) else @as(u32, 0o100644),
-        .block_device, .character_device, .directory, .named_pipe, .unix_domain_socket, .whiteout, .door, .event_port, .unknown => null,
-    };
+    return modeFromStat(stat);
 }

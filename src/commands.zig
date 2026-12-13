@@ -10,6 +10,58 @@ const ignore = @import("ignore.zig");
 const worktree = @import("worktree.zig");
 const graph = @import("graph.zig");
 const objects = @import("objects.zig");
+const diff = @import("diff.zig");
+
+const max_fsck_links: usize = 2000000;
+
+fn entryLess(_: void, a: worktree.Entry, b: worktree.Entry) bool {
+    return std.mem.order(u8, a.path, b.path) == .lt;
+}
+
+fn ensureSorted(entries: []worktree.Entry) void {
+    if (entries.len < 2) return;
+    for (1..entries.len) |i| {
+        if (std.mem.order(u8, entries[i - 1].path, entries[i].path) == .gt) {
+            std.mem.sort(worktree.Entry, entries, {}, entryLess);
+            return;
+        }
+    }
+}
+
+fn comparePathToEntry(key: []const u8, entry: worktree.Entry) std.math.Order {
+    return std.mem.order(u8, key, entry.path);
+}
+
+fn compareDirPrefixToEntry(dir_path: []const u8, entry: worktree.Entry) std.math.Order {
+    const min_len = @min(dir_path.len, entry.path.len);
+    const prefix_ord = std.mem.order(u8, dir_path[0..min_len], entry.path[0..min_len]);
+    if (prefix_ord != .eq) return prefix_ord;
+    if (entry.path.len <= dir_path.len) return .gt;
+    const next_byte = entry.path[dir_path.len];
+    if ('/' < next_byte) return .lt;
+    if ('/' > next_byte) return .gt;
+    return if (entry.path.len == dir_path.len + 1) .eq else .lt;
+}
+
+fn isTracked(entries: []const worktree.Entry, path: []const u8) bool {
+    const idx = std.sort.lowerBound(worktree.Entry, entries, path, comparePathToEntry);
+    return idx < entries.len and std.mem.eql(u8, entries[idx].path, path);
+}
+
+fn hasTrackedDescendant(entries: []const worktree.Entry, dir_path: []const u8) bool {
+    const idx = std.sort.lowerBound(worktree.Entry, entries, dir_path, compareDirPrefixToEntry);
+    if (idx >= entries.len) return false;
+    const path = entries[idx].path;
+    return path.len > dir_path.len and std.mem.startsWith(u8, path, dir_path) and path[dir_path.len] == '/';
+}
+
+fn worktreeMarker(entry: worktree.Entry, inspected: worktree.EntryInspection) u8 {
+    const value = inspected.mode orelse return 'D';
+    if ((value & 0o170000) != (entry.mode & 0o170000)) return 'T';
+    if (value != entry.mode) return 'M';
+    const hash = inspected.oid orelse return 'D';
+    return if (std.mem.eql(u8, &hash, &entry.oid)) ' ' else 'M';
+}
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation, output: *std.Io.Writer) !u8 {
     if (invocation.command == .clone) return clone(allocator, io, invocation);
@@ -25,7 +77,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                     const name = if (std.mem.startsWith(u8, value, "refs/heads/")) value[11..] else value;
                     try output.print("{s}\n", .{name});
                 } else try output.writeAll("HEAD\n");
-            } else try output.print("{s}\n", .{objects.formatOid(try repo.resolve(args[0]))});
+            } else try output.print("{s}\n", .{objects.formatOid(try graph.resolveRev(repo, args[0]))});
         },
         .remote => {
             const config = try repo.read("config");
@@ -39,8 +91,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                     }
                 }
             } else if (std.mem.eql(u8, invocation.args[0], "get-url")) {
-                const section = try allocator.print("remote \"{s}\"", .{invocation.args[1]});
-                defer allocator.free(section);
+                var section_buf: [4096]u8 = undefined;
+                const section = std.mem.print(&section_buf, "remote \"{s}\"", .{invocation.args[1]}) catch return error.UnknownRemote;
                 const value = config_file.value(config, section, "url") orelse return error.UnknownRemote;
                 try output.print("{s}\n", .{value});
             } else {
@@ -48,11 +100,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
             }
         },
         .cat_file => {
-            const object = try repo.object(try graph.peel(repo, try repo.resolve(invocation.args[1])));
-            defer allocator.free(object.data);
-            if (object.kind != .commit) return error.NotCommit;
+            if (std.mem.eql(u8, invocation.args[0], "-t")) {
+                const oid = try graph.resolveRev(repo, invocation.args[1]);
+                const obj = try repo.object(oid);
+                defer allocator.free(obj.data);
+                try output.print("{s}\n", .{@tagName(obj.kind)});
+            } else {
+                _ = try graph.peel(repo, try graph.resolveRev(repo, invocation.args[1]));
+            }
         },
-        .merge_base => return if (try graph.contains(repo, try repo.resolve(invocation.args[1]), try repo.resolve(invocation.args[2]))) 0 else 1,
+        .merge_base => return if (try graph.contains(repo, try graph.resolveRev(repo, invocation.args[1]), try graph.resolveRev(repo, invocation.args[2]))) 0 else 1,
         .rev_list => {
             if (invocation.args.len == 2 and std.mem.eql(u8, invocation.args[0], "--tags")) {
                 try latestTaggedCommit(repo, output);
@@ -63,9 +120,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                 expression = arg;
             };
             const count = if (std.mem.find(u8, expression, "..")) |dots|
-                try graph.differenceCount(repo, try repo.resolve(expression[0..dots]), try repo.resolve(expression[dots + 2 ..]))
+                try graph.differenceCount(repo, try graph.resolveRev(repo, expression[0..dots]), try graph.resolveRev(repo, expression[dots + 2 ..]))
             else
-                try graph.differenceCount(repo, null, try repo.resolve(expression));
+                try graph.differenceCount(repo, null, try graph.resolveRev(repo, expression));
             try output.print("{d}\n", .{count});
         },
         .branch => {
@@ -78,6 +135,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                     return std.mem.order(u8, a.name, b.name) == .lt;
                 }
             }.less);
+            var worktree_heads = try collectWorktreeHeads(repo);
+            defer freeWorktreeHeads(allocator, &worktree_heads);
             if (current == null) {
                 const label = try detachedLabel(repo);
                 defer allocator.free(label.name);
@@ -86,53 +145,88 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
             for (refs) |ref| {
                 if (!std.mem.startsWith(u8, ref.name, "refs/heads/")) continue;
                 const selected = if (current) |name| std.mem.eql(u8, name, ref.name) else false;
-                const prefix: []const u8 = if (selected) "* " else if (try checkedOutElsewhere(repo, ref.name)) "+ " else "  ";
+                const prefix: []const u8 = if (selected) "* " else if (worktree_heads.contains(ref.name)) "+ " else "  ";
                 try output.print("{s}{s}\n", .{ prefix, ref.name[11..] });
             }
         },
         .status => {
-            const entries = try worktree.index(repo);
-            defer worktree.free(repo, entries);
-            for (invocation.args) |arg| if (std.mem.eql(u8, arg, "-b")) {
+            var show_branch = false;
+            var show_ignored = false;
+            var pathspec_args: []const []const u8 = &.{};
+            for (invocation.args, 0..) |arg, i| {
+                if (std.mem.eql(u8, arg, "--")) {
+                    pathspec_args = invocation.args[i + 1 ..];
+                    break;
+                }
+                if (std.mem.eql(u8, arg, "-b") or std.mem.eql(u8, arg, "--branch")) {
+                    show_branch = true;
+                } else if (std.mem.eql(u8, arg, "--ignored")) {
+                    show_ignored = true;
+                }
+            }
+            const pathspecs = try diff.Pathspecs.parse(pathspec_args);
+            const idx = try worktree.indexWithMeta(repo);
+            defer worktree.free(repo, idx.entries);
+            const entries = idx.entries;
+            ensureSorted(entries);
+            const head_oid = try repo.resolve("HEAD");
+            if (show_branch) {
                 const current = try repo.head();
                 defer if (current) |name| allocator.free(name);
-                try branchStatus(repo, current, output);
-            };
-            const head_entries = try worktree.tree(repo, try repo.resolve("HEAD"));
+                try branchStatus(repo, current, head_oid, output);
+            }
+            const head_entries = try worktree.tree(repo, head_oid);
             defer worktree.free(repo, head_entries);
-            for (entries) |entry| {
-                var stage: u8 = 'A';
-                for (head_entries) |head_entry| {
-                    if (std.mem.eql(u8, entry.path, head_entry.path)) {
-                        stage = if (std.mem.eql(u8, &entry.oid, &head_entry.oid) and entry.mode == head_entry.mode) ' ' else 'M';
-                        break;
-                    }
-                }
-                const actual = try worktree.worktreeOid(repo, entry);
-                const actual_mode = try worktree.fileMode(repo, entry.path);
-                const marker: u8 = if (actual_mode) |value| (if ((value & 0o170000) != (entry.mode & 0o170000)) 'T' else if (value != entry.mode) 'M' else if (actual) |hash| (if (std.mem.eql(u8, &hash, &entry.oid)) ' ' else 'M') else 'D') else 'D';
-                if (marker != ' ' or stage != ' ') {
-                    try output.print("{c}{c} ", .{ stage, marker });
-                    try writePath(output, entry.path);
-                    try output.writeByte('\n');
+            var dir_cache = worktree.DirCache.init(repo);
+            defer dir_cache.deinit();
+            var ei: usize = 0;
+            var hi: usize = 0;
+            while (ei < entries.len or hi < head_entries.len) {
+                const cmp: std.math.Order = if (ei == entries.len)
+                    .gt
+                else if (hi == head_entries.len)
+                    .lt
+                else
+                    std.mem.order(u8, entries[ei].path, head_entries[hi].path);
+
+                switch (cmp) {
+                    .lt => {
+                        const entry = entries[ei];
+                        ei += 1;
+                        if (pathspecs.len > 0 and !try pathspecs.matches(entry.path)) continue;
+                        const inspected = try worktree.inspectEntry(repo, &dir_cache, entry, idx.mtime_ns);
+                        const marker = worktreeMarker(entry, inspected);
+                        try output.print("A{c} ", .{marker});
+                        try writePath(output, entry.path, invocation.quote_path);
+                        try output.writeByte('\n');
+                    },
+                    .gt => {
+                        const head_entry = head_entries[hi];
+                        hi += 1;
+                        if (pathspecs.len > 0 and !try pathspecs.matches(head_entry.path)) continue;
+                        try output.writeAll("D  ");
+                        try writePath(output, head_entry.path, invocation.quote_path);
+                        try output.writeByte('\n');
+                    },
+                    .eq => {
+                        const entry = entries[ei];
+                        const head_entry = head_entries[hi];
+                        ei += 1;
+                        hi += 1;
+                        if (pathspecs.len > 0 and !try pathspecs.matches(entry.path)) continue;
+                        const stage: u8 = if (std.mem.eql(u8, &entry.oid, &head_entry.oid) and entry.mode == head_entry.mode) ' ' else 'M';
+                        const inspected = try worktree.inspectEntry(repo, &dir_cache, entry, idx.mtime_ns);
+                        const marker = worktreeMarker(entry, inspected);
+                        if (marker != ' ' or stage != ' ') {
+                            try output.print("{c}{c} ", .{ stage, marker });
+                            try writePath(output, entry.path, invocation.quote_path);
+                            try output.writeByte('\n');
+                        }
+                    },
                 }
             }
-            for (head_entries) |head_entry| {
-                var found = false;
-                for (entries) |entry| if (std.mem.eql(u8, head_entry.path, entry.path)) {
-                    found = true;
-                    break;
-                };
-                if (!found) {
-                    try output.writeAll("D  ");
-                    try writePath(output, head_entry.path);
-                    try output.writeByte('\n');
-                }
-            }
-            var show_ignored = false;
-            for (invocation.args) |arg| if (std.mem.eql(u8, arg, "--ignored")) {
-                show_ignored = true;
-            };
+            var matcher = try ignore.Matcher.init(repo);
+            defer matcher.deinit();
             var ignored_paths: std.ArrayList([]u8) = .empty;
             defer {
                 for (ignored_paths.items) |path| allocator.free(path);
@@ -153,14 +247,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                     if (entry.kind == .directory) walker.leave(io);
                     continue;
                 }
-                var tracked = false;
-                for (entries) |item| if (std.mem.eql(u8, entry.path, item.path)) {
-                    tracked = true;
-                    break;
-                };
-                if (tracked) continue;
-                if (try ignore.ignored(repo, entry.path, entry.kind == .directory)) {
-                    if (show_ignored) {
+                if (isTracked(entries, entry.path)) continue;
+                if (try matcher.isIgnored(entry.path, entry.kind == .directory)) {
+                    if (show_ignored and (pathspecs.len == 0 or try pathspecs.matches(entry.path))) {
                         try ignored_paths.ensureUnusedCapacity(allocator, 1);
                         const path = try allocator.print("{s}{s}", .{ entry.path, if (entry.kind == .directory) "/" else "" });
                         ignored_paths.appendAssumeCapacity(path);
@@ -169,18 +258,21 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                     continue;
                 }
                 if (entry.kind == .directory) {
-                    var tracked_descendant = false;
-                    for (entries) |item| if (std.mem.startsWith(u8, item.path, entry.path) and item.path.len > entry.path.len and item.path[entry.path.len] == '/') {
-                        tracked_descendant = true;
-                        break;
-                    };
-                    if (!tracked_descendant and try hasUntrackedFile(repo, entry.path)) {
-                        try untracked.ensureUnusedCapacity(allocator, 1);
-                        const path = try allocator.print("{s}/", .{entry.path});
-                        untracked.appendAssumeCapacity(path);
-                        walker.leave(io);
+                    if (!hasTrackedDescendant(entries, entry.path)) {
+                        const collapse_dir = pathspecs.len == 0 or try pathspecs.matches(entry.path);
+                        if (collapse_dir) {
+                            if (try hasUntrackedFile(repo, &matcher, &pathspecs, entry.path)) {
+                                try untracked.ensureUnusedCapacity(allocator, 1);
+                                const path = try allocator.print("{s}/", .{entry.path});
+                                untracked.appendAssumeCapacity(path);
+                                walker.leave(io);
+                            } else if (!show_ignored) {
+                                walker.leave(io);
+                            }
+                        }
                     }
                 } else {
+                    if (pathspecs.len > 0 and !try pathspecs.matches(entry.path)) continue;
                     try untracked.ensureUnusedCapacity(allocator, 1);
                     const path = try allocator.dupe(u8, entry.path);
                     untracked.appendAssumeCapacity(path);
@@ -195,12 +287,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
             std.mem.sort([]u8, ignored_paths.items, {}, Order.less);
             for (untracked.items) |path| {
                 try output.writeAll("?? ");
-                try writePath(output, path);
+                try writePath(output, path, invocation.quote_path);
                 try output.writeByte('\n');
             }
             for (ignored_paths.items) |path| {
                 try output.writeAll("!! ");
-                try writePath(output, path);
+                try writePath(output, path, invocation.quote_path);
                 try output.writeByte('\n');
             }
         },
@@ -226,8 +318,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                 }
                 return 0;
             }
-            const section = try allocator.print("remote \"{s}\"", .{remote_name});
-            defer allocator.free(section);
+            var section_buf: [4096]u8 = undefined;
+            const section = std.mem.print(&section_buf, "remote \"{s}\"", .{remote_name}) catch return error.UnknownRemote;
             const url = config_file.value(config, section, "url") orelse return error.UnknownRemote;
             try transport.fetch(repo, url, remote_name, prune);
         },
@@ -236,8 +328,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
             const args = invocation.args;
             if (args.len == 3) try mutate.restore(repo) else {
                 const target_name = args[args.len - 1];
-                const target_branch = try allocator.print("refs/heads/{s}", .{target_name});
-                defer allocator.free(target_branch);
+                var branch_buf: [4096]u8 = undefined;
+                const target_branch = std.mem.print(&branch_buf, "refs/heads/{s}", .{target_name}) catch return error.InvalidRef;
                 const current = try repo.head();
                 defer if (current) |name| allocator.free(name);
                 const already_current = if (current) |name| std.mem.eql(u8, name, target_branch) else false;
@@ -257,8 +349,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
             defer allocator.free(config);
             const head = try repo.head() orelse return error.DetachedHead;
             defer allocator.free(head);
-            const tracking_section = try allocator.print("branch \"{s}\"", .{head[11..]});
-            defer allocator.free(tracking_section);
+            var tracking_buf: [4096]u8 = undefined;
+            const tracking_section = std.mem.print(&tracking_buf, "branch \"{s}\"", .{head[11..]}) catch return error.InvalidConfig;
             var remote_name: []const u8 = config_file.value(config, tracking_section, "remote") orelse "origin";
             const merge_ref = config_file.value(config, tracking_section, "merge");
             const tracking_branch = if (merge_ref) |ref| (if (std.mem.startsWith(u8, ref, "refs/heads/")) ref[11..] else return error.InvalidConfig) else head[11..];
@@ -269,12 +361,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                     ref_name = "";
                 } else ref_name = arg;
             };
-            const remote_section = try allocator.print("remote \"{s}\"", .{remote_name});
-            defer allocator.free(remote_section);
+            var remote_buf: [4096]u8 = undefined;
+            const remote_section = std.mem.print(&remote_buf, "remote \"{s}\"", .{remote_name}) catch return error.UnknownRemote;
             const url = config_file.value(config, remote_section, "url") orelse return error.UnknownRemote;
             try transport.fetch(repo, url, remote_name, false);
-            const branch_ref = try allocator.print("{s}/{s}", .{ remote_name, tracking_branch });
-            defer allocator.free(branch_ref);
+            var branch_ref_buf: [4096]u8 = undefined;
+            const branch_ref = std.mem.print(&branch_ref_buf, "{s}/{s}", .{ remote_name, tracking_branch }) catch return error.InvalidRef;
             const target = try repo.resolve(if (ref_name) |ref| (if (ref.len > 0) ref else branch_ref) else branch_ref);
             const current = try repo.resolve("HEAD");
             if (!try graph.contains(repo, current, target)) return error.NonFastForward;
@@ -282,14 +374,103 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
         },
         .clone => return error.InvalidArguments,
         .fsck => try fsck(repo),
+        .diff => {
+            var rev_arg: ?[]const u8 = null;
+            var pathspec_args: []const []const u8 = &.{};
+            for (invocation.args, 0..) |arg, i| {
+                if (std.mem.eql(u8, arg, "--")) {
+                    pathspec_args = invocation.args[i + 1 ..];
+                    break;
+                }
+                if (arg[0] != '-') rev_arg = arg;
+            }
+            const pathspecs = try diff.Pathspecs.parse(pathspec_args);
+            try diff.runDiff(repo, rev_arg, &pathspecs, invocation.quote_path, output);
+        },
+        .show => {
+            var rev_arg: ?[]const u8 = null;
+            var pathspec_args: []const []const u8 = &.{};
+            var has_stat = false;
+            var has_patch = false;
+            var has_pretty_tformat = false;
+            for (invocation.args, 0..) |arg, i| {
+                if (std.mem.eql(u8, arg, "--")) {
+                    pathspec_args = invocation.args[i + 1 ..];
+                    break;
+                }
+                if (std.mem.eql(u8, arg, "--stat")) {
+                    has_stat = true;
+                } else if (std.mem.eql(u8, arg, "--patch")) {
+                    has_patch = true;
+                } else if (std.mem.eql(u8, arg, "--pretty=tformat:%h %ad %s")) {
+                    has_pretty_tformat = true;
+                } else if (arg[0] != '-') {
+                    rev_arg = arg;
+                }
+            }
+            const opts: diff.ShowOptions = .{
+                .stat = has_stat,
+                .patch = has_patch or !has_stat,
+                .pretty_tformat_short_iso = has_pretty_tformat,
+                .quote_path = invocation.quote_path,
+            };
+            const pathspecs = try diff.Pathspecs.parse(pathspec_args);
+            try diff.runShow(repo, rev_arg, &pathspecs, opts, output);
+        },
+        .blame => {
+            var rev_arg: ?[]const u8 = null;
+            var path: []const u8 = "";
+            var start_line: usize = 0;
+            var end_line: usize = 0;
+            var saw_dash_dash = false;
+            var pos_count: usize = 0;
+            var pos_args: [2][]const u8 = .{ "", "" };
+            var i: usize = 0;
+            while (i < invocation.args.len) : (i += 1) {
+                const arg = invocation.args[i];
+                if (std.mem.eql(u8, arg, "--")) {
+                    saw_dash_dash = true;
+                    if (i + 1 >= invocation.args.len) return error.InvalidArguments;
+                    path = invocation.args[i + 1];
+                    break;
+                }
+                if (std.mem.eql(u8, arg, "-L")) {
+                    if (i + 1 >= invocation.args.len) return error.InvalidArguments;
+                    const range = invocation.args[i + 1];
+                    const comma = std.mem.findScalar(u8, range, ',') orelse return error.InvalidArguments;
+                    start_line = try std.fmt.parseInt(usize, range[0..comma], 10);
+                    end_line = try std.fmt.parseInt(usize, range[comma + 1 ..], 10);
+                    if (start_line == 0 or end_line < start_line) return error.InvalidArguments;
+                    i += 1;
+                    continue;
+                }
+                if (pos_count < 2) {
+                    pos_args[pos_count] = arg;
+                    pos_count += 1;
+                }
+            }
+            if (saw_dash_dash) {
+                if (pos_count == 1) rev_arg = pos_args[0];
+            } else {
+                if (pos_count == 1) {
+                    path = pos_args[0];
+                } else if (pos_count == 2) {
+                    rev_arg = pos_args[0];
+                    path = pos_args[1];
+                } else {
+                    return error.InvalidArguments;
+                }
+            }
+            try diff.runBlame(repo, rev_arg, path, start_line, end_line, output);
+        },
     }
     return 0;
 }
 
 fn clone(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation) !u8 {
     const args = invocation.args;
-    const branch_ref = try allocator.print("refs/heads/{s}", .{args[1]});
-    defer allocator.free(branch_ref);
+    var branch_buf: [4096]u8 = undefined;
+    const branch_ref = std.mem.print(&branch_buf, "refs/heads/{s}", .{args[1]}) catch return error.InvalidRef;
     if (!Repo.validRef(branch_ref) or std.mem.findScalar(u8, args[1], '"') != null) return error.InvalidRef;
     const uri = try std.Uri.parse(args[3]);
     if (uri.user != null or uri.password != null) return error.UnsupportedCredentials;
@@ -309,8 +490,8 @@ fn clone(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation) !
     defer allocator.free(config);
     if (std.mem.findScalar(u8, args[3], '\n') != null or std.mem.findScalar(u8, args[3], '\r') != null) return error.InvalidRemote;
     try git_dir.writeFile(io, .{ .sub_path = "config", .data = config });
-    const head = try allocator.print("ref: refs/heads/{s}\n", .{args[1]});
-    defer allocator.free(head);
+    var head_buf: [4096]u8 = undefined;
+    const head = std.mem.print(&head_buf, "ref: refs/heads/{s}\n", .{args[1]}) catch return error.InvalidRef;
     try git_dir.writeFile(io, .{ .sub_path = "HEAD", .data = head });
     // misra-lint: allow deprecated_api std.fs.path.isAbsolute is current; this is not deprecated std.Io.Dir.path.
     const path = if (std.fs.path.isAbsolute(args[4])) try allocator.dupe(u8, args[4]) else try allocator.print("{s}/{s}", .{ invocation.directory, args[4] });
@@ -318,8 +499,8 @@ fn clone(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation) !
     const repo = try Repo.open(allocator, io, path);
     defer repo.close();
     try transport.fetch(repo, args[3], "origin", false);
-    const remote_ref = try allocator.print("origin/{s}", .{args[1]});
-    defer allocator.free(remote_ref);
+    var remote_ref_buf: [4096]u8 = undefined;
+    const remote_ref = std.mem.print(&remote_ref_buf, "origin/{s}", .{args[1]}) catch return error.InvalidRef;
     try mutate.reset(repo, try repo.resolve(remote_ref), true, true);
     return 0;
 }
@@ -332,66 +513,98 @@ fn configCommand(repo: Repo, args: []const []const u8, out: *std.Io.Writer) !voi
     };
     const first = std.mem.findScalar(u8, key, '.') orelse return error.InvalidArguments;
     const last = std.mem.findScalarLast(u8, key, '.') orelse return error.InvalidArguments;
-    const section = if (first == last) try repo.allocator.dupe(u8, key[0..first]) else try repo.allocator.print("{s} \"{s}\"", .{ key[0..first], key[first + 1 .. last] });
-    defer repo.allocator.free(section);
+    var section_buf: [4096]u8 = undefined;
+    const section = if (first == last)
+        key[0..first]
+    else
+        std.mem.print(&section_buf, "{s} \"{s}\"", .{ key[0..first], key[first + 1 .. last] }) catch return error.ConfigNotFound;
     const config = try repo.read("config");
     defer repo.allocator.free(config);
     const value = config_file.value(config, section, key[last + 1 ..]) orelse return error.ConfigNotFound;
     try out.print("{s}\n", .{value});
 }
 
+const PendingLink = struct {
+    oid: objects.Oid,
+    kind: objects.Kind,
+    promised: bool,
+};
+
 fn fsck(repo: Repo) !void {
+    try repo.verifyPacks();
     const head_ref = try repo.head();
     defer if (head_ref) |name| repo.allocator.free(name);
     const head_oid = repo.resolve("HEAD") catch |err| switch (err) {
         error.UnknownRef => if (head_ref != null) null else return err,
         else => return err,
     };
-    if (head_oid) |oid| try checkObjectLink(repo, oid, .commit, false);
     const promisor = try repo.hasPromisorPacks();
     const oids = try repo.allOids();
     defer repo.allocator.free(oids);
+
+    var kind_map: std.AutoHashMapUnmanaged(objects.Oid, objects.Kind) = .empty;
+    defer kind_map.deinit(repo.allocator);
+    const map_cap = std.math.cast(u32, oids.len) orelse return error.TooManyObjects;
+    try kind_map.ensureTotalCapacity(repo.allocator, map_cap);
+
+    var links: std.ArrayList(PendingLink) = .empty;
+    defer links.deinit(repo.allocator);
+
+    // Pass 1: verify every object once and record its kind + outgoing links.
     for (oids) |oid| {
         const object = try repo.object(oid);
         defer repo.allocator.free(object.data);
+        kind_map.putAssumeCapacity(oid, object.kind);
         switch (object.kind) {
             .blob => {},
             .commit => {
                 const commit = try graph.parseCommit(object.data);
-                try checkObjectLink(repo, commit.tree, .tree, false);
-                for (commit.parents[0..commit.parent_count]) |parent| try checkObjectLink(repo, parent, .commit, false);
+                if (links.items.len >= max_fsck_links) return error.TooManyObjects;
+                try links.append(repo.allocator, .{ .oid = commit.tree, .kind = .tree, .promised = false });
+                for (commit.parents[0..commit.parent_count]) |parent| {
+                    if (links.items.len >= max_fsck_links) return error.TooManyObjects;
+                    try links.append(repo.allocator, .{ .oid = parent, .kind = .commit, .promised = false });
+                }
             },
-            .tree => try checkTreeLinks(repo, object.data, promisor),
+            .tree => try collectTreeLinks(repo.allocator, object.data, promisor, &links),
             .tag => {
                 if (object.data.len < 48 or !std.mem.startsWith(u8, object.data, "object ") or object.data[47] != '\n') return error.InvalidTag;
                 var lines = std.mem.splitScalar(u8, object.data[48..], '\n');
                 const type_line = lines.next() orelse return error.InvalidTag;
                 if (!std.mem.startsWith(u8, type_line, "type ")) return error.InvalidTag;
                 const kind = std.meta.stringToEnum(objects.Kind, type_line[5..]) orelse return error.InvalidTag;
-                try checkObjectLink(repo, try objects.parseOid(object.data[7..47]), kind, promisor and kind == .blob);
+                if (links.items.len >= max_fsck_links) return error.TooManyObjects;
+                try links.append(repo.allocator, .{
+                    .oid = try objects.parseOid(object.data[7..47]),
+                    .kind = kind,
+                    .promised = promisor and kind == .blob,
+                });
             },
+        }
+    }
+
+    // Pass 2: validate HEAD, all object links, and all refs in O(1) via kind_map.
+    if (head_oid) |oid| {
+        const kind = kind_map.get(oid) orelse return error.UnknownObject;
+        if (kind != .commit) return error.InvalidObject;
+    }
+    for (links.items) |link| {
+        if (kind_map.get(link.oid)) |actual_kind| {
+            if (actual_kind != link.kind) return error.InvalidObject;
+        } else if (!link.promised) {
+            return error.UnknownObject;
         }
     }
     const refs = try repo.refs();
     defer repo.freeRefs(refs);
     for (refs) |ref| {
-        const object = try repo.object(ref.oid);
-        repo.allocator.free(object.data);
+        if (!kind_map.contains(ref.oid)) return error.UnknownObject;
     }
 }
 
-fn checkObjectLink(repo: Repo, oid: objects.Oid, kind: objects.Kind, promised: bool) !void {
-    const object = repo.object(oid) catch |err| switch (err) {
-        error.UnknownObject => if (promised) return else return err,
-        else => return err,
-    };
-    defer repo.allocator.free(object.data);
-    if (object.kind != kind) return error.InvalidObject;
-}
-
-fn checkTreeLinks(repo: Repo, data: []const u8, promisor: bool) !void {
+fn collectTreeLinks(allocator: std.mem.Allocator, data: []const u8, promisor: bool, links: *std.ArrayList(PendingLink)) !void {
     var names: std.StringHashMapUnmanaged(void) = .empty;
-    defer names.deinit(repo.allocator);
+    defer names.deinit(allocator);
     var offset: usize = 0;
     while (offset < data.len) {
         const rest = data[offset..];
@@ -402,12 +615,18 @@ fn checkTreeLinks(repo: Repo, data: []const u8, promisor: bool) !void {
         if (!worktree.validPath(name) or std.mem.findScalar(u8, name, '/') != null) return error.InvalidTree;
         if (names.count() >= worktree.max_entries) return error.TooManyFiles;
         if (names.contains(name)) return error.InvalidTree;
-        try names.put(repo.allocator, name, {});
+        try names.put(allocator, name, {});
         const mode = try std.fmt.parseInt(u32, rest[0..space], 8);
         const oid: objects.Oid = rest[zero + 1 ..][0..20].*;
         switch (mode) {
-            0o40000 => try checkObjectLink(repo, oid, .tree, false),
-            0o100644, 0o100755, 0o120000 => try checkObjectLink(repo, oid, .blob, promisor),
+            0o40000 => {
+                if (links.items.len >= max_fsck_links) return error.TooManyObjects;
+                try links.append(allocator, .{ .oid = oid, .kind = .tree, .promised = false });
+            },
+            0o100644, 0o100755, 0o120000 => {
+                if (links.items.len >= max_fsck_links) return error.TooManyObjects;
+                try links.append(allocator, .{ .oid = oid, .kind = .blob, .promised = promisor });
+            },
             0o160000 => {},
             else => return error.InvalidTree,
         }
@@ -417,8 +636,8 @@ fn checkTreeLinks(repo: Repo, data: []const u8, promisor: bool) !void {
 
 fn setRemoteUrl(repo: Repo, name: []const u8, url: []const u8) !void {
     if (std.mem.findAny(u8, url, "\n\r\"\\#; \t") != null) return error.InvalidRemote;
-    const expected = try repo.allocator.print("remote \"{s}\"", .{name});
-    defer repo.allocator.free(expected);
+    var expected_buf: [4096]u8 = undefined;
+    const expected = std.mem.print(&expected_buf, "remote \"{s}\"", .{name}) catch return error.UnknownRemote;
     const bytes = try repo.read("config");
     defer repo.allocator.free(bytes);
     var output: std.Io.Writer.Allocating = .init(repo.allocator);
@@ -444,7 +663,7 @@ fn setRemoteUrl(repo: Repo, name: []const u8, url: []const u8) !void {
     try repo.write("config", output.written());
 }
 
-fn branchStatus(repo: Repo, current: ?[]const u8, out: *std.Io.Writer) !void {
+fn branchStatus(repo: Repo, current: ?[]const u8, head_oid: objects.Oid, out: *std.Io.Writer) !void {
     const name = current orelse {
         try out.writeAll("## HEAD (no branch)\n");
         return;
@@ -453,13 +672,13 @@ fn branchStatus(repo: Repo, current: ?[]const u8, out: *std.Io.Writer) !void {
     try out.print("## {s}", .{branch});
     const config = try repo.read("config");
     defer repo.allocator.free(config);
-    const section = try repo.allocator.print("branch \"{s}\"", .{branch});
-    defer repo.allocator.free(section);
+    var section_buf: [4096]u8 = undefined;
+    const section = std.mem.print(&section_buf, "branch \"{s}\"", .{branch}) catch return error.InvalidConfig;
     if (config_file.value(config, section, "remote")) |remote| {
         if (config_file.value(config, section, "merge")) |merge| {
             if (!std.mem.startsWith(u8, merge, "refs/heads/")) return error.InvalidConfig;
-            const upstream = try repo.allocator.print("{s}/{s}", .{ remote, merge[11..] });
-            defer repo.allocator.free(upstream);
+            var upstream_buf: [4096]u8 = undefined;
+            const upstream = std.mem.print(&upstream_buf, "{s}/{s}", .{ remote, merge[11..] }) catch return error.InvalidConfig;
             try out.print("...{s}", .{upstream});
             const upstream_oid = repo.resolve(upstream) catch |err| switch (err) {
                 error.UnknownRef => {
@@ -468,14 +687,12 @@ fn branchStatus(repo: Repo, current: ?[]const u8, out: *std.Io.Writer) !void {
                 },
                 else => return err,
             };
-            const head_oid = try repo.resolve("HEAD");
-            const ahead = try graph.differenceCount(repo, upstream_oid, head_oid);
-            const behind = try graph.differenceCount(repo, head_oid, upstream_oid);
-            if (ahead != 0 or behind != 0) {
+            const counts = try graph.aheadBehind(repo, head_oid, upstream_oid);
+            if (counts.ahead != 0 or counts.behind != 0) {
                 try out.writeAll(" [");
-                if (ahead != 0) try out.print("ahead {d}", .{ahead});
-                if (ahead != 0 and behind != 0) try out.writeAll(", ");
-                if (behind != 0) try out.print("behind {d}", .{behind});
+                if (counts.ahead != 0) try out.print("ahead {d}", .{counts.ahead});
+                if (counts.ahead != 0 and counts.behind != 0) try out.writeAll(", ");
+                if (counts.behind != 0) try out.print("behind {d}", .{counts.behind});
                 try out.writeByte(']');
             }
         }
@@ -483,24 +700,67 @@ fn branchStatus(repo: Repo, current: ?[]const u8, out: *std.Io.Writer) !void {
     try out.writeByte('\n');
 }
 
-fn hasUntrackedFile(repo: Repo, path: []const u8) !bool {
+fn hasUntrackedFile(repo: Repo, matcher: *ignore.Matcher, pathspecs: *const diff.Pathspecs, path: []const u8) !bool {
     const dir = try repo.dir.openDir(repo.io, path, .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(repo.io);
     var walker = try dir.walk(repo.allocator);
     defer Repo.finishWalk(&walker, repo.io);
+    var full_buf: [4096]u8 = undefined;
     var count: usize = 0;
     while (try walker.next(repo.io)) |entry| {
         count += 1;
         if (count > worktree.max_entries) return error.TooManyFiles;
-        const full = try repo.allocator.print("{s}/{s}", .{ path, entry.path });
-        defer repo.allocator.free(full);
-        if (try ignore.ignored(repo, full, entry.kind == .directory)) {
+        const full = std.mem.print(&full_buf, "{s}/{s}", .{ path, entry.path }) catch return error.UnsafeTreePath;
+        if (try matcher.isIgnored(full, entry.kind == .directory)) {
             if (entry.kind == .directory) walker.leave(repo.io);
             continue;
         }
-        if (entry.kind != .directory) return true;
+        if (entry.kind != .directory) {
+            if (pathspecs.len == 0 or try pathspecs.matches(full)) return true;
+        }
     }
     return false;
+}
+
+fn freeWorktreeHeads(allocator: std.mem.Allocator, heads: *std.StringHashMapUnmanaged(void)) void {
+    var it = heads.keyIterator();
+    while (it.next()) |key| allocator.free(key.*);
+    heads.deinit(allocator);
+}
+
+fn addHeadRef(allocator: std.mem.Allocator, heads: *std.StringHashMapUnmanaged(void), data: []const u8) !void {
+    if (!std.mem.startsWith(u8, data, "ref: ")) return;
+    const target = std.mem.trimEnd(u8, data[5..], "\r\n");
+    if (heads.contains(target)) return;
+    try heads.ensureUnusedCapacity(allocator, 1);
+    const owned = try allocator.dupe(u8, target);
+    heads.putAssumeCapacity(owned, {});
+}
+
+fn collectWorktreeHeads(repo: Repo) !std.StringHashMapUnmanaged(void) {
+    var heads: std.StringHashMapUnmanaged(void) = .empty;
+    errdefer freeWorktreeHeads(repo.allocator, &heads);
+    const original_head = try repo.common.readFileAlloc(repo.io, "HEAD", repo.allocator, .limited(4096));
+    defer repo.allocator.free(original_head);
+    try addHeadRef(repo.allocator, &heads, original_head);
+    const dir = repo.common.openDir(repo.io, "worktrees", .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return heads,
+        else => return err,
+    };
+    defer dir.close(repo.io);
+    var iterator = dir.iterate();
+    var path_buf: [4096]u8 = undefined;
+    var count: usize = 0;
+    while (try iterator.next(repo.io)) |entry| {
+        count += 1;
+        if (count > 1024) return error.TooManyWorktrees;
+        if (entry.kind != .directory) continue;
+        const path = std.mem.print(&path_buf, "{s}/HEAD", .{entry.name}) catch return error.InvalidPath;
+        const head = try dir.readFileAlloc(repo.io, path, repo.allocator, .limited(4096));
+        defer repo.allocator.free(head);
+        try addHeadRef(repo.allocator, &heads, head);
+    }
+    return heads;
 }
 
 fn checkedOutElsewhere(repo: Repo, ref: []const u8) !bool {
@@ -513,13 +773,13 @@ fn checkedOutElsewhere(repo: Repo, ref: []const u8) !bool {
     };
     defer dir.close(repo.io);
     var iterator = dir.iterate();
+    var path_buf: [4096]u8 = undefined;
     var count: usize = 0;
     while (try iterator.next(repo.io)) |entry| {
         count += 1;
         if (count > 1024) return error.TooManyWorktrees;
         if (entry.kind != .directory) continue;
-        const path = try repo.allocator.print("{s}/HEAD", .{entry.name});
-        defer repo.allocator.free(path);
+        const path = std.mem.print(&path_buf, "{s}/HEAD", .{entry.name}) catch return error.InvalidPath;
         const head = try dir.readFileAlloc(repo.io, path, repo.allocator, .limited(4096));
         defer repo.allocator.free(head);
         if (std.mem.startsWith(u8, head, "ref: ") and std.mem.eql(u8, std.mem.trimEnd(u8, head[5..], "\r\n"), ref)) return true;
@@ -561,12 +821,15 @@ fn detachedLabel(repo: Repo) !struct { name: []u8, at: bool } {
     return .{ .name = try repo.allocator.dupe(u8, hex[0..7]), .at = true };
 }
 
-fn writePath(out: *std.Io.Writer, path: []const u8) !void {
+fn writePath(out: *std.Io.Writer, path: []const u8, quote_path: bool) !void {
     var quoted = false;
-    for (path) |byte| if (byte <= 32 or byte >= 127 or byte == '\\' or byte == '"') {
-        quoted = true;
-        break;
-    };
+    for (path) |byte| {
+        const high_byte = quote_path and byte >= 128;
+        if (byte <= 32 or byte == 127 or high_byte or byte == '\\' or byte == '"') {
+            quoted = true;
+            break;
+        }
+    }
     if (!quoted) return out.writeAll(path);
     try out.writeByte('"');
     for (path) |byte| switch (byte) {
@@ -579,7 +842,10 @@ fn writePath(out: *std.Io.Writer, path: []const u8) !void {
         11 => try out.writeAll("\\v"),
         12 => try out.writeAll("\\f"),
         13 => try out.writeAll("\\r"),
-        else => if (byte < 32 or byte >= 127) try out.print("\\{o:0>3}", .{byte}) else try out.writeByte(byte),
+        else => if (byte < 32 or byte == 127 or (quote_path and byte >= 128))
+            try out.print("\\{o:0>3}", .{byte})
+        else
+            try out.writeByte(byte),
     };
     try out.writeByte('"');
 }
@@ -587,22 +853,22 @@ fn writePath(out: *std.Io.Writer, path: []const u8) !void {
 fn latestTaggedCommit(repo: Repo, out: *std.Io.Writer) !void {
     const refs = try repo.refs();
     defer repo.freeRefs(refs);
-    std.mem.sort(Repo.Ref, refs, {}, struct {
-        fn less(_: void, a: Repo.Ref, b: Repo.Ref) bool {
-            return std.mem.order(u8, a.name, b.name) == .lt;
-        }
-    }.less);
     var selected: ?objects.Oid = null;
+    var selected_name: []const u8 = "";
     var timestamp: i64 = std.math.minInt(i64);
+    var header: graph.CommitHeader = undefined;
     for (refs) |ref| {
         if (!std.mem.startsWith(u8, ref.name, "refs/tags/")) continue;
-        const oid = try graph.peel(repo, ref.oid);
-        const object = try repo.object(oid);
-        defer repo.allocator.free(object.data);
-        const commit = try graph.parseCommit(object.data);
-        if (selected == null or commit.timestamp > timestamp) {
-            selected = oid;
-            timestamp = commit.timestamp;
+        const peeled = try graph.peelObject(repo, ref.oid);
+        defer repo.allocator.free(peeled.object.data);
+        try graph.parseCommitHeader(peeled.object.data, &header);
+        const better = selected == null or
+            header.committer_time > timestamp or
+            (header.committer_time == timestamp and std.mem.order(u8, ref.name, selected_name) == .lt);
+        if (better) {
+            selected = peeled.oid;
+            selected_name = ref.name;
+            timestamp = header.committer_time;
         }
     }
     if (selected) |oid| try out.print("{s}\n", .{objects.formatOid(oid)});

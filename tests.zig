@@ -13,5 +13,6 @@ test {
     _ = @import("src/transport.zig");
     _ = @import("src/mutate.zig");
     _ = @import("src/display.zig");
+    _ = @import("src/diff.zig");
     _ = @import("src/commands.zig");
 }

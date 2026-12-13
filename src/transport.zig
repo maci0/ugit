@@ -8,7 +8,22 @@ const pack = @import("pack.zig");
 
 const max_advertisement_bytes: usize = 8 * 1024 * 1024;
 const max_packets: usize = 1000000;
+const max_delta_depth: usize = 64;
+const none_idx: u32 = std.math.maxInt(u32);
 pub const Ref = struct { oid: objects.Oid, name: []const u8 };
+
+const PackRecord = struct {
+    offset: usize,
+    kind: u8,
+    object_kind: ?objects.Kind,
+    start: usize,
+    length: usize,
+    size: usize,
+    base_offset: ?usize,
+    base_oid: ?objects.Oid,
+    oid: ?objects.Oid,
+    crc: u32,
+};
 
 const PacketReader = struct {
     bytes: []const u8,
@@ -35,14 +50,12 @@ fn packet(writer: *std.Io.Writer, bytes: []const u8) !void {
 }
 
 /// Caller frees the returned body.
-fn request(allocator: std.mem.Allocator, io: std.Io, url: []const u8, payload: ?[]u8, limit: usize) ![]u8 {
+fn request(client: *std.http.Client, allocator: std.mem.Allocator, url: []const u8, payload: ?[]u8, limit: usize) ![]u8 {
     const uri = try std.Uri.parse(url);
     if (!std.mem.eql(u8, uri.scheme, "https") and !std.mem.eql(u8, uri.scheme, "http")) return error.UnsupportedTransport;
     if (uri.user != null or uri.password != null) return error.UnsupportedCredentials;
-    var client: std.http.Client = .{ .allocator = allocator, .io = io };
-    defer client.deinit();
     var req = try client.request(if (payload == null) .GET else .POST, uri, .{
-        .keep_alive = false,
+        .keep_alive = true,
         .headers = .{ .content_type = .{ .override = "application/x-git-upload-pack-request" } },
     });
     defer req.deinit();
@@ -83,9 +96,11 @@ fn advertisement(allocator: std.mem.Allocator, bytes: []const u8) ![]Ref {
 pub fn fetch(repo: Repo, url: []const u8, remote: []const u8, prune: bool) !void {
     if (!Repo.validPath(remote) or std.mem.findScalar(u8, remote, '/') != null) return error.InvalidRemote;
     const base = std.mem.trimEnd(u8, url, "/");
+    var client: std.http.Client = .{ .allocator = repo.allocator, .io = repo.io };
+    defer client.deinit();
     const advertise_url = try repo.allocator.print("{s}/info/refs?service=git-upload-pack", .{base});
     defer repo.allocator.free(advertise_url);
-    const bytes = try request(repo.allocator, repo.io, advertise_url, null, max_advertisement_bytes);
+    const bytes = try request(&client, repo.allocator, advertise_url, null, max_advertisement_bytes);
     defer repo.allocator.free(bytes);
     const refs = try advertisement(repo.allocator, bytes);
     defer repo.allocator.free(refs);
@@ -93,14 +108,7 @@ pub fn fetch(repo: Repo, url: []const u8, remote: []const u8, prune: bool) !void
     defer wanted.deinit(repo.allocator);
     for (refs) |ref| {
         if (!std.mem.startsWith(u8, ref.name, "refs/heads/") and !std.mem.startsWith(u8, ref.name, "refs/tags/")) continue;
-        const existing = repo.object(ref.oid) catch |err| switch (err) {
-            error.UnknownObject => null,
-            else => return err,
-        };
-        if (existing) |object| {
-            repo.allocator.free(object.data);
-            continue;
-        }
+        if (try repo.hasObject(ref.oid)) continue;
         try wanted.append(repo.allocator, ref.oid);
     }
     if (wanted.items.len > 0) {
@@ -110,7 +118,7 @@ pub fn fetch(repo: Repo, url: []const u8, remote: []const u8, prune: bool) !void
         defer repo.allocator.free(section);
         const filter = config_file.value(config, section, "partialclonefilter");
         const filtered = if (filter) |value| std.mem.eql(u8, value, "blob:none") else false;
-        try download(repo, base, wanted.items, bytes, filtered, true);
+        try download(&client, repo, base, wanted.items, bytes, filtered, true);
     }
     for (refs) |ref| {
         const path = if (std.mem.startsWith(u8, ref.name, "refs/heads/"))
@@ -120,26 +128,174 @@ pub fn fetch(repo: Repo, url: []const u8, remote: []const u8, prune: bool) !void
         else
             continue;
         defer repo.allocator.free(path);
-        const object = try repo.object(ref.oid);
-        repo.allocator.free(object.data);
+        if (!try repo.hasObject(ref.oid)) return error.UnknownObject;
         var line_buf: [41]u8 = undefined;
         try repo.write(path, try std.mem.print(&line_buf, "{s}\n", .{objects.formatOid(ref.oid)}));
     }
     if (prune) {
+        var remote_heads: std.StringHashMapUnmanaged(void) = .empty;
+        defer remote_heads.deinit(repo.allocator);
+        const cap = std.math.cast(u32, refs.len) orelse return error.TooManyRefs;
+        try remote_heads.ensureTotalCapacity(repo.allocator, cap);
+        for (refs) |ref| {
+            if (std.mem.startsWith(u8, ref.name, "refs/heads/")) {
+                remote_heads.putAssumeCapacity(ref.name[11..], {});
+            }
+        }
         const local_refs = try repo.refs();
         defer repo.freeRefs(local_refs);
         const prefix = try repo.allocator.print("refs/remotes/{s}/", .{remote});
         defer repo.allocator.free(prefix);
         for (local_refs) |local| {
             if (!std.mem.startsWith(u8, local.name, prefix) or std.mem.endsWith(u8, local.name, "/HEAD")) continue;
-            var found = false;
-            for (refs) |ref| if (std.mem.startsWith(u8, ref.name, "refs/heads/") and std.mem.eql(u8, local.name[prefix.len..], ref.name[11..])) {
-                found = true;
-                break;
-            };
-            if (!found) try repo.deleteRef(local.name);
+            if (!remote_heads.contains(local.name[prefix.len..])) try repo.deleteRef(local.name);
         }
     }
+}
+
+fn inflatePackSlice(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    start: usize,
+    length: usize,
+    expected_size: usize,
+) ![]u8 {
+    if (start > bytes.len or length > bytes.len - start) return error.TruncatedPack;
+    var source = std.Io.Reader.fixed(bytes[start..][0..length]);
+    var inflater = std.compress.flate.Decompress.init(&source, .zlib, &.{});
+    return pack.inflateExact(allocator, &inflater.reader, expected_size);
+}
+
+fn resolveDeltaSubtree(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    records: []PackRecord,
+    first_child: []const u32,
+    next_sibling: []const u32,
+    oid_map: *std.AutoHashMapUnmanaged(objects.Oid, u32),
+    root_kind: objects.Kind,
+    root_data: []const u8,
+    root_first_child: u32,
+) !void {
+    const Frame = struct {
+        kind: objects.Kind,
+        data: []const u8,
+        owned: ?[]u8,
+        next_child: u32,
+    };
+    var stack: [max_delta_depth + 1]Frame = undefined;
+    var sp: usize = 0;
+    defer {
+        for (stack[0..sp]) |frame| {
+            if (frame.owned) |buf| allocator.free(buf);
+        }
+    }
+    stack[0] = .{
+        .kind = root_kind,
+        .data = root_data,
+        .owned = null,
+        .next_child = root_first_child,
+    };
+    sp = 1;
+    const max_steps = try std.math.add(usize, try std.math.mul(usize, records.len, 2), 2);
+    for (0..max_steps) |_| {
+        if (sp == 0) return;
+        const top = &stack[sp - 1];
+        if (top.next_child == none_idx) {
+            if (top.owned) |buf| allocator.free(buf);
+            sp -= 1;
+            continue;
+        }
+        const child_idx_u32 = top.next_child;
+        const child_idx: usize = child_idx_u32;
+        if (child_idx >= records.len) return error.InvalidPack;
+        top.next_child = next_sibling[child_idx];
+        if (sp >= stack.len) return error.DeltaChainTooDeep;
+        const rec = &records[child_idx];
+        const delta = try inflatePackSlice(allocator, bytes, rec.start, rec.length, rec.size);
+        defer allocator.free(delta);
+        const child_data = try objects.applyDelta(allocator, top.data, delta);
+        errdefer allocator.free(child_data);
+        const child_oid = try objects.hash(top.kind, child_data);
+        rec.oid = child_oid;
+        rec.object_kind = top.kind;
+        try oid_map.put(allocator, child_oid, child_idx_u32);
+        if (first_child[child_idx] != none_idx) {
+            stack[sp] = .{
+                .kind = top.kind,
+                .data = child_data,
+                .owned = child_data,
+                .next_child = first_child[child_idx],
+            };
+            sp += 1;
+        } else {
+            allocator.free(child_data);
+        }
+    }
+    return error.DeltaChainTooDeep;
+}
+
+/// Caller frees returned object.data.
+fn reconstructInPack(
+    repo: Repo,
+    bytes: []const u8,
+    records: []const PackRecord,
+    offset_map: *const std.AutoHashMapUnmanaged(usize, u32),
+    oid_map: *const std.AutoHashMapUnmanaged(objects.Oid, u32),
+    start_idx: usize,
+) !pack.Object {
+    var chain: [max_delta_depth][]u8 = undefined;
+    var depth: usize = 0;
+    defer for (chain[0..depth]) |delta| repo.allocator.free(delta);
+    var cur_idx = start_idx;
+    for (0..max_delta_depth) |_| {
+        if (cur_idx >= records.len) return error.InvalidPack;
+        const rec = records[cur_idx];
+        if (rec.kind >= 1 and rec.kind <= 4) {
+            const obj_kind = rec.object_kind orelse return error.InvalidPack;
+            const Owned = struct { data: []u8 };
+            var payload: Owned = .{ .data = try inflatePackSlice(repo.allocator, bytes, rec.start, rec.length, rec.size) };
+            errdefer repo.allocator.free(payload.data);
+            while (depth > 0) {
+                depth -= 1;
+                const delta = chain[depth];
+                defer repo.allocator.free(delta);
+                const next = try objects.applyDelta(repo.allocator, payload.data, delta);
+                repo.allocator.free(payload.data);
+                payload.data = next;
+            }
+            return .{ .kind = obj_kind, .data = payload.data };
+        }
+        if (depth >= chain.len) return error.DeltaChainTooDeep;
+        const delta = try inflatePackSlice(repo.allocator, bytes, rec.start, rec.length, rec.size);
+        errdefer repo.allocator.free(delta);
+        chain[depth] = delta;
+        depth += 1;
+        if (rec.base_offset) |base_off| {
+            cur_idx = offset_map.get(base_off) orelse return error.MissingDeltaBase;
+        } else if (rec.base_oid) |base_oid| {
+            if (oid_map.get(base_oid)) |base_idx| {
+                cur_idx = base_idx;
+            } else {
+                const ext = try repo.object(base_oid);
+                const Owned = struct { data: []u8 };
+                var payload: Owned = .{ .data = ext.data };
+                errdefer repo.allocator.free(payload.data);
+                while (depth > 0) {
+                    depth -= 1;
+                    const step_delta = chain[depth];
+                    defer repo.allocator.free(step_delta);
+                    const next = try objects.applyDelta(repo.allocator, payload.data, step_delta);
+                    repo.allocator.free(payload.data);
+                    payload.data = next;
+                }
+                return .{ .kind = ext.kind, .data = payload.data };
+            }
+        } else {
+            return error.InvalidPack;
+        }
+    }
+    return error.DeltaChainTooDeep;
 }
 
 fn importPack(repo: Repo, bytes: []const u8, promisor: bool) !void {
@@ -151,13 +307,24 @@ fn importPack(repo: Repo, bytes: []const u8, promisor: bool) !void {
     if (!std.mem.eql(u8, &digest, bytes[bytes.len - 20 ..])) return error.InvalidPackChecksum;
     const count = std.mem.readInt(u32, bytes[8..12], .big);
     if (count > pack.max_pack_objects) return error.TooManyObjects;
-    const Record = struct { offset: usize, kind: u8, start: usize, length: usize, base_offset: ?usize, base_oid: ?objects.Oid, oid: ?objects.Oid };
-    var records: std.ArrayList(Record) = .empty;
-    defer records.deinit(repo.allocator);
-    var offset_map: std.AutoHashMapUnmanaged(usize, usize) = .empty;
+    const count_usize: usize = count;
+    const records = try repo.allocator.alloc(PackRecord, count_usize);
+    defer repo.allocator.free(records);
+    var offset_map: std.AutoHashMapUnmanaged(usize, u32) = .empty;
     defer offset_map.deinit(repo.allocator);
+    try offset_map.ensureTotalCapacity(repo.allocator, count);
+    var oid_map: std.AutoHashMapUnmanaged(objects.Oid, u32) = .empty;
+    defer oid_map.deinit(repo.allocator);
+    try oid_map.ensureTotalCapacity(repo.allocator, count);
+    const first_child = try repo.allocator.alloc(u32, count_usize);
+    defer repo.allocator.free(first_child);
+    @memset(first_child, none_idx);
+    const next_sibling = try repo.allocator.alloc(u32, count_usize);
+    defer repo.allocator.free(next_sibling);
+    @memset(next_sibling, none_idx);
+
     var position: usize = 12;
-    for (0..count) |_| {
+    for (0..count_usize) |idx| {
         if (position >= bytes.len - 20) return error.TruncatedPack;
         const offset = position;
         var byte = bytes[position];
@@ -175,6 +342,7 @@ fn importPack(repo: Repo, bytes: []const u8, promisor: bool) !void {
             shift += 7;
         }
         if (size > objects.max_object_bytes) return error.ObjectTooLarge;
+        const expected_size = std.math.cast(usize, size) orelse return error.Overflow;
         var base_offset: ?usize = null;
         var base_oid: ?objects.Oid = null;
         if (kind == 6) {
@@ -199,102 +367,164 @@ fn importPack(repo: Repo, bytes: []const u8, promisor: bool) !void {
         const start = position;
         var source = std.Io.Reader.fixed(bytes[position .. bytes.len - 20]);
         var inflater = std.compress.flate.Decompress.init(&source, .zlib, &.{});
-        const inflated = try inflater.reader.allocRemaining(repo.allocator, .limited(objects.max_object_bytes));
+        const inflated = try pack.inflateExact(repo.allocator, &inflater.reader, expected_size);
         defer repo.allocator.free(inflated);
-        if (inflated.len != size) return error.InvalidPack;
         position += source.seek;
-        const oid: ?objects.Oid = switch (kind) {
-            1 => try repo.storeObject(.commit, inflated),
-            2 => try repo.storeObject(.tree, inflated),
-            3 => try repo.storeObject(.blob, inflated),
-            4 => try repo.storeObject(.tag, inflated),
+        const crc = std.hash.Crc32.hash(bytes[offset..position]);
+        const idx_u32 = std.math.cast(u32, idx) orelse return error.TooManyObjects;
+        const object_kind: ?objects.Kind = switch (kind) {
+            1 => .commit,
+            2 => .tree,
+            3 => .blob,
+            4 => .tag,
             6, 7 => null,
             else => return error.InvalidPack,
         };
-        try offset_map.put(repo.allocator, offset, records.items.len);
-        try records.append(repo.allocator, .{ .offset = offset, .kind = kind, .start = start, .length = position - start, .base_offset = base_offset, .base_oid = base_oid, .oid = oid });
+        var oid: ?objects.Oid = null;
+        if (object_kind) |resolved_kind| {
+            const computed = try objects.hash(resolved_kind, inflated);
+            oid = computed;
+            oid_map.putAssumeCapacity(computed, idx_u32);
+        } else if (base_offset) |base_off| {
+            const base_idx = offset_map.get(base_off) orelse return error.MissingDeltaBase;
+            next_sibling[idx] = first_child[base_idx];
+            first_child[base_idx] = idx_u32;
+        }
+        offset_map.putAssumeCapacity(offset, idx_u32);
+        records[idx] = .{
+            .offset = offset,
+            .kind = kind,
+            .object_kind = object_kind,
+            .start = start,
+            .length = position - start,
+            .size = expected_size,
+            .base_offset = base_offset,
+            .base_oid = base_oid,
+            .oid = oid,
+            .crc = crc,
+        };
     }
     if (position != bytes.len - 20) return error.InvalidPack;
-    for (0..64) |_| {
+
+    // Link REF_DELTAs whose base is a non-delta base object in this pack.
+    for (records, 0..) |rec, idx| {
+        if (rec.kind != 7) continue;
+        if (rec.base_oid) |base_oid| {
+            if (oid_map.get(base_oid)) |base_idx| {
+                const idx_u32 = std.math.cast(u32, idx) orelse return error.TooManyObjects;
+                next_sibling[idx] = first_child[base_idx];
+                first_child[base_idx] = idx_u32;
+            }
+        }
+    }
+
+    // Resolve all delta subtrees rooted at in-pack base objects.
+    for (records, 0..) |rec, idx| {
+        if (rec.kind == 6 or rec.kind == 7 or rec.object_kind == null or first_child[idx] == none_idx) continue;
+        const base_kind = rec.object_kind orelse return error.InvalidPack;
+        const base_data = try inflatePackSlice(repo.allocator, bytes, rec.start, rec.length, rec.size);
+        defer repo.allocator.free(base_data);
+        try resolveDeltaSubtree(
+            repo.allocator,
+            bytes,
+            records,
+            first_child,
+            next_sibling,
+            &oid_map,
+            base_kind,
+            base_data,
+            first_child[idx],
+        );
+    }
+
+    // Resolve any remaining REF_DELTAs (external thin-pack bases or delta-to-delta REF_DELTAs).
+    for (0..max_delta_depth) |_| {
         var remaining: usize = 0;
         var progressed = false;
-        for (records.items) |*record| {
-            if (record.oid != null) continue;
-            var base = record.base_oid;
-            if (record.base_offset) |base_offset| {
-                const base_index = offset_map.get(base_offset) orelse return error.MissingDeltaBase;
-                if (base_index >= records.items.len) return error.InvalidPack;
-                base = records.items[base_index].oid;
-            }
-            const base_id = base orelse {
+        for (records, 0..) |*rec, idx| {
+            if (rec.oid != null) continue;
+            if (rec.kind != 7) {
                 remaining += 1;
                 continue;
-            };
-            const base_object = repo.object(base_id) catch |err| switch (err) {
-                error.UnknownObject => {
-                    remaining += 1;
-                    continue;
-                },
-                else => return err,
+            }
+            const base_oid = rec.base_oid orelse return error.InvalidPack;
+            const base_object: pack.Object = if (oid_map.get(base_oid)) |base_idx|
+                try reconstructInPack(repo, bytes, records, &offset_map, &oid_map, base_idx)
+            else blk: {
+                const obj = repo.object(base_oid) catch |err| switch (err) {
+                    error.UnknownObject => {
+                        remaining += 1;
+                        continue;
+                    },
+                    else => return err,
+                };
+                break :blk .{ .kind = obj.kind, .data = obj.data };
             };
             defer repo.allocator.free(base_object.data);
-            var source = std.Io.Reader.fixed(bytes[record.start..][0..record.length]);
-            var inflater = std.compress.flate.Decompress.init(&source, .zlib, &.{});
-            const delta = try inflater.reader.allocRemaining(repo.allocator, .limited(objects.max_object_bytes));
+            const delta = try inflatePackSlice(repo.allocator, bytes, rec.start, rec.length, rec.size);
             defer repo.allocator.free(delta);
             const data = try objects.applyDelta(repo.allocator, base_object.data, delta);
             defer repo.allocator.free(data);
-            record.oid = try repo.storeObject(base_object.kind, data);
+            const oid = try objects.hash(base_object.kind, data);
+            rec.oid = oid;
+            rec.object_kind = base_object.kind;
+            const idx_u32 = std.math.cast(u32, idx) orelse return error.TooManyObjects;
+            oid_map.putAssumeCapacity(oid, idx_u32);
+            if (first_child[idx] != none_idx) {
+                try resolveDeltaSubtree(
+                    repo.allocator,
+                    bytes,
+                    records,
+                    first_child,
+                    next_sibling,
+                    &oid_map,
+                    base_object.kind,
+                    data,
+                    first_child[idx],
+                );
+            }
             progressed = true;
         }
-        if (remaining == 0) {
-            const IndexEntry = struct { oid: objects.Oid, offset: u32, crc: u32 };
-            const entries = try repo.allocator.alloc(IndexEntry, records.items.len);
-            defer repo.allocator.free(entries);
-            var fanout: [256]u32 = @splat(0);
-            for (records.items, entries) |record, *entry| {
-                const oid = record.oid orelse return error.MissingDeltaBase;
-                const offset = std.math.cast(u32, record.offset) orelse return error.PackTooLarge;
-                const end = try std.math.add(usize, record.start, record.length);
-                if (end > bytes.len - 20 or record.offset > end) return error.InvalidPack;
-                entry.* = .{ .oid = oid, .offset = offset, .crc = std.hash.Crc32.hash(bytes[record.offset..end]) };
-                fanout[oid[0]] += 1;
-            }
-            std.mem.sort(IndexEntry, entries, {}, struct {
-                fn less(_: void, a: IndexEntry, b: IndexEntry) bool {
-                    return std.mem.order(u8, &a.oid, &b.oid) == .lt;
-                }
-            }.less);
-            var index: std.Io.Writer.Allocating = .init(repo.allocator);
-            defer index.deinit();
-            try index.writer.writeAll("\xfftOc\x00\x00\x00\x02");
-            var cumulative: u32 = 0;
-            for (fanout) |value| {
-                cumulative += value;
-                try index.writer.writeInt(u32, cumulative, .big);
-            }
-            for (entries) |entry| try index.writer.writeAll(&entry.oid);
-            for (entries) |entry| try index.writer.writeInt(u32, entry.crc, .big);
-            for (entries) |entry| try index.writer.writeInt(u32, entry.offset, .big);
-            try index.writer.writeAll(&digest);
-            var index_digest: objects.Oid = undefined;
-            std.crypto.hash.Sha1.hash(index.written(), &index_digest, .{});
-            try index.writer.writeAll(&index_digest);
-            const hex = objects.formatOid(digest);
-            var name_buffer: [80]u8 = undefined;
-            try repo.write(try std.mem.print(&name_buffer, "objects/pack/pack-{s}.pack", .{hex}), bytes);
-            try repo.write(try std.mem.print(&name_buffer, "objects/pack/pack-{s}.idx", .{hex}), index.written());
-            if (promisor) try repo.write(try std.mem.print(&name_buffer, "objects/pack/pack-{s}.promisor", .{hex}), "");
-            for (entries) |entry| {
-                const object_hex = objects.formatOid(entry.oid);
-                const path = try std.mem.print(&name_buffer, "objects/{s}/{s}", .{ object_hex[0..2], object_hex[2..] });
-                try repo.common.deleteFile(repo.io, path);
-            }
-            return;
-        }
+        if (remaining == 0) break;
         if (!progressed) return error.MissingDeltaBase;
     }
-    return error.DeltaChainTooDeep;
+
+    const IndexEntry = struct { oid: objects.Oid, offset: u32, crc: u32 };
+    const entries = try repo.allocator.alloc(IndexEntry, count_usize);
+    defer repo.allocator.free(entries);
+    var fanout: [256]u32 = @splat(0);
+    for (records, entries) |record, *entry| {
+        const oid = record.oid orelse return error.MissingDeltaBase;
+        const offset = std.math.cast(u32, record.offset) orelse return error.PackTooLarge;
+        entry.* = .{ .oid = oid, .offset = offset, .crc = record.crc };
+        fanout[oid[0]] += 1;
+    }
+    std.mem.sort(IndexEntry, entries, {}, struct {
+        fn less(_: void, a: IndexEntry, b: IndexEntry) bool {
+            return std.mem.order(u8, &a.oid, &b.oid) == .lt;
+        }
+    }.less);
+    var index: std.Io.Writer.Allocating = .init(repo.allocator);
+    defer index.deinit();
+    try index.writer.writeAll("\xfftOc\x00\x00\x00\x02");
+    var cumulative: u32 = 0;
+    for (fanout) |value| {
+        cumulative += value;
+        try index.writer.writeInt(u32, cumulative, .big);
+    }
+    for (entries) |entry| try index.writer.writeAll(&entry.oid);
+    for (entries) |entry| try index.writer.writeInt(u32, entry.crc, .big);
+    for (entries) |entry| try index.writer.writeInt(u32, entry.offset, .big);
+    try index.writer.writeAll(&digest);
+    var index_digest: objects.Oid = undefined;
+    std.crypto.hash.Sha1.hash(index.written(), &index_digest, .{});
+    try index.writer.writeAll(&index_digest);
+    const hex = objects.formatOid(digest);
+    var name_buffer: [80]u8 = undefined;
+    try repo.write(try std.mem.print(&name_buffer, "objects/pack/pack-{s}.pack", .{hex}), bytes);
+    try repo.write(try std.mem.print(&name_buffer, "objects/pack/pack-{s}.idx", .{hex}), index.written());
+    if (promisor) try repo.write(try std.mem.print(&name_buffer, "objects/pack/pack-{s}.promisor", .{hex}), "");
+    repo.invalidatePacks();
 }
 
 test "packet reader validates lengths and flush packets" {
@@ -318,7 +548,15 @@ fn capability(bytes: []const u8, name: []const u8) !bool {
     return error.TooManyRefs;
 }
 
-fn download(repo: Repo, base: []const u8, wanted: []const objects.Oid, advertised: []const u8, filter: bool, have_head: bool) !void {
+fn download(
+    client: *std.http.Client,
+    repo: Repo,
+    base: []const u8,
+    wanted: []const objects.Oid,
+    advertised: []const u8,
+    filter: bool,
+    have_head: bool,
+) !void {
     if (wanted.len == 0 or wanted.len > Repo.max_refs) return error.InvalidArguments;
     var body: std.Io.Writer.Allocating = .init(repo.allocator);
     defer body.deinit();
@@ -351,30 +589,34 @@ fn download(repo: Repo, base: []const u8, wanted: []const objects.Oid, advertise
     try packet(&body.writer, "done\n");
     const upload_url = try repo.allocator.print("{s}/git-upload-pack", .{base});
     defer repo.allocator.free(upload_url);
-    const response = try request(repo.allocator, repo.io, upload_url, body.written(), pack.max_pack_bytes + 1024 * 1024);
+    const response = try request(client, repo.allocator, upload_url, body.written(), pack.max_pack_bytes + 1024 * 1024);
     defer repo.allocator.free(response);
     var wire: PacketReader = .{ .bytes = response, .offset = 0 };
-    var pack_data: std.Io.Writer.Allocating = .init(repo.allocator);
-    defer pack_data.deinit();
+    var write_pos: usize = 0;
     for (0..max_packets) |_| {
         if (!sideband and std.mem.startsWith(u8, response[wire.offset..], "PACK")) {
-            if (response.len - wire.offset > pack.max_pack_bytes) return error.PackTooLarge;
-            try pack_data.writer.writeAll(response[wire.offset..]);
+            const remaining = response.len - wire.offset;
+            if (remaining > pack.max_pack_bytes - write_pos) return error.PackTooLarge;
+            @memmove(response[write_pos..][0..remaining], response[wire.offset..]);
+            write_pos += remaining;
             break;
         }
         const line = try wire.next() orelse break;
         if (line.len == 0) continue;
         switch (line[0]) {
             1 => {
-                if (line.len - 1 > pack.max_pack_bytes - pack_data.written().len) return error.PackTooLarge;
-                try pack_data.writer.writeAll(line[1..]);
+                const payload_len = line.len - 1;
+                if (payload_len > pack.max_pack_bytes - write_pos) return error.PackTooLarge;
+                const src_start = wire.offset - payload_len;
+                @memmove(response[write_pos..][0..payload_len], response[src_start..][0..payload_len]);
+                write_pos += payload_len;
             },
             2 => {},
             3 => return error.RemoteFailure,
             else => if (!std.mem.startsWith(u8, line, "NAK") and !std.mem.startsWith(u8, line, "ACK")) return error.InvalidPacket,
         }
     }
-    try importPack(repo, pack_data.written(), filtered);
+    try importPack(repo, response[0..write_pos], filtered);
 }
 
 /// Retrieves an omitted object from the configured partial-clone remote.
@@ -387,9 +629,11 @@ pub fn fetchMissing(repo: Repo, oid: objects.Oid) !void {
     defer repo.allocator.free(section);
     const url = config_file.value(config, section, "url") orelse return error.UnknownRemote;
     const base = std.mem.trimEnd(u8, url, "/");
+    var client: std.http.Client = .{ .allocator = repo.allocator, .io = repo.io };
+    defer client.deinit();
     const advertise_url = try repo.allocator.print("{s}/info/refs?service=git-upload-pack", .{base});
     defer repo.allocator.free(advertise_url);
-    const advertised = try request(repo.allocator, repo.io, advertise_url, null, max_advertisement_bytes);
+    const advertised = try request(&client, repo.allocator, advertise_url, null, max_advertisement_bytes);
     defer repo.allocator.free(advertised);
-    try download(repo, base, &.{oid}, advertised, false, false);
+    try download(&client, repo, base, &.{oid}, advertised, false, false);
 }

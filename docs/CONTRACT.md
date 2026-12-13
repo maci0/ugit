@@ -16,34 +16,43 @@ used only to create test fixtures:
 - Phobos `src/components/feather_updates.zig`, SHA-256
   `38dae9a5c08cc63e7ba01015504033cea30cb7bdd41240f878ae8e39816cbd45`.
 
-ugit accepts an optional `-C <directory>` before a command. No shell is used.
-There are 18 command families:
+ugit accepts repeatable global options `-C <directory>`, `--no-pager`, and
+`-c core.quotePath={false,true}` before a command. No shell is used.
+There are 21 command families (18 Moonraker/Phobos updater families plus
+`diff`, `show`, and `blame` for `maci0/microagent`'s read-only Git surface):
 
 | Command | Caller forms |
 | --- | --- |
-| `status` | `--porcelain`, optionally `-b` or `--ignored` |
+| `status` | `--porcelain [-b] [--ignored]`; `--short [--branch] [-- <pathspecs...>]` |
 | `branch` | `--list --no-color`; `--no-color` |
 | `config` | `--get <key>` |
 | `remote` | no arguments; `get-url <remote>`; `set-url <remote> <url>` |
 | `fetch` | `<remote> --prune [--progress]`; `--all -p` |
-| `rev-parse` | `HEAD`; `<ref>`; `--abbrev-ref HEAD` |
+| `rev-parse` | `HEAD`; `<ref>` (including `~[N]`/`^[N]`/`^{commit}`); `--abbrev-ref HEAD` |
 | `describe` | caller combinations of `--always --tags --long --dirty --abbrev=8` and an optional ref |
 | `rev-list` | `<ref> --count`; `<base>..<tip> --count`; `--tags --max-count=1` |
 | `merge-base` | `--is-ancestor <base> <tip>` |
-| `log` | `<base>..<tip> --format=<Moonraker format> --max-count=100` |
+| `log` | `<base>..<tip> --format=<Moonraker format> --max-count=100`; `--oneline [--no-color] [-n <count>] [--max-count=<count>] [<rev>] [-- <pathspecs...>]` |
 | `for-each-ref` | optional `--count=100`, `--sort=-creatordate --contains=HEAD --merged=<remote/branch> --format=<Moonraker format> refs/tags` |
 | `pull` | `--progress [--rebase] [<remote> <commit>]` |
 | `checkout` | `[-q] <branch-or-ref>`; `-q -- .` |
 | `reset` | `--hard <ref>` |
 | `clone` | `--branch <branch> --filter=blob:none <url> <destination>` |
-| `cat-file` | `-e <commit>^{commit}` |
+| `cat-file` | `-e <commit>^{commit}`; `-t <rev>` |
 | `fsck` | `--full` |
 | `clean` | `-fd`; `-d -f` |
+| `diff` | `[--no-color] [<rev-or-range>] [-- <pathspecs...>]` |
+| `show` | `[--no-color] [--stat] [--patch] [--pretty=tformat:%h %ad %s] [--date=iso-strict] [<rev>] [-- <pathspecs...>]` |
+| `blame` | `[-L <start>,<end>] [<rev>] [-- <path>]` (or `[-L <start>,<end>] [<rev>] <path>`) |
 
-The changelog and tag formats are constants in `src/display.zig`. Generic Git
-format languages are outside this contract. Dead Moonraker config setter
-helpers, and Git commands appearing only in Phobos fixture setup, do not expand
-the runtime surface. Unsupported commands and options return an error.
+Pathspecs after `--` support literal prefixes, globs (`*`, `**/`, `?`, `[...]`),
+and exclusion/case-insensitive magic (`:(exclude)`, `:(exclude,icase)`, `:(top)`,
+`:!`, `:^`). Revision expressions support `~[N]`, `^[N]`, and `^{commit}`
+stepping. The changelog, tag, and `show` formats are fixed constants in
+`src/display.zig` and `src/diff.zig`. Generic Git format languages are outside
+this contract. Dead Moonraker config setter helpers, and Git commands appearing
+only in Phobos fixture setup, do not expand the runtime surface. Unsupported
+commands and options return an error.
 
 Moonraker fetches and checks ancestry before choosing reset, checkout, or pull.
 Pull handles its fast-forward path; a newly diverged history is refused rather
@@ -83,7 +92,9 @@ safe against a hostile process concurrently rewriting the same repository.
 
 | Input | Bound |
 | --- | --- |
-| CLI argv | 32 arguments, 4096 bytes per argument |
+| CLI argv | 256 arguments, 4096 bytes per argument |
+| Pathspecs | 256 pathspecs, 4096 bytes per pathspec |
+| Diff lines / Myers edit distance | 200,000 lines, 1024 edit distance (fallback to delete-all/insert-all) |
 | Inflated object | 16 MiB |
 | Pack / metadata file | 64 MiB |
 | Ref advertisement | 8 MiB |

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Closed command grammar for the Moonraker/Phobos Git callers.
+//! Closed command grammar for the Moonraker/Phobos and microagent Git callers.
 const std = @import("std");
 
-pub const max_args: usize = 32;
+pub const max_args: usize = 256;
 pub const max_arg_bytes: usize = 4096;
 pub const Command = enum {
     status,
@@ -23,15 +23,24 @@ pub const Command = enum {
     cat_file,
     fsck,
     clean,
+    diff,
+    show,
+    blame,
 };
 
 pub const Invocation = struct {
     directory: []const u8,
+    quote_path: bool = true,
     command: Command,
     args: []const []const u8,
 };
 
 pub const ParseError = error{ InvalidArguments, UnsupportedCommand };
+
+const SplitArgs = struct {
+    head: []const []const u8,
+    tail: ?[]const []const u8,
+};
 
 /// The result borrows argv; no shell expansion or allocation is performed.
 pub fn parse(argv: []const []const u8) ParseError!Invocation {
@@ -42,11 +51,31 @@ pub fn parse(argv: []const []const u8) ParseError!Invocation {
     }
     var index: usize = 0;
     var directory: []const u8 = ".";
-    if (eq(argv[0], "-C")) {
-        if (argv.len < 3) return error.InvalidArguments;
-        directory = argv[1];
-        index = 2;
+    var quote_path: bool = true;
+    while (index < argv.len) {
+        const arg = argv[index];
+        if (eq(arg, "-C")) {
+            if (index + 1 >= argv.len) return error.InvalidArguments;
+            directory = argv[index + 1];
+            index += 2;
+        } else if (eq(arg, "--no-pager")) {
+            index += 1;
+        } else if (eq(arg, "-c")) {
+            if (index + 1 >= argv.len) return error.InvalidArguments;
+            const setting = argv[index + 1];
+            if (eq(setting, "core.quotePath=false")) {
+                quote_path = false;
+            } else if (eq(setting, "core.quotePath=true")) {
+                quote_path = true;
+            } else {
+                return error.InvalidArguments;
+            }
+            index += 2;
+        } else {
+            break;
+        }
     }
+    if (index >= argv.len) return error.InvalidArguments;
     const name = argv[index];
     const command = inline for (@typeInfo(Command).@"enum".field_names) |field| {
         const spelling = comptime spellingOf(field);
@@ -54,7 +83,12 @@ pub fn parse(argv: []const []const u8) ParseError!Invocation {
     } else return error.UnsupportedCommand;
     const args = argv[index + 1 ..];
     try validate(command, args);
-    return .{ .directory = directory, .command = command, .args = args };
+    return .{
+        .directory = directory,
+        .quote_path = quote_path,
+        .command = command,
+        .args = args,
+    };
 }
 
 fn spellingOf(comptime name: []const u8) [name.len]u8 {
@@ -70,6 +104,24 @@ fn eq(a: []const u8, b: []const u8) bool {
 fn isOneOf(value: []const u8, values: []const []const u8) bool {
     for (values) |candidate| if (eq(value, candidate)) return true;
     return false;
+}
+
+fn splitDashDash(args: []const []const u8) SplitArgs {
+    for (args, 0..) |arg, i| {
+        if (eq(arg, "--")) {
+            return .{ .head = args[0..i], .tail = args[i + 1 ..] };
+        }
+    }
+    return .{ .head = args, .tail = null };
+}
+
+fn isDecimalCount(value: []const u8) bool {
+    if (value.len == 0) return false;
+    for (value) |byte| {
+        if (byte < '0' or byte > '9') return false;
+    }
+    _ = std.fmt.parseInt(usize, value, 10) catch return false;
+    return true;
 }
 
 fn operands(args: []const []const u8, flags: []const []const u8, prefixes: []const []const u8) ParseError!usize {
@@ -89,11 +141,77 @@ fn operands(args: []const []const u8, flags: []const []const u8, prefixes: []con
     return count;
 }
 
+fn validateLog(args: []const []const u8) ParseError!void {
+    const split = splitDashDash(args);
+    const has_oneline = isOneOf("--oneline", split.head);
+    if (!has_oneline) {
+        if (split.tail != null) return error.InvalidArguments;
+        if (try operands(split.head, &.{}, &.{ "--format=", "--max-count=" }) != 1) {
+            return error.InvalidArguments;
+        }
+        return;
+    }
+    var operand_count: usize = 0;
+    var i: usize = 0;
+    while (i < split.head.len) : (i += 1) {
+        const arg = split.head[i];
+        if (arg[0] != '-') {
+            operand_count += 1;
+            continue;
+        }
+        if (eq(arg, "--oneline") or eq(arg, "--no-color")) {
+            continue;
+        }
+        if (eq(arg, "-n")) {
+            if (i + 1 >= split.head.len) return error.InvalidArguments;
+            if (!isDecimalCount(split.head[i + 1])) return error.InvalidArguments;
+            i += 1;
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--max-count=") and arg.len > "--max-count=".len) {
+            if (!isDecimalCount(arg["--max-count=".len..])) return error.InvalidArguments;
+            continue;
+        }
+        return error.InvalidArguments;
+    }
+    if (operand_count > 1) return error.InvalidArguments;
+}
+
+fn validateBlame(args: []const []const u8) ParseError!void {
+    const split = splitDashDash(args);
+    var operand_count: usize = 0;
+    var i: usize = 0;
+    while (i < split.head.len) : (i += 1) {
+        const arg = split.head[i];
+        if (arg[0] != '-') {
+            operand_count += 1;
+            continue;
+        }
+        if (eq(arg, "-L")) {
+            if (i + 1 >= split.head.len) return error.InvalidArguments;
+            if (split.head[i + 1][0] == '-') return error.InvalidArguments;
+            i += 1;
+            continue;
+        }
+        return error.InvalidArguments;
+    }
+    if (split.tail) |tail| {
+        if (operand_count > 1 or tail.len != 1) return error.InvalidArguments;
+    } else {
+        if (operand_count == 0 or operand_count > 2) return error.InvalidArguments;
+    }
+}
+
 fn validate(command: Command, args: []const []const u8) ParseError!void {
     switch (command) {
         .status => {
-            if (try operands(args, &.{ "--porcelain", "-b", "--ignored" }, &.{}) != 0) return error.InvalidArguments;
-            if (!isOneOf("--porcelain", args)) return error.InvalidArguments;
+            const split = splitDashDash(args);
+            const has_porcelain = isOneOf("--porcelain", split.head);
+            const has_short = isOneOf("--short", split.head);
+            if (!has_porcelain and !has_short) return error.InvalidArguments;
+            if (try operands(split.head, &.{ "--porcelain", "-b", "--ignored", "--short", "--branch" }, &.{}) != 0) {
+                return error.InvalidArguments;
+            }
         },
         .branch => {
             if (args.len == 1 and eq(args[0], "--no-color")) return;
@@ -133,7 +251,10 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
             if (args.len != 1 or !eq(args[0], "--full")) return error.InvalidArguments;
         },
         .cat_file => {
-            if (args.len != 2 or !eq(args[0], "-e") or !std.mem.endsWith(u8, args[1], "^{commit}")) return error.InvalidArguments;
+            if (args.len != 2) return error.InvalidArguments;
+            const is_exists = eq(args[0], "-e") and std.mem.endsWith(u8, args[1], "^{commit}");
+            const is_type = eq(args[0], "-t") and args[1][0] != '-';
+            if (!is_exists and !is_type) return error.InvalidArguments;
         },
         .remote => {
             if (args.len == 0) return;
@@ -147,15 +268,33 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
         .clone => {
             if (args.len != 5 or !eq(args[0], "--branch") or !eq(args[2], "--filter=blob:none")) return error.InvalidArguments;
         },
-        .log => {
-            if (try operands(args, &.{}, &.{ "--format=", "--max-count=" }) != 1) return error.InvalidArguments;
-        },
+        .log => try validateLog(args),
         .for_each_ref => {
             if (try operands(args, &.{}, &.{ "--count=", "--sort=", "--contains=", "--merged=", "--format=" }) != 1) return error.InvalidArguments;
         },
         .config => {
             if (args.len != 2 or !eq(args[0], "--get") or args[1][0] == '-') return error.InvalidArguments;
         },
+        .diff => {
+            const split = splitDashDash(args);
+            if (try operands(split.head, &.{"--no-color"}, &.{}) > 1) {
+                return error.InvalidArguments;
+            }
+        },
+        .show => {
+            const split = splitDashDash(args);
+            const show_flags: []const []const u8 = &.{
+                "--no-color",
+                "--stat",
+                "--patch",
+                "--pretty=tformat:%h %ad %s",
+                "--date=iso-strict",
+            };
+            if (try operands(split.head, show_flags, &.{}) > 1) {
+                return error.InvalidArguments;
+            }
+        },
+        .blame => try validateBlame(args),
     }
 }
 
@@ -163,7 +302,14 @@ test "accept caller commands and reject unrelated Git commands" {
     const parsed = try parse(&.{ "-C", "/repo", "fetch", "origin", "--prune", "--progress" });
     try std.testing.expectEqual(Command.fetch, parsed.command);
     try std.testing.expectEqualStrings("/repo", parsed.directory);
+    try std.testing.expect(parsed.quote_path);
+    try std.testing.expectError(error.UnsupportedCommand, parse(&.{"init"}));
+    try std.testing.expectError(error.UnsupportedCommand, parse(&.{ "add", "." }));
+    try std.testing.expectError(error.UnsupportedCommand, parse(&.{ "commit", "-m", "msg" }));
     try std.testing.expectError(error.UnsupportedCommand, parse(&.{ "push", "origin" }));
+    try std.testing.expectError(error.UnsupportedCommand, parse(&.{ "merge", "main" }));
+    try std.testing.expectError(error.UnsupportedCommand, parse(&.{ "rebase", "main" }));
+    try std.testing.expectError(error.UnsupportedCommand, parse(&.{ "tag", "v1" }));
     try std.testing.expectError(error.InvalidArguments, parse(&.{ "reset", "--soft", "HEAD" }));
     try std.testing.expectError(error.InvalidArguments, parse(&.{ "-C", "/repo" }));
     try std.testing.expectError(error.InvalidArguments, parse(&.{ "status", "--porcelain", "a\x00b" }));
@@ -191,4 +337,83 @@ test "all command variants are validated" {
         &.{ "clean", "-fd" },
     };
     for (examples) |args| _ = try parse(args);
+}
+
+test "microagent global options and read-only command forms" {
+    const unquoted = try parse(&.{
+        "--no-pager",
+        "-C",
+        "/work",
+        "-c",
+        "core.quotePath=false",
+        "status",
+        "--short",
+        "--branch",
+        "--",
+        ":(exclude,icase).env",
+    });
+    try std.testing.expectEqual(Command.status, unquoted.command);
+    try std.testing.expectEqualStrings("/work", unquoted.directory);
+    try std.testing.expect(!unquoted.quote_path);
+
+    const requoted = try parse(&.{
+        "-c",
+        "core.quotePath=false",
+        "-c",
+        "core.quotePath=true",
+        "--no-pager",
+        "cat-file",
+        "-t",
+        "HEAD",
+    });
+    try std.testing.expectEqual(Command.cat_file, requoted.command);
+    try std.testing.expect(requoted.quote_path);
+
+    const examples: []const []const []const u8 = &.{
+        &.{ "cat-file", "-t", "HEAD" },
+        &.{ "status", "--short", "--branch" },
+        &.{ "status", "--short", "--", ":(exclude,icase).env" },
+        &.{ "log", "--oneline", "--no-color", "-n", "50" },
+        &.{ "log", "--oneline", "--no-color", "--max-count=50", "HEAD", "--", ":(exclude,icase).env" },
+        &.{ "diff", "--no-color", "--", ":(exclude,icase).env" },
+        &.{ "diff", "--no-color", "HEAD", "--", "src/main.zig" },
+        &.{"diff"},
+        &.{
+            "show",
+            "--no-color",
+            "--stat",
+            "--patch",
+            "--pretty=tformat:%h %ad %s",
+            "--date=iso-strict",
+            "HEAD",
+            "--",
+            ":(exclude,icase)*.pem",
+        },
+        &.{ "blame", "-L", "1,100", "HEAD", "--", "src/main.zig" },
+        &.{ "blame", "-L", "1,100", "src/main.zig" },
+        &.{ "blame", "HEAD", "src/main.zig" },
+        &.{ "blame", "--", "src/main.zig" },
+    };
+    for (examples) |args| _ = try parse(args);
+
+    try std.testing.expectError(error.InvalidArguments, parse(&.{"--no-pager"}));
+    try std.testing.expectError(error.InvalidArguments, parse(&.{ "-c", "core.quotePath=false" }));
+    try std.testing.expectError(error.InvalidArguments, parse(&.{ "-c", "user.name=test", "status", "--short" }));
+    try std.testing.expectError(error.InvalidArguments, parse(&.{"-c"}));
+    try std.testing.expectError(error.InvalidArguments, parse(&.{ "cat-file", "-t", "-bad" }));
+    try std.testing.expectError(error.InvalidArguments, parse(&.{ "status", "--branch" }));
+    try std.testing.expectError(error.InvalidArguments, parse(&.{ "log", "--oneline", "-n" }));
+    try std.testing.expectError(error.InvalidArguments, parse(&.{ "log", "--oneline", "-n", "abc" }));
+    try std.testing.expectError(error.InvalidArguments, parse(&.{ "log", "--oneline", "a", "b" }));
+    try std.testing.expectError(error.InvalidArguments, parse(&.{ "diff", "--cached" }));
+    try std.testing.expectError(error.InvalidArguments, parse(&.{ "diff", "a", "b" }));
+    try std.testing.expectError(error.InvalidArguments, parse(&.{ "show", "--pretty=raw", "HEAD" }));
+    try std.testing.expectError(error.InvalidArguments, parse(&.{ "show", "a", "b" }));
+    try std.testing.expectError(error.InvalidArguments, parse(&.{"blame"}));
+    try std.testing.expectError(error.InvalidArguments, parse(&.{ "blame", "-L" }));
+    try std.testing.expectError(error.InvalidArguments, parse(&.{ "blame", "-L", "1,10" }));
+    try std.testing.expectError(error.InvalidArguments, parse(&.{ "blame", "HEAD", "--" }));
+    try std.testing.expectError(error.InvalidArguments, parse(&.{ "blame", "HEAD", "--", "a", "b" }));
+    try std.testing.expectError(error.InvalidArguments, parse(&.{ "blame", "a", "b", "--", "c" }));
+    try std.testing.expectError(error.InvalidArguments, parse(&.{ "blame", "a", "b", "c" }));
 }

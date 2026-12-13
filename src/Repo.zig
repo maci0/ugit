@@ -10,6 +10,7 @@ io: std.Io,
 dir: std.Io.Dir,
 git: std.Io.Dir,
 common: std.Io.Dir,
+packs: *pack.Cache,
 
 pub const max_file_bytes: usize = 64 * 1024 * 1024;
 pub const max_refs: usize = 100000;
@@ -42,13 +43,33 @@ pub fn open(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Repo {
     const common_path = if (common_pointer) |bytes| std.mem.trimEnd(u8, bytes, "\r\n") else ".";
     if (common_path.len == 0 or std.mem.findAny(u8, common_path, "\r\n\x00") != null) return error.InvalidGitDirectory;
     const common = try git.openDir(io, common_path, .{ .iterate = true });
-    return .{ .allocator = allocator, .io = io, .dir = dir, .git = git, .common = common };
+    errdefer common.close(io);
+    const packs = try allocator.create(pack.Cache);
+    packs.* = .init;
+    return .{
+        .allocator = allocator,
+        .io = io,
+        .dir = dir,
+        .git = git,
+        .common = common,
+        .packs = packs,
+    };
 }
 
 pub fn close(self: Repo) void {
+    self.packs.deinit(self.allocator, self.io);
+    self.allocator.destroy(self.packs);
     self.common.close(self.io);
     self.git.close(self.io);
     self.dir.close(self.io);
+}
+
+pub fn invalidatePacks(self: Repo) void {
+    self.packs.invalidate(self.allocator, self.io);
+}
+
+pub fn verifyPacks(self: Repo) !void {
+    return self.packs.verifyAll(self.allocator, self.io, self.common);
 }
 
 /// Caller frees the returned data.
@@ -98,10 +119,12 @@ pub fn head(self: Repo) !?[]u8 {
 pub fn resolve(self: Repo, input: []const u8) !objects.Oid {
     const name = if (std.mem.endsWith(u8, input, "^{commit}")) input[0 .. input.len - 9] else input;
     if (name.len == 40) return objects.parseOid(name);
-    var buffer: [4096]u8 = undefined;
     const prefixes = [_][]const u8{ "", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/" };
-    for (prefixes) |prefix| {
-        var path = try std.mem.print(&buffer, "{s}{s}", .{ prefix, name });
+    var candidate_bufs: [prefixes.len][4096]u8 = undefined;
+    var candidates: [prefixes.len]?[]const u8 = @splat(null);
+    var any_candidate = false;
+    for (prefixes, 0..) |prefix, idx| {
+        var path = try std.mem.print(&candidate_bufs[idx], "{s}{s}", .{ prefix, name });
         if (!validPath(path)) continue;
         for (0..8) |_| {
             const data = self.read(path) catch |err| switch (err) {
@@ -111,16 +134,44 @@ pub fn resolve(self: Repo, input: []const u8) !objects.Oid {
             defer self.allocator.free(data);
             if (std.mem.startsWith(u8, data, "ref: ")) {
                 const target = std.mem.trim(u8, data[5..], "\r\n");
-                if (!validPath(target) or target.len > buffer.len) return error.InvalidRef;
-                @memmove(buffer[0..target.len], target);
-                path = buffer[0..target.len];
+                if (!validPath(target) or target.len > candidate_bufs[idx].len) return error.InvalidRef;
+                @memmove(candidate_bufs[idx][0..target.len], target);
+                path = candidate_bufs[idx][0..target.len];
                 continue;
             }
             return objects.parseOid(std.mem.trim(u8, data, "\r\n"));
         }
-        const ref_list = try self.refs();
-        defer self.freeRefs(ref_list);
-        for (ref_list) |ref| if (std.mem.eql(u8, ref.name, path)) return ref.oid;
+        candidates[idx] = path;
+        any_candidate = true;
+    }
+    if (any_candidate) {
+        const packed_bytes = self.read("packed-refs") catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        if (packed_bytes) |data| {
+            defer self.allocator.free(data);
+            var best_rank: usize = prefixes.len;
+            var best_oid: ?objects.Oid = null;
+            var lines = std.mem.splitScalar(u8, data, '\n');
+            while (lines.next()) |line| {
+                if (line.len == 0 or line[0] == '#' or line[0] == '^') continue;
+                if (line.len < 42 or line[40] != ' ') return error.InvalidRef;
+                const ref_name = line[41..];
+                if (!validPath(ref_name)) return error.InvalidRef;
+                for (candidates, 0..) |maybe_path, rank| {
+                    if (rank >= best_rank) break;
+                    const candidate = maybe_path orelse continue;
+                    if (std.mem.eql(u8, ref_name, candidate)) {
+                        best_oid = try objects.parseOid(line[0..40]);
+                        best_rank = rank;
+                        break;
+                    }
+                }
+                if (best_rank == 0) break;
+            }
+            if (best_oid) |oid| return oid;
+        }
     }
     if (name.len >= 4 and name.len < 40) {
         var hexadecimal = true;
@@ -129,16 +180,38 @@ pub fn resolve(self: Repo, input: []const u8) !objects.Oid {
             break;
         };
         if (hexadecimal) {
-            const oids = try self.allOids();
-            defer self.allocator.free(oids);
             var found: ?objects.Oid = null;
-            for (oids) |oid| {
-                const hex = objects.formatOid(oid);
-                if (std.ascii.eqlIgnoreCase(hex[0..name.len], name)) {
-                    if (found != null) return error.AmbiguousObject;
-                    found = oid;
+            var dir_buf: [16]u8 = undefined;
+            const hex_dir_path = try std.mem.print(&dir_buf, "objects/{c}{c}", .{
+                std.ascii.toLower(name[0]),
+                std.ascii.toLower(name[1]),
+            });
+            const maybe_dir = self.common.openDir(self.io, hex_dir_path, .{ .iterate = true }) catch |err| switch (err) {
+                error.FileNotFound => null,
+                else => return err,
+            };
+            if (maybe_dir) |hex_dir| {
+                defer hex_dir.close(self.io);
+                var iterator = hex_dir.iterate();
+                var visits: usize = 0;
+                while (try iterator.next(self.io)) |entry| {
+                    visits += 1;
+                    if (visits > pack.max_pack_objects) return error.TooManyObjects;
+                    if (entry.kind != .file or entry.name.len != 38) continue;
+                    if (!std.ascii.eqlIgnoreCase(entry.name[0 .. name.len - 2], name[2..])) continue;
+                    var hex: [40]u8 = undefined;
+                    hex[0] = std.ascii.toLower(name[0]);
+                    hex[1] = std.ascii.toLower(name[1]);
+                    @memcpy(hex[2..], entry.name);
+                    const oid = objects.parseOid(&hex) catch continue;
+                    if (found) |existing| {
+                        if (!std.mem.eql(u8, &existing, &oid)) return error.AmbiguousObject;
+                    } else {
+                        found = oid;
+                    }
                 }
             }
+            try self.packs.findPrefix(self.allocator, self.io, self.common, name, &found);
             if (found) |oid| return oid;
         }
     }
@@ -157,18 +230,27 @@ pub fn refs(self: Repo) ![]Ref {
         for (list.items) |ref| self.allocator.free(ref.name);
         list.deinit(self.allocator);
     }
+    var by_name: std.StringHashMapUnmanaged(usize) = .empty;
+    defer by_name.deinit(self.allocator);
     if (self.read("packed-refs")) |data| {
         defer self.allocator.free(data);
         var lines = std.mem.splitScalar(u8, data, '\n');
         while (lines.next()) |line| {
             if (line.len == 0 or line[0] == '#' or line[0] == '^') continue;
             if (line.len < 42 or line[40] != ' ') return error.InvalidRef;
-            if (!validPath(line[41..])) return error.InvalidRef;
-            if (list.items.len >= max_refs) return error.TooManyRefs;
+            const ref_name = line[41..];
+            if (!validPath(ref_name)) return error.InvalidRef;
             const oid = try objects.parseOid(line[0..40]);
-            const name = try self.allocator.dupe(u8, line[41..]);
-            errdefer self.allocator.free(name);
-            try list.append(self.allocator, .{ .name = name, .oid = oid });
+            if (by_name.get(ref_name)) |idx| {
+                list.items[idx].oid = oid;
+            } else {
+                if (list.items.len >= max_refs) return error.TooManyRefs;
+                try list.ensureUnusedCapacity(self.allocator, 1);
+                try by_name.ensureUnusedCapacity(self.allocator, 1);
+                const name = try self.allocator.dupe(u8, ref_name);
+                list.appendAssumeCapacity(.{ .name = name, .oid = oid });
+                by_name.putAssumeCapacity(name, list.items.len - 1);
+            }
         }
     } else |err| switch (err) {
         error.FileNotFound => {},
@@ -182,30 +264,41 @@ pub fn refs(self: Repo) ![]Ref {
     var walker = try refs_dir.walk(self.allocator);
     defer finishWalk(&walker, self.io);
     var visits: usize = 0;
+    var path_buf: [4096]u8 = undefined;
     while (try walker.next(self.io)) |entry| {
         visits += 1;
         if (visits > max_refs) return error.TooManyRefs;
         if (entry.kind != .file) continue;
-        const path = try self.allocator.print("refs/{s}", .{entry.path});
-        errdefer self.allocator.free(path);
+        const path = try std.mem.print(&path_buf, "refs/{s}", .{entry.path});
         const bytes = try self.read(path);
         defer self.allocator.free(bytes);
-        if (std.mem.startsWith(u8, bytes, "ref: ")) {
-            self.allocator.free(path);
-            continue;
-        }
+        if (std.mem.startsWith(u8, bytes, "ref: ")) continue;
         const oid = try objects.parseOid(std.mem.trim(u8, bytes, "\r\n"));
-        var replaced = false;
-        for (list.items) |*ref| {
-            if (std.mem.eql(u8, ref.name, path)) {
-                ref.oid = oid;
-                replaced = true;
-                break;
-            }
+        if (by_name.get(path)) |idx| {
+            list.items[idx].oid = oid;
+        } else {
+            if (list.items.len >= max_refs) return error.TooManyRefs;
+            try list.ensureUnusedCapacity(self.allocator, 1);
+            try by_name.ensureUnusedCapacity(self.allocator, 1);
+            const owned = try self.allocator.dupe(u8, path);
+            list.appendAssumeCapacity(.{ .name = owned, .oid = oid });
+            by_name.putAssumeCapacity(owned, list.items.len - 1);
         }
-        if (replaced) self.allocator.free(path) else try list.append(self.allocator, .{ .name = path, .oid = oid });
     }
     return list.toOwnedSlice(self.allocator);
+}
+
+pub fn hasObject(self: Repo, oid: objects.Oid) !bool {
+    const hex = objects.formatOid(oid);
+    var path_buf: [64]u8 = undefined;
+    const path = try std.mem.print(&path_buf, "objects/{s}/{s}", .{ hex[0..2], hex[2..] });
+    if (self.common.statFile(self.io, path, .{})) |_| {
+        return true;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+    return self.packs.has(self.allocator, self.io, self.common, oid);
 }
 
 /// Caller frees object.data.
@@ -213,9 +306,9 @@ pub fn object(self: Repo, oid: objects.Oid) !Object {
     const hex = objects.formatOid(oid);
     var path_buf: [64]u8 = undefined;
     const path = try std.mem.print(&path_buf, "objects/{s}/{s}", .{ hex[0..2], hex[2..] });
-    const compressed = self.read(path) catch |err| switch (err) {
+    const file = self.common.openFile(self.io, path, .{}) catch |err| switch (err) {
         error.FileNotFound => {
-            const packed_object = try pack.find(self.allocator, self.io, self.common, oid) orelse return error.UnknownObject;
+            const packed_object = try self.packs.find(self.allocator, self.io, self.common, oid) orelse return error.UnknownObject;
             errdefer self.allocator.free(packed_object.data);
             const actual = try objects.hash(packed_object.kind, packed_object.data);
             if (!std.mem.eql(u8, &actual, &oid)) return error.InvalidObject;
@@ -223,20 +316,27 @@ pub fn object(self: Repo, oid: objects.Oid) !Object {
         },
         else => return err,
     };
-    defer self.allocator.free(compressed);
-    var reader = std.Io.Reader.fixed(compressed);
-    var inflater = std.compress.flate.Decompress.init(&reader, .zlib, &.{});
+    defer file.close(self.io);
+    var read_buf: [4096]u8 = undefined;
+    var file_reader = file.reader(self.io, &read_buf);
+    var inflater = std.compress.flate.Decompress.init(&file_reader.interface, .zlib, &.{});
     const bytes = try inflater.reader.allocRemaining(self.allocator, .limited(objects.max_object_bytes + 64));
-    defer self.allocator.free(bytes);
+    errdefer self.allocator.free(bytes);
     const zero = std.mem.findScalar(u8, bytes, 0) orelse return error.InvalidObject;
     const space = std.mem.findScalar(u8, bytes[0..zero], ' ') orelse return error.InvalidObject;
     const size = try std.fmt.parseInt(usize, bytes[space + 1 .. zero], 10);
     const data = bytes[zero + 1 ..];
-    if (size != data.len) return error.InvalidObject;
+    if (size != data.len or size > objects.max_object_bytes) return error.InvalidObject;
     const kind = std.meta.stringToEnum(objects.Kind, bytes[0..space]) orelse return error.InvalidObject;
     const actual = try objects.hash(kind, data);
     if (!std.mem.eql(u8, &actual, &oid)) return error.InvalidObject;
-    return .{ .kind = kind, .data = try self.allocator.dupe(u8, data) };
+    @memmove(bytes[0..size], data);
+    if (self.allocator.resize(bytes, size)) {
+        return .{ .kind = kind, .data = bytes[0..size] };
+    }
+    const copy = try self.allocator.dupe(u8, bytes[0..size]);
+    self.allocator.free(bytes);
+    return .{ .kind = kind, .data = copy };
 }
 
 test "repository paths reject traversal and ambiguous components" {
@@ -244,37 +344,85 @@ test "repository paths reject traversal and ambiguous components" {
     try std.testing.expect(validPath("refs/heads/main"));
 }
 
+fn updateAdler32(adler_a: *u32, adler_b: *u32, bytes: []const u8) void {
+    var a = adler_a.*;
+    var b = adler_b.*;
+    var offset: usize = 0;
+    while (offset < bytes.len) {
+        const chunk_len = @min(bytes.len - offset, 5552);
+        for (bytes[offset..][0..chunk_len]) |byte| {
+            a += byte;
+            b += a;
+        }
+        a %= 65521;
+        b %= 65521;
+        offset += chunk_len;
+    }
+    adler_a.* = a;
+    adler_b.* = b;
+}
+
 pub fn storeObject(self: Repo, kind: objects.Kind, data: []const u8) !objects.Oid {
     const oid = try objects.hash(kind, data);
     const hex = objects.formatOid(oid);
     var path_buffer: [64]u8 = undefined;
     const path = try std.mem.print(&path_buffer, "objects/{s}/{s}", .{ hex[0..2], hex[2..] });
-    const raw_header = try self.allocator.print("{s} {d}\x00", .{ @tagName(kind), data.len });
-    defer self.allocator.free(raw_header);
-    const raw = try std.mem.concat(self.allocator, u8, &.{ raw_header, data });
-    defer self.allocator.free(raw);
-    var output: std.Io.Writer.Allocating = .init(self.allocator);
-    defer output.deinit();
-    try output.writer.writeAll(&.{ 0x78, 0x01 });
-    var offset: usize = 0;
+    if (self.common.statFile(self.io, path, .{})) |_| {
+        return oid;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+    var header_buf: [64]u8 = undefined;
+    const header = try std.mem.print(&header_buf, "{s} {d}\x00", .{ @tagName(kind), data.len });
+    const parent = try self.gitParent(path);
+    defer parent.dir.close(self.io);
+    var lock_buf: [64]u8 = undefined;
+    const lock = try std.mem.print(&lock_buf, "{s}.lock", .{parent.name});
+    const file = try parent.dir.createFile(self.io, lock, .{ .exclusive = true });
+    var renamed = false;
+    defer {
+        file.close(self.io);
+        if (!renamed) parent.dir.deleteFile(self.io, lock) catch |err| std.log.err("remove lock: {s}", .{@errorName(err)});
+    }
+    var write_buf: [8192]u8 = undefined;
+    var file_writer = file.writer(self.io, &write_buf);
+    try file_writer.interface.writeAll(&.{ 0x78, 0x01 });
     var adler_a: u32 = 1;
     var adler_b: u32 = 0;
-    while (offset < raw.len) {
-        const length = @min(raw.len - offset, 65535);
-        const block_length = std.math.cast(u16, length) orelse return error.Overflow;
-        try output.writer.writeByte(if (length == raw.len - offset) 1 else 0);
-        try output.writer.writeInt(u16, block_length, .little);
-        try output.writer.writeInt(u16, ~block_length, .little);
-        const block = raw[offset..][0..length];
-        try output.writer.writeAll(block);
-        for (block) |byte| {
-            adler_a = (adler_a + byte) % 65521;
-            adler_b = (adler_b + adler_a) % 65521;
+    var data_offset: usize = 0;
+    {
+        const first_data = @min(data.len, 65535 - header.len);
+        const block_len = header.len + first_data;
+        const block_u16 = std.math.cast(u16, block_len) orelse return error.Overflow;
+        try file_writer.interface.writeByte(if (first_data == data.len) 1 else 0);
+        try file_writer.interface.writeInt(u16, block_u16, .little);
+        try file_writer.interface.writeInt(u16, ~block_u16, .little);
+        try file_writer.interface.writeAll(header);
+        updateAdler32(&adler_a, &adler_b, header);
+        if (first_data > 0) {
+            const slice = data[0..first_data];
+            try file_writer.interface.writeAll(slice);
+            updateAdler32(&adler_a, &adler_b, slice);
+            data_offset = first_data;
         }
-        offset += length;
     }
-    try output.writer.writeInt(u32, (adler_b << 16) | adler_a, .big);
-    try self.write(path, output.written());
+    while (data_offset < data.len) {
+        const length = @min(data.len - data_offset, 65535);
+        const block_u16 = std.math.cast(u16, length) orelse return error.Overflow;
+        try file_writer.interface.writeByte(if (length == data.len - data_offset) 1 else 0);
+        try file_writer.interface.writeInt(u16, block_u16, .little);
+        try file_writer.interface.writeInt(u16, ~block_u16, .little);
+        const slice = data[data_offset..][0..length];
+        try file_writer.interface.writeAll(slice);
+        updateAdler32(&adler_a, &adler_b, slice);
+        data_offset += length;
+    }
+    try file_writer.interface.writeInt(u32, (adler_b << 16) | adler_a, .big);
+    try file_writer.interface.flush();
+    try file.sync(self.io);
+    try parent.dir.rename(lock, parent.dir, parent.name, self.io);
+    renamed = true;
     return oid;
 }
 
@@ -300,14 +448,19 @@ pub fn deleteRef(self: Repo, path: []const u8) !void {
         var output: std.Io.Writer.Allocating = .init(self.allocator);
         defer output.deinit();
         var skip_peeled = false;
+        var removed = false;
         var lines = std.mem.splitScalar(u8, data, '\n');
         while (lines.next()) |line| {
             if (line.len == 0) continue;
             if (line[0] == '^' and skip_peeled) continue;
             skip_peeled = line.len > 41 and std.mem.eql(u8, line[41..], path);
-            if (!skip_peeled) try output.writer.print("{s}\n", .{line});
+            if (skip_peeled) {
+                removed = true;
+            } else {
+                try output.writer.print("{s}\n", .{line});
+            }
         }
-        try self.write("packed-refs", output.written());
+        if (removed) try self.write("packed-refs", output.written());
     }
     self.common.deleteFile(self.io, path) catch |err| switch (err) {
         error.FileNotFound => {},
@@ -328,25 +481,19 @@ pub fn allOids(self: Repo) ![]objects.Oid {
         visits += 1;
         if (visits > pack.max_pack_objects + 1024) return error.TooManyObjects;
         if (entry.kind != .file) continue;
+        if (std.mem.startsWith(u8, entry.path, "pack/")) continue;
         if (entry.path.len == 41 and entry.path[2] == '/') {
             var hex: [40]u8 = undefined;
             @memcpy(hex[0..2], entry.path[0..2]);
             @memcpy(hex[2..], entry.path[3..]);
             const oid = objects.parseOid(&hex) catch continue;
-            if (seen.count() >= pack.max_pack_objects) return error.TooManyObjects;
-            try seen.put(self.allocator, oid, {});
-        } else if (std.mem.startsWith(u8, entry.path, "pack/") and std.mem.endsWith(u8, entry.path, ".idx")) {
-            const bytes = try dir.readFileAlloc(self.io, entry.path, self.allocator, .limited(max_file_bytes));
-            defer self.allocator.free(bytes);
-            _ = try pack.indexOffset(bytes, @splat(0));
-            const count = std.mem.readInt(u32, bytes[1028..1032], .big);
-            for (0..count) |i| {
+            if (!seen.contains(oid)) {
                 if (seen.count() >= pack.max_pack_objects) return error.TooManyObjects;
-                const start = 1032 + i * 20;
-                try seen.put(self.allocator, bytes[start..][0..20].*, {});
+                try seen.put(self.allocator, oid, {});
             }
         }
     }
+    try self.packs.collectOids(self.allocator, self.io, self.common, &seen);
     const result = try self.allocator.alloc(objects.Oid, seen.count());
     var iterator = seen.keyIterator();
     var i: usize = 0;

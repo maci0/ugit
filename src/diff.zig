@@ -1,0 +1,1720 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Pathspec filtering, iterative Myers line diff, commit show, and line blame.
+const std = @import("std");
+const Repo = @import("Repo.zig");
+const graph = @import("graph.zig");
+const objects = @import("objects.zig");
+const worktree = @import("worktree.zig");
+
+pub const max_pathspecs: usize = 256;
+pub const max_diff_lines: usize = 200_000;
+pub const max_edit_distance: usize = 1024;
+const max_match_steps: usize = 1_000_000;
+const max_match_states: usize = 256;
+const max_path_len: usize = 4096;
+const max_stat_graph_width: usize = 50;
+const zero_oid: objects.Oid = @splat(0);
+
+pub const Pathspec = struct {
+    pattern: []const u8,
+    exclude: bool,
+    icase: bool,
+    has_glob: bool,
+};
+
+pub const Pathspecs = struct {
+    items: [max_pathspecs]Pathspec = undefined,
+    len: usize = 0,
+    has_positive: bool = false,
+
+    /// Parses Git pathspec arguments without heap allocation; returned slices borrow `args`.
+    pub fn parse(args: []const []const u8) !Pathspecs {
+        if (args.len > max_pathspecs) return error.TooManyPathspecs;
+        var result: Pathspecs = .{};
+        for (args) |raw| {
+            const spec = try parseOnePathspec(raw);
+            result.items[result.len] = spec;
+            result.len += 1;
+            if (!spec.exclude) result.has_positive = true;
+        }
+        return result;
+    }
+
+    pub fn matches(self: *const Pathspecs, path: []const u8) !bool {
+        if (path.len > max_path_len) return error.PathTooLong;
+        for (self.items[0..self.len]) |spec| {
+            if (!spec.exclude) continue;
+            if (try matchPathspec(spec, path)) return false;
+        }
+        if (!self.has_positive) return true;
+        for (self.items[0..self.len]) |spec| {
+            if (spec.exclude) continue;
+            if (try matchPathspec(spec, path)) return true;
+        }
+        return false;
+    }
+};
+
+fn parseOnePathspec(raw: []const u8) !Pathspec {
+    if (raw.len > max_path_len) return error.PathTooLong;
+    var exclude = false;
+    var icase = false;
+    var rest = raw;
+
+    if (std.mem.startsWith(u8, rest, ":(")) {
+        const close = std.mem.findScalarPos(u8, rest, 2, ')') orelse return error.InvalidPathspec;
+        const magic_list = rest[2..close];
+        if (magic_list.len > 0) {
+            var parts = std.mem.splitScalar(u8, magic_list, ',');
+            while (parts.next()) |kw| {
+                if (std.mem.eql(u8, kw, "exclude")) {
+                    exclude = true;
+                } else if (std.mem.eql(u8, kw, "icase")) {
+                    icase = true;
+                } else if (std.mem.eql(u8, kw, "top")) {
+                    // Already evaluated relative to repository root.
+                } else {
+                    return error.InvalidPathspec;
+                }
+            }
+        }
+        rest = rest[close + 1 ..];
+    } else if (std.mem.startsWith(u8, rest, ":!") or std.mem.startsWith(u8, rest, ":^")) {
+        exclude = true;
+        rest = rest[2..];
+    }
+
+    // Normalize leading "./" and trailing "/".
+    var strip_steps: usize = 0;
+    while (std.mem.startsWith(u8, rest, "./")) : (strip_steps += 1) {
+        if (strip_steps >= max_path_len) return error.InvalidPathspec;
+        rest = rest[2..];
+    }
+    while (rest.len > 0 and rest[rest.len - 1] == '/') {
+        rest = rest[0 .. rest.len - 1];
+    }
+    if (std.mem.eql(u8, rest, ".")) {
+        rest = "";
+    }
+
+    var has_glob = false;
+    for (rest) |c| {
+        if (c == '*' or c == '?' or c == '[') {
+            has_glob = true;
+            break;
+        }
+    }
+
+    return .{
+        .pattern = rest,
+        .exclude = exclude,
+        .icase = icase,
+        .has_glob = has_glob,
+    };
+}
+
+fn charEqual(a: u8, b: u8, icase: bool) bool {
+    if (icase) return std.ascii.toLower(a) == std.ascii.toLower(b);
+    return a == b;
+}
+
+fn sliceEqual(a: []const u8, b: []const u8, icase: bool) bool {
+    if (a.len != b.len) return false;
+    if (!icase) return std.mem.eql(u8, a, b);
+    for (a, b) |ca, cb| {
+        if (std.ascii.toLower(ca) != std.ascii.toLower(cb)) return false;
+    }
+    return true;
+}
+
+fn matchPathspec(spec: Pathspec, path: []const u8) !bool {
+    const pattern = spec.pattern;
+    if (pattern.len == 0) return true;
+    if (!spec.has_glob) {
+        if (path.len < pattern.len) return false;
+        if (!sliceEqual(path[0..pattern.len], pattern, spec.icase)) return false;
+        return path.len == pattern.len or path[pattern.len] == '/';
+    }
+    return matchGlob(pattern, path, spec.icase);
+}
+
+fn matchCharClass(pattern: []const u8, start: usize, ch: u8, icase: bool) ?struct { matched: bool, next_p: usize } {
+    var p = start + 1;
+    if (p >= pattern.len) return null;
+    var negated = false;
+    if (pattern[p] == '!' or pattern[p] == '^') {
+        negated = true;
+        p += 1;
+    }
+    var matched = false;
+    const first = p;
+    while (p < pattern.len) {
+        if (pattern[p] == ']' and p > first) {
+            return .{ .matched = if (negated) !matched else matched, .next_p = p + 1 };
+        }
+        const lo = pattern[p];
+        if (p + 2 < pattern.len and pattern[p + 1] == '-' and pattern[p + 2] != ']') {
+            const hi = pattern[p + 2];
+            const c_cmp = if (icase) std.ascii.toLower(ch) else ch;
+            const lo_cmp = if (icase) std.ascii.toLower(lo) else lo;
+            const hi_cmp = if (icase) std.ascii.toLower(hi) else hi;
+            if (c_cmp >= lo_cmp and c_cmp <= hi_cmp) matched = true;
+            p += 3;
+        } else {
+            if (charEqual(lo, ch, icase)) matched = true;
+            p += 1;
+        }
+    }
+    return null;
+}
+
+/// Iterative bounded Git-pathspec glob matcher (`*` crosses `/`, `**/` matches 0+ dirs,
+/// and a matched directory prefix matches descendants).
+fn matchGlob(pattern: []const u8, path: []const u8, icase: bool) !bool {
+    const State = struct { p: usize, s: usize };
+    var states: [max_match_states]State = undefined;
+    var count: usize = 1;
+    states[0] = .{ .p = 0, .s = 0 };
+
+    for (0..max_match_steps) |_| {
+        if (count == 0) return false;
+        count -= 1;
+        var p = states[count].p;
+        var s = states[count].s;
+
+        while (p < pattern.len) {
+            const c = pattern[p];
+            if (c == '*') {
+                const star_start = p;
+                while (p < pattern.len and pattern[p] == '*') p += 1;
+                const is_double = (p - star_start) >= 2;
+                // Consume one more char from `path` on backtrack.
+                if (s < path.len) {
+                    if (count >= states.len) return error.PathspecTooComplex;
+                    states[count] = .{ .p = star_start, .s = s + 1 };
+                    count += 1;
+                }
+                // `**/` can match zero leading directories.
+                if (is_double and p < pattern.len and pattern[p] == '/') {
+                    if (count >= states.len) return error.PathspecTooComplex;
+                    states[count] = .{ .p = p + 1, .s = s };
+                    count += 1;
+                }
+                continue;
+            }
+            if (s >= path.len) break;
+            if (c == '?') {
+                p += 1;
+                s += 1;
+            } else if (c == '[') {
+                const cls = matchCharClass(pattern, p, path[s], icase) orelse {
+                    if (!charEqual(c, path[s], icase)) break;
+                    p += 1;
+                    s += 1;
+                    continue;
+                };
+                if (!cls.matched) break;
+                p = cls.next_p;
+                s += 1;
+            } else {
+                if (!charEqual(c, path[s], icase)) break;
+                p += 1;
+                s += 1;
+            }
+        }
+        if (p == pattern.len and (s == path.len or (s < path.len and path[s] == '/'))) {
+            return true;
+        }
+    }
+    return error.PathspecTooComplex;
+}
+
+fn needsQuoting(path: []const u8) bool {
+    for (path) |byte| {
+        if (byte < 0x20 or byte >= 0x7f or byte == '\\' or byte == '"') return true;
+    }
+    return false;
+}
+
+fn writeQuotedBytes(writer: *std.Io.Writer, path: []const u8) !void {
+    for (path) |byte| {
+        switch (byte) {
+            '\\' => try writer.writeAll("\\\\"),
+            '"' => try writer.writeAll("\\\""),
+            0x07 => try writer.writeAll("\\a"),
+            0x08 => try writer.writeAll("\\b"),
+            0x09 => try writer.writeAll("\\t"),
+            0x0a => try writer.writeAll("\\n"),
+            0x0b => try writer.writeAll("\\v"),
+            0x0c => try writer.writeAll("\\f"),
+            0x0d => try writer.writeAll("\\r"),
+            else => {
+                if (byte < 0x20 or byte >= 0x7f) {
+                    try writer.print("\\{o:0>3}", .{byte});
+                } else {
+                    try writer.writeByte(byte);
+                }
+            },
+        }
+    }
+}
+
+fn writePrefixedPath(writer: *std.Io.Writer, prefix: []const u8, path: []const u8, quote_path: bool) !void {
+    if (!quote_path or !needsQuoting(path)) {
+        try writer.writeAll(prefix);
+        try writer.writeAll(path);
+        return;
+    }
+    try writer.writeByte('"');
+    try writer.writeAll(prefix);
+    try writeQuotedBytes(writer, path);
+    try writer.writeByte('"');
+}
+
+pub fn writePath(writer: *std.Io.Writer, path: []const u8, quote_path: bool) !void {
+    if (!quote_path or !needsQuoting(path)) {
+        try writer.writeAll(path);
+        return;
+    }
+    try writer.writeByte('"');
+    try writeQuotedBytes(writer, path);
+    try writer.writeByte('"');
+}
+
+pub fn isBinary(data: []const u8) bool {
+    const check_len = @min(data.len, 8000);
+    return std.mem.findScalar(u8, data[0..check_len], 0) != null;
+}
+
+pub const EditOp = enum(u2) {
+    equal,
+    delete,
+    insert,
+};
+
+pub const LineDiff = struct {
+    ops: []EditOp,
+    insertions: usize,
+    deletions: usize,
+
+    pub fn deinit(self: *LineDiff, allocator: std.mem.Allocator) void {
+        allocator.free(self.ops);
+        self.ops = &.{};
+    }
+};
+
+/// Splits `data` into line slices preserving trailing `\n`. Caller frees returned slice with `allocator`.
+pub fn splitLines(allocator: std.mem.Allocator, data: []const u8) ![]const []const u8 {
+    var lines: std.ArrayList([]const u8) = .empty;
+    errdefer lines.deinit(allocator);
+    var pos: usize = 0;
+    while (pos < data.len) {
+        if (lines.items.len >= max_diff_lines) return error.DiffTooLarge;
+        const nl = std.mem.findScalarPos(u8, data, pos, '\n');
+        const end = if (nl) |idx| idx + 1 else data.len;
+        try lines.append(allocator, data[pos..end]);
+        pos = end;
+    }
+    return lines.toOwnedSlice(allocator);
+}
+
+/// Computes an iterative, bounded Myers O(ND) edit script between `old_lines` and `new_lines`.
+/// Falls back to delete-all + insert-all on the differing core if edit distance exceeds `max_edit_distance`.
+/// Caller releases the result via `LineDiff.deinit`.
+pub fn diffLines(
+    allocator: std.mem.Allocator,
+    old_lines: []const []const u8,
+    new_lines: []const []const u8,
+) !LineDiff {
+    if (old_lines.len > max_diff_lines or new_lines.len > max_diff_lines) return error.DiffTooLarge;
+
+    var prefix: usize = 0;
+    const min_len = @min(old_lines.len, new_lines.len);
+    while (prefix < min_len and std.mem.eql(u8, old_lines[prefix], new_lines[prefix])) {
+        prefix += 1;
+    }
+
+    var suffix: usize = 0;
+    const max_suffix = min_len - prefix;
+    while (suffix < max_suffix and
+        std.mem.eql(u8, old_lines[old_lines.len - 1 - suffix], new_lines[new_lines.len - 1 - suffix]))
+    {
+        suffix += 1;
+    }
+
+    const a = old_lines[prefix .. old_lines.len - suffix];
+    const b = new_lines[prefix .. new_lines.len - suffix];
+
+    if (a.len == 0 or b.len == 0) {
+        const total = try std.math.add(usize, try std.math.add(usize, prefix, suffix), try std.math.add(usize, a.len, b.len));
+        const ops = try allocator.alloc(EditOp, total);
+        @memset(ops[0..prefix], .equal);
+        var pos = prefix;
+        if (a.len > 0) {
+            @memset(ops[pos..][0..a.len], .delete);
+            pos += a.len;
+        }
+        if (b.len > 0) {
+            @memset(ops[pos..][0..b.len], .insert);
+            pos += b.len;
+        }
+        @memset(ops[pos..][0..suffix], .equal);
+        return .{ .ops = ops, .insertions = b.len, .deletions = a.len };
+    }
+
+    const n = a.len;
+    const m = b.len;
+    const sum_nm = try std.math.add(usize, n, m);
+    const max_d = @min(max_edit_distance, sum_nm);
+
+    // Triangular trace array: depth `d` stores `d + 1` values at offset `d * (d + 1) / 2`.
+    var trace: std.ArrayList(u32) = .empty;
+    defer trace.deinit(allocator);
+
+    var found_d: ?usize = null;
+    for (0..max_d + 1) |d| {
+        const cur_base = trace.items.len;
+        try trace.resize(allocator, try std.math.add(usize, cur_base, d + 1));
+        if (d == 0) {
+            var x: usize = 0;
+            while (x < n and x < m and std.mem.eql(u8, a[x], b[x])) x += 1;
+            trace.items[0] = std.math.cast(u32, x) orelse return error.DiffTooLarge;
+            if (x >= n and x >= m) {
+                found_d = 0;
+                break;
+            }
+            continue;
+        }
+
+        const prev_base = cur_base - d;
+        for (0..d + 1) |s| {
+            var x: usize = if (s == 0 or (s < d and trace.items[prev_base + s - 1] < trace.items[prev_base + s]))
+                trace.items[prev_base + s]
+            else
+                @as(usize, trace.items[prev_base + s - 1]) + 1;
+            // k = 2 * s - d, y = x - k = x + d - 2 * s
+            const x_plus_d = try std.math.add(usize, x, d);
+            const two_s = s * 2;
+            if (x_plus_d < two_s) {
+                trace.items[cur_base + s] = std.math.cast(u32, x) orelse return error.DiffTooLarge;
+                continue;
+            }
+            var y = x_plus_d - two_s;
+            while (x < n and y < m and std.mem.eql(u8, a[x], b[y])) {
+                x += 1;
+                y += 1;
+            }
+            trace.items[cur_base + s] = std.math.cast(u32, x) orelse return error.DiffTooLarge;
+            if (x >= n and y >= m) {
+                found_d = d;
+                break;
+            }
+        }
+        if (found_d != null) break;
+    }
+
+    if (found_d) |final_d| {
+        var rev_core: std.ArrayList(EditOp) = .empty;
+        defer rev_core.deinit(allocator);
+        try rev_core.ensureTotalCapacity(allocator, sum_nm);
+
+        var x = n;
+        var y = m;
+        var insertions: usize = 0;
+        var deletions: usize = 0;
+
+        var d = final_d;
+        while (d > 0) : (d -= 1) {
+            const x_i = std.math.cast(i64, x) orelse return error.DiffTooLarge;
+            const y_i = std.math.cast(i64, y) orelse return error.DiffTooLarge;
+            const d_i = std.math.cast(i64, d) orelse return error.DiffTooLarge;
+            const k_i = x_i - y_i;
+            const s_i = try std.math.divExact(i64, k_i + d_i, 2);
+            const s = std.math.cast(usize, s_i) orelse return error.DiffTooLarge;
+
+            const prev_base = (d - 1) * d / 2;
+            const from_insert = (s == 0 or (s < d and trace.items[prev_base + s - 1] < trace.items[prev_base + s]));
+            const prev_x: usize = if (from_insert) trace.items[prev_base + s] else trace.items[prev_base + s - 1];
+            const prev_k_i = if (from_insert) k_i + 1 else k_i - 1;
+            const prev_y = std.math.cast(usize, @as(i64, @intCast(prev_x)) - prev_k_i) orelse return error.DiffTooLarge;
+
+            const mid_x = if (from_insert) prev_x else prev_x + 1;
+            const mid_y = if (from_insert) prev_y + 1 else prev_y;
+
+            while (x > mid_x and y > mid_y) {
+                try rev_core.append(allocator, .equal);
+                x -= 1;
+                y -= 1;
+            }
+            if (from_insert) {
+                try rev_core.append(allocator, .insert);
+                insertions += 1;
+                y -= 1;
+            } else {
+                try rev_core.append(allocator, .delete);
+                deletions += 1;
+                x -= 1;
+            }
+        }
+        while (x > 0 and y > 0) {
+            try rev_core.append(allocator, .equal);
+            x -= 1;
+            y -= 1;
+        }
+
+        std.mem.reverse(EditOp, rev_core.items);
+
+        const total = try std.math.add(usize, try std.math.add(usize, prefix, suffix), rev_core.items.len);
+        const ops = try allocator.alloc(EditOp, total);
+        @memset(ops[0..prefix], .equal);
+        @memcpy(ops[prefix..][0..rev_core.items.len], rev_core.items);
+        @memset(ops[prefix + rev_core.items.len ..][0..suffix], .equal);
+        return .{ .ops = ops, .insertions = insertions, .deletions = deletions };
+    }
+
+    // Fallback when edit distance exceeds `max_edit_distance`: delete all `a`, insert all `b`.
+    const total = try std.math.add(usize, try std.math.add(usize, prefix, suffix), sum_nm);
+    const ops = try allocator.alloc(EditOp, total);
+    @memset(ops[0..prefix], .equal);
+    @memset(ops[prefix..][0..n], .delete);
+    @memset(ops[prefix + n ..][0..m], .insert);
+    @memset(ops[prefix + n + m ..][0..suffix], .equal);
+    return .{ .ops = ops, .insertions = m, .deletions = n };
+}
+
+fn writeHunkRange(writer: *std.Io.Writer, sign: u8, start_line: usize, count: usize) !void {
+    const reported_start = if (count == 0) start_line -| 1 else start_line;
+    if (count == 1) {
+        try writer.print("{c}{d}", .{ sign, reported_start });
+    } else {
+        try writer.print("{c}{d},{d}", .{ sign, reported_start, count });
+    }
+}
+
+fn writeDiffLine(writer: *std.Io.Writer, prefix: u8, line: []const u8) !void {
+    try writer.writeByte(prefix);
+    try writer.writeAll(line);
+    if (line.len == 0 or line[line.len - 1] != '\n') {
+        try writer.writeAll("\n\\ No newline at end of file\n");
+    }
+}
+
+fn findHunkContext(old_lines: []const []const u8, start_idx: usize) ?[]const u8 {
+    var i = start_idx;
+    while (i > 0) {
+        i -= 1;
+        const raw = old_lines[i];
+        const line = std.mem.trimEnd(u8, raw, "\r\n");
+        if (line.len == 0) continue;
+        const c = line[0];
+        if (std.ascii.isAlphabetic(c) or c == '_' or c == '$') {
+            return line[0..@min(line.len, 80)];
+        }
+    }
+    return null;
+}
+
+/// Emits unified diff hunks (3 lines of context) for `ops` over `old_lines` and `new_lines`.
+pub fn writeUnifiedHunks(
+    writer: *std.Io.Writer,
+    old_lines: []const []const u8,
+    new_lines: []const []const u8,
+    ops: []const EditOp,
+) !void {
+    const context: usize = 3;
+    var op_idx: usize = 0;
+    var old_pos: usize = 0;
+    var new_pos: usize = 0;
+
+    while (op_idx < ops.len) {
+        // Advance to next change.
+        while (op_idx < ops.len and ops[op_idx] == .equal) {
+            op_idx += 1;
+            old_pos += 1;
+            new_pos += 1;
+        }
+        if (op_idx >= ops.len) break;
+
+        const lead = @min(context, op_idx);
+        const hunk_start = op_idx - lead;
+        const hunk_old_start_0 = old_pos - lead;
+        const hunk_new_start_0 = new_pos - lead;
+
+        // Extend hunk across changes separated by at most `2 * context` equal lines.
+        var scan = op_idx;
+        var scan_old = old_pos;
+        var scan_new = new_pos;
+        var hunk_end = op_idx;
+        var end_old = old_pos;
+        var end_new = new_pos;
+
+        while (scan < ops.len) {
+            if (ops[scan] != .equal) {
+                while (scan < ops.len and ops[scan] != .equal) {
+                    if (ops[scan] == .delete) scan_old += 1 else scan_new += 1;
+                    scan += 1;
+                }
+                hunk_end = scan;
+                end_old = scan_old;
+                end_new = scan_new;
+            } else {
+                const eq_start = scan;
+                while (scan < ops.len and ops[scan] == .equal) {
+                    scan += 1;
+                    scan_old += 1;
+                    scan_new += 1;
+                }
+                const eq_len = scan - eq_start;
+                if (scan < ops.len and eq_len <= context * 2) {
+                    continue;
+                }
+                const trail = @min(context, eq_len);
+                hunk_end = eq_start + trail;
+                end_old = end_old + trail;
+                end_new = end_new + trail;
+                break;
+            }
+        }
+
+        var old_count: usize = 0;
+        var new_count: usize = 0;
+        for (ops[hunk_start..hunk_end]) |op| {
+            switch (op) {
+                .equal => {
+                    old_count += 1;
+                    new_count += 1;
+                },
+                .delete => old_count += 1,
+                .insert => new_count += 1,
+            }
+        }
+
+        try writer.writeAll("@@ ");
+        try writeHunkRange(writer, '-', hunk_old_start_0 + 1, old_count);
+        try writer.writeByte(' ');
+        try writeHunkRange(writer, '+', hunk_new_start_0 + 1, new_count);
+        try writer.writeAll(" @@");
+        if (findHunkContext(old_lines, hunk_old_start_0)) |ctx_line| {
+            try writer.writeByte(' ');
+            try writer.writeAll(ctx_line);
+        }
+        try writer.writeByte('\n');
+
+        var oi = hunk_old_start_0;
+        var ni = hunk_new_start_0;
+        for (ops[hunk_start..hunk_end]) |op| {
+            switch (op) {
+                .equal => {
+                    try writeDiffLine(writer, ' ', old_lines[oi]);
+                    oi += 1;
+                    ni += 1;
+                },
+                .delete => {
+                    try writeDiffLine(writer, '-', old_lines[oi]);
+                    oi += 1;
+                },
+                .insert => {
+                    try writeDiffLine(writer, '+', new_lines[ni]);
+                    ni += 1;
+                },
+            }
+        }
+
+        op_idx = hunk_end;
+        old_pos = end_old;
+        new_pos = end_new;
+    }
+}
+
+pub const FileDiffInput = struct {
+    path: []const u8,
+    old_mode: ?u32,
+    new_mode: ?u32,
+    old_oid: objects.Oid,
+    new_oid: objects.Oid,
+    old_data: []const u8,
+    new_data: []const u8,
+};
+
+/// Emits a complete Git unified diff section for a single file.
+pub fn writeFileDiff(
+    allocator: std.mem.Allocator,
+    file: FileDiffInput,
+    quote_path: bool,
+    writer: *std.Io.Writer,
+) !void {
+    try writer.writeAll("diff --git ");
+    try writePrefixedPath(writer, "a/", file.path, quote_path);
+    try writer.writeByte(' ');
+    try writePrefixedPath(writer, "b/", file.path, quote_path);
+    try writer.writeByte('\n');
+
+    const old_hex = objects.formatOid(file.old_oid);
+    const new_hex = objects.formatOid(file.new_oid);
+    const content_changed = !std.mem.eql(u8, &file.old_oid, &file.new_oid);
+
+    if (file.old_mode == null) {
+        const mode = file.new_mode orelse 0o100644;
+        try writer.print("new file mode {o:0>6}\n", .{mode});
+        try writer.print("index {s}..{s}\n", .{ old_hex[0..7], new_hex[0..7] });
+    } else if (file.new_mode == null) {
+        const mode = file.old_mode orelse 0o100644;
+        try writer.print("deleted file mode {o:0>6}\n", .{mode});
+        try writer.print("index {s}..{s}\n", .{ old_hex[0..7], new_hex[0..7] });
+    } else {
+        const om = file.old_mode orelse 0o100644;
+        const nm = file.new_mode orelse 0o100644;
+        if (om != nm) {
+            try writer.print("old mode {o:0>6}\nnew mode {o:0>6}\n", .{ om, nm });
+            if (content_changed) {
+                try writer.print("index {s}..{s}\n", .{ old_hex[0..7], new_hex[0..7] });
+            }
+        } else {
+            try writer.print("index {s}..{s} {o:0>6}\n", .{ old_hex[0..7], new_hex[0..7], om });
+        }
+    }
+
+    if (!content_changed) return;
+    if (file.old_data.len == 0 and file.new_data.len == 0) return;
+
+    if (isBinary(file.old_data) or isBinary(file.new_data)) {
+        try writer.writeAll("Binary files ");
+        if (file.old_mode == null) {
+            try writer.writeAll("/dev/null");
+        } else {
+            try writePrefixedPath(writer, "a/", file.path, quote_path);
+        }
+        try writer.writeAll(" and ");
+        if (file.new_mode == null) {
+            try writer.writeAll("/dev/null");
+        } else {
+            try writePrefixedPath(writer, "b/", file.path, quote_path);
+        }
+        try writer.writeAll(" differ\n");
+        return;
+    }
+
+    try writer.writeAll("--- ");
+    if (file.old_mode == null) {
+        try writer.writeAll("/dev/null\n");
+    } else {
+        try writePrefixedPath(writer, "a/", file.path, quote_path);
+        try writer.writeByte('\n');
+    }
+    try writer.writeAll("+++ ");
+    if (file.new_mode == null) {
+        try writer.writeAll("/dev/null\n");
+    } else {
+        try writePrefixedPath(writer, "b/", file.path, quote_path);
+        try writer.writeByte('\n');
+    }
+
+    const old_lines = try splitLines(allocator, file.old_data);
+    defer allocator.free(old_lines);
+    const new_lines = try splitLines(allocator, file.new_data);
+    defer allocator.free(new_lines);
+
+    var line_diff = try diffLines(allocator, old_lines, new_lines);
+    defer line_diff.deinit(allocator);
+
+    try writeUnifiedHunks(writer, old_lines, new_lines, line_diff.ops);
+}
+
+/// Reads a worktree file or symlink target without following parent symlinks.
+/// Caller frees the returned bytes with `repo.allocator`.
+fn readWorktreeBytes(repo: Repo, dir_cache: *worktree.DirCache, path: []const u8, mode: u32) ![]u8 {
+    const p = try dir_cache.resolveParent(path);
+    if (mode == 0o120000) {
+        var link_buf: [max_path_len]u8 = undefined;
+        const n = try p.dir.readLink(repo.io, p.name, &link_buf);
+        return repo.allocator.dupe(u8, link_buf[0..n]);
+    }
+    const file = try p.dir.openFile(repo.io, p.name, .{});
+    defer file.close(repo.io);
+    var read_buf: [16384]u8 = undefined;
+    var reader = file.reader(repo.io, &read_buf);
+    return reader.interface.allocRemaining(repo.allocator, .limited(objects.max_object_bytes));
+}
+
+fn loadBlobBytes(repo: Repo, oid: objects.Oid) ![]u8 {
+    const obj = try repo.object(oid);
+    errdefer repo.allocator.free(obj.data);
+    if (obj.kind != .blob) return error.InvalidObject;
+    return obj.data;
+}
+
+const TreeChange = struct {
+    path: []const u8,
+    old_mode: ?u32,
+    new_mode: ?u32,
+    old_oid: objects.Oid,
+    new_oid: objects.Oid,
+};
+
+fn collectTreeChanges(
+    allocator: std.mem.Allocator,
+    old_entries: []const worktree.Entry,
+    new_entries: []const worktree.Entry,
+    pathspecs: *const Pathspecs,
+) ![]TreeChange {
+    var changes: std.ArrayList(TreeChange) = .empty;
+    errdefer changes.deinit(allocator);
+
+    var i: usize = 0;
+    var j: usize = 0;
+    while (i < old_entries.len or j < new_entries.len) {
+        if (i < old_entries.len and j < new_entries.len) {
+            const ord = std.mem.order(u8, old_entries[i].path, new_entries[j].path);
+            switch (ord) {
+                .eq => {
+                    const o = old_entries[i];
+                    const n = new_entries[j];
+                    if ((o.mode != n.mode or !std.mem.eql(u8, &o.oid, &n.oid)) and try pathspecs.matches(o.path)) {
+                        try changes.append(allocator, .{
+                            .path = o.path,
+                            .old_mode = o.mode,
+                            .new_mode = n.mode,
+                            .old_oid = o.oid,
+                            .new_oid = n.oid,
+                        });
+                    }
+                    i += 1;
+                    j += 1;
+                },
+                .lt => {
+                    const o = old_entries[i];
+                    if (try pathspecs.matches(o.path)) {
+                        try changes.append(allocator, .{
+                            .path = o.path,
+                            .old_mode = o.mode,
+                            .new_mode = null,
+                            .old_oid = o.oid,
+                            .new_oid = zero_oid,
+                        });
+                    }
+                    i += 1;
+                },
+                .gt => {
+                    const n = new_entries[j];
+                    if (try pathspecs.matches(n.path)) {
+                        try changes.append(allocator, .{
+                            .path = n.path,
+                            .old_mode = null,
+                            .new_mode = n.mode,
+                            .old_oid = zero_oid,
+                            .new_oid = n.oid,
+                        });
+                    }
+                    j += 1;
+                },
+            }
+        } else if (i < old_entries.len) {
+            const o = old_entries[i];
+            if (try pathspecs.matches(o.path)) {
+                try changes.append(allocator, .{
+                    .path = o.path,
+                    .old_mode = o.mode,
+                    .new_mode = null,
+                    .old_oid = o.oid,
+                    .new_oid = zero_oid,
+                });
+            }
+            i += 1;
+        } else {
+            const n = new_entries[j];
+            if (try pathspecs.matches(n.path)) {
+                try changes.append(allocator, .{
+                    .path = n.path,
+                    .old_mode = null,
+                    .new_mode = n.mode,
+                    .old_oid = zero_oid,
+                    .new_oid = n.oid,
+                });
+            }
+            j += 1;
+        }
+    }
+    return changes.toOwnedSlice(allocator);
+}
+
+fn diffEntriesAgainstWorktree(
+    repo: Repo,
+    entries: []const worktree.Entry,
+    index_mtime_ns: ?i96,
+    pathspecs: *const Pathspecs,
+    quote_path: bool,
+    writer: *std.Io.Writer,
+) !void {
+    var dir_cache = worktree.DirCache.init(repo);
+    defer dir_cache.deinit();
+
+    for (entries) |entry| {
+        if (!try pathspecs.matches(entry.path)) continue;
+        const inspected = try worktree.inspectEntry(repo, &dir_cache, entry, index_mtime_ns);
+        if (inspected.mode) |actual_mode| {
+            const actual_oid = inspected.oid orelse continue;
+            if (actual_mode == entry.mode and std.mem.eql(u8, &actual_oid, &entry.oid)) continue;
+
+            const old_data = if (std.mem.eql(u8, &actual_oid, &entry.oid))
+                try repo.allocator.alloc(u8, 0)
+            else
+                try loadBlobBytes(repo, entry.oid);
+            defer repo.allocator.free(old_data);
+
+            const new_data = if (std.mem.eql(u8, &actual_oid, &entry.oid))
+                try repo.allocator.alloc(u8, 0)
+            else
+                try readWorktreeBytes(repo, &dir_cache, entry.path, actual_mode);
+            defer repo.allocator.free(new_data);
+
+            try writeFileDiff(repo.allocator, .{
+                .path = entry.path,
+                .old_mode = entry.mode,
+                .new_mode = actual_mode,
+                .old_oid = entry.oid,
+                .new_oid = actual_oid,
+                .old_data = old_data,
+                .new_data = new_data,
+            }, quote_path, writer);
+        } else {
+            const old_data = try loadBlobBytes(repo, entry.oid);
+            defer repo.allocator.free(old_data);
+
+            try writeFileDiff(repo.allocator, .{
+                .path = entry.path,
+                .old_mode = entry.mode,
+                .new_mode = null,
+                .old_oid = entry.oid,
+                .new_oid = zero_oid,
+                .old_data = old_data,
+                .new_data = "",
+            }, quote_path, writer);
+        }
+    }
+}
+
+fn emitTreeChangesDiff(
+    repo: Repo,
+    changes: []const TreeChange,
+    quote_path: bool,
+    writer: *std.Io.Writer,
+) !void {
+    for (changes) |ch| {
+        const same_oid = std.mem.eql(u8, &ch.old_oid, &ch.new_oid);
+        const old_data = if (ch.old_mode == null or same_oid)
+            try repo.allocator.alloc(u8, 0)
+        else
+            try loadBlobBytes(repo, ch.old_oid);
+        defer repo.allocator.free(old_data);
+
+        const new_data = if (ch.new_mode == null or same_oid)
+            try repo.allocator.alloc(u8, 0)
+        else
+            try loadBlobBytes(repo, ch.new_oid);
+        defer repo.allocator.free(new_data);
+
+        try writeFileDiff(repo.allocator, .{
+            .path = ch.path,
+            .old_mode = ch.old_mode,
+            .new_mode = ch.new_mode,
+            .old_oid = ch.old_oid,
+            .new_oid = ch.new_oid,
+            .old_data = old_data,
+            .new_data = new_data,
+        }, quote_path, writer);
+    }
+}
+
+/// Runs `git diff` for index-vs-worktree (`rev_arg == null`), `a..b` tree-vs-tree, or `<rev>`-vs-worktree.
+pub fn runDiff(
+    repo: Repo,
+    rev_arg: ?[]const u8,
+    pathspecs: *const Pathspecs,
+    quote_path: bool,
+    writer: *std.Io.Writer,
+) !void {
+    const rev = rev_arg orelse {
+        const idx = try worktree.indexWithMeta(repo);
+        defer worktree.free(repo, idx.entries);
+        return diffEntriesAgainstWorktree(repo, idx.entries, idx.mtime_ns, pathspecs, quote_path, writer);
+    };
+
+    if (std.mem.find(u8, rev, "..")) |dots| {
+        const left_spec = if (dots == 0) "HEAD" else rev[0..dots];
+        const right_spec = if (dots + 2 >= rev.len) "HEAD" else rev[dots + 2 ..];
+        const left_oid = try graph.resolveRev(repo, left_spec);
+        const right_oid = try graph.resolveRev(repo, right_spec);
+        const left_tree = try worktree.tree(repo, left_oid);
+        defer worktree.free(repo, left_tree);
+        const right_tree = try worktree.tree(repo, right_oid);
+        defer worktree.free(repo, right_tree);
+
+        const changes = try collectTreeChanges(repo.allocator, left_tree, right_tree, pathspecs);
+        defer repo.allocator.free(changes);
+        return emitTreeChangesDiff(repo, changes, quote_path, writer);
+    }
+
+    const rev_oid = try graph.resolveRev(repo, rev);
+    const rev_tree = try worktree.tree(repo, rev_oid);
+    defer worktree.free(repo, rev_tree);
+    return diffEntriesAgainstWorktree(repo, rev_tree, null, pathspecs, quote_path, writer);
+}
+
+pub const CivilDateTime = struct {
+    year: i64,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    tz: [5]u8,
+};
+
+fn parseTzOffsetSeconds(tz: []const u8) !i64 {
+    if (tz.len != 5 or (tz[0] != '+' and tz[0] != '-')) return error.InvalidCommit;
+    for (tz[1..5]) |c| {
+        if (!std.ascii.isDigit(c)) return error.InvalidCommit;
+    }
+    const hours: i64 = @as(i64, tz[1] - '0') * 10 + @as(i64, tz[2] - '0');
+    const mins: i64 = @as(i64, tz[3] - '0') * 10 + @as(i64, tz[4] - '0');
+    if (hours > 23 or mins > 59) return error.InvalidCommit;
+    const total = hours * 3600 + mins * 60;
+    return if (tz[0] == '-') -total else total;
+}
+
+/// Converts Unix timestamp and Git timezone (`±HHMM`) to civil date/time using Howard Hinnant's algorithm.
+pub fn unixToCivil(unix_sec: i64, tz: []const u8) !CivilDateTime {
+    const offset = try parseTzOffsetSeconds(tz);
+    const local_sec = try std.math.add(i64, unix_sec, offset);
+    const days = try std.math.divFloor(i64, local_sec, 86400);
+    const rem_i = local_sec - try std.math.mul(i64, days, 86400);
+    const rem = std.math.cast(u32, rem_i) orelse return error.Overflow;
+
+    const z = try std.math.add(i64, days, 719468);
+    const era = try std.math.divFloor(i64, z, 146097);
+    const doe = std.math.cast(u64, z - try std.math.mul(i64, era, 146097)) orelse return error.Overflow;
+    const yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    const y_base = try std.math.add(i64, std.math.cast(i64, yoe) orelse return error.Overflow, try std.math.mul(i64, era, 400));
+    const doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const mp = (5 * doy + 2) / 153;
+    const day = doy - (153 * mp + 2) / 5 + 1;
+    const month = if (mp < 10) mp + 3 else mp - 9;
+    const year = if (month <= 2) try std.math.add(i64, y_base, 1) else y_base;
+
+    var tz_copy: [5]u8 = undefined;
+    @memcpy(&tz_copy, tz[0..5]);
+
+    return .{
+        .year = year,
+        .month = std.math.cast(u8, month) orelse return error.Overflow,
+        .day = std.math.cast(u8, day) orelse return error.Overflow,
+        .hour = std.math.cast(u8, rem / 3600) orelse return error.Overflow,
+        .minute = std.math.cast(u8, (rem % 3600) / 60) orelse return error.Overflow,
+        .second = std.math.cast(u8, rem % 60) orelse return error.Overflow,
+        .tz = tz_copy,
+    };
+}
+
+/// Formats `unix_sec` and `tz` (`±HHMM`) as ISO-8601 strict: `YYYY-MM-DDTHH:MM:SSZ` (UTC) or `±HH:MM`.
+pub fn formatIsoStrict(unix_sec: i64, tz: []const u8, buf: []u8) ![]const u8 {
+    const dt = try unixToCivil(unix_sec, tz);
+    if (dt.year < 0 or dt.year > 9999) return error.Overflow;
+    const year_u = std.math.cast(u32, dt.year) orelse return error.Overflow;
+    if (std.mem.eql(u8, dt.tz[1..5], "0000")) {
+        return std.mem.print(buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
+            year_u,
+            dt.month,
+            dt.day,
+            dt.hour,
+            dt.minute,
+            dt.second,
+        });
+    }
+    return std.mem.print(buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}{c}{s}:{s}", .{
+        year_u,
+        dt.month,
+        dt.day,
+        dt.hour,
+        dt.minute,
+        dt.second,
+        dt.tz[0],
+        dt.tz[1..3],
+        dt.tz[3..5],
+    });
+}
+
+/// Formats `unix_sec` and `tz` (`±HHMM`) as Git blame/show date: `YYYY-MM-DD HH:MM:SS ±HHMM`.
+pub fn formatBlameDate(unix_sec: i64, tz: []const u8, buf: []u8) ![]const u8 {
+    const dt = try unixToCivil(unix_sec, tz);
+    if (dt.year < 0 or dt.year > 9999) return error.Overflow;
+    const year_u = std.math.cast(u32, dt.year) orelse return error.Overflow;
+    return std.mem.print(buf, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2} {s}", .{
+        year_u,
+        dt.month,
+        dt.day,
+        dt.hour,
+        dt.minute,
+        dt.second,
+        &dt.tz,
+    });
+}
+
+pub const ShowOptions = struct {
+    stat: bool = false,
+    patch: bool = true,
+    pretty_tformat_short_iso: bool = false,
+    quote_path: bool = true,
+};
+
+const FileStatEntry = struct {
+    display_path: []u8,
+    is_binary: bool,
+    old_bytes: usize,
+    new_bytes: usize,
+    insertions: usize,
+    deletions: usize,
+};
+
+fn emitDiffStat(
+    repo: Repo,
+    changes: []const TreeChange,
+    quote_path: bool,
+    separator: []const u8,
+    writer: *std.Io.Writer,
+) !void {
+    if (changes.len == 0) return;
+
+    var stats: std.ArrayList(FileStatEntry) = .empty;
+    defer {
+        for (stats.items) |entry| repo.allocator.free(entry.display_path);
+        stats.deinit(repo.allocator);
+    }
+
+    var max_path_width: usize = 0;
+    var max_changes: usize = 0;
+    var total_ins: usize = 0;
+    var total_del: usize = 0;
+
+    for (changes) |ch| {
+        var path_out: std.Io.Writer.Allocating = .init(repo.allocator);
+        errdefer path_out.deinit();
+        try writePath(&path_out.writer, ch.path, quote_path);
+        const display_path = try path_out.toOwnedSlice();
+        errdefer repo.allocator.free(display_path);
+        if (display_path.len > max_path_width) max_path_width = display_path.len;
+
+        const same_oid = std.mem.eql(u8, &ch.old_oid, &ch.new_oid);
+        const old_data = if (ch.old_mode == null or same_oid)
+            try repo.allocator.alloc(u8, 0)
+        else
+            try loadBlobBytes(repo, ch.old_oid);
+        defer repo.allocator.free(old_data);
+
+        const new_data = if (ch.new_mode == null or same_oid)
+            try repo.allocator.alloc(u8, 0)
+        else
+            try loadBlobBytes(repo, ch.new_oid);
+        defer repo.allocator.free(new_data);
+
+        const binary = !same_oid and (isBinary(old_data) or isBinary(new_data));
+        var ins: usize = 0;
+        var del: usize = 0;
+        if (!same_oid and !binary) {
+            const old_lines = try splitLines(repo.allocator, old_data);
+            defer repo.allocator.free(old_lines);
+            const new_lines = try splitLines(repo.allocator, new_data);
+            defer repo.allocator.free(new_lines);
+            var ld = try diffLines(repo.allocator, old_lines, new_lines);
+            defer ld.deinit(repo.allocator);
+            ins = ld.insertions;
+            del = ld.deletions;
+        }
+        total_ins = try std.math.add(usize, total_ins, ins);
+        total_del = try std.math.add(usize, total_del, del);
+        const ch_total = try std.math.add(usize, ins, del);
+        if (ch_total > max_changes) max_changes = ch_total;
+
+        try stats.append(repo.allocator, .{
+            .display_path = display_path,
+            .is_binary = binary,
+            .old_bytes = old_data.len,
+            .new_bytes = new_data.len,
+            .insertions = ins,
+            .deletions = del,
+        });
+    }
+
+    const count_width = decimalWidth(max_changes);
+    try writer.writeAll(separator);
+    for (stats.items) |st| {
+        try writer.writeByte(' ');
+        try writer.writeAll(st.display_path);
+        const pad = max_path_width - st.display_path.len;
+        for (0..pad) |_| try writer.writeByte(' ');
+        try writer.writeAll(" | ");
+        if (st.is_binary) {
+            try writer.print("Bin {d} -> {d} bytes\n", .{ st.old_bytes, st.new_bytes });
+        } else {
+            const count = st.insertions + st.deletions;
+            const num_w = decimalWidth(count);
+            for (0..count_width - num_w) |_| try writer.writeByte(' ');
+            try writer.print("{d}", .{count});
+            if (count > 0) {
+                try writer.writeByte(' ');
+                var plus_bars: usize = st.insertions;
+                var minus_bars: usize = st.deletions;
+                if (max_changes > max_stat_graph_width) {
+                    const scaled_total = @max(@as(usize, 1), (count * max_stat_graph_width) / max_changes);
+                    plus_bars = (st.insertions * scaled_total) / count;
+                    minus_bars = scaled_total - plus_bars;
+                    if (st.insertions > 0 and plus_bars == 0) {
+                        plus_bars = 1;
+                        if (minus_bars > 0) minus_bars -= 1;
+                    }
+                    if (st.deletions > 0 and minus_bars == 0) {
+                        minus_bars = 1;
+                        if (plus_bars > 0) plus_bars -= 1;
+                    }
+                }
+                for (0..plus_bars) |_| try writer.writeByte('+');
+                for (0..minus_bars) |_| try writer.writeByte('-');
+            }
+            try writer.writeByte('\n');
+        }
+    }
+
+    try writer.print(" {d} {s} changed", .{
+        stats.items.len,
+        if (stats.items.len == 1) "file" else "files",
+    });
+    if (total_ins > 0) {
+        try writer.print(", {d} {s}(+)", .{
+            total_ins,
+            if (total_ins == 1) "insertion" else "insertions",
+        });
+    }
+    if (total_del > 0) {
+        try writer.print(", {d} {s}(-)", .{
+            total_del,
+            if (total_del == 1) "deletion" else "deletions",
+        });
+    }
+    try writer.writeByte('\n');
+}
+
+/// Runs `git show` for a commit with optional `--stat`, `--patch`, and `--pretty=tformat:%h %ad %s --date=iso-strict`.
+pub fn runShow(
+    repo: Repo,
+    rev_arg: ?[]const u8,
+    pathspecs: *const Pathspecs,
+    opts: ShowOptions,
+    writer: *std.Io.Writer,
+) !void {
+    const rev = rev_arg orelse "HEAD";
+    const resolved = try graph.resolveRev(repo, rev);
+    const peeled = try graph.peelObject(repo, resolved);
+    defer repo.allocator.free(peeled.object.data);
+    const commit = try graph.parseCommit(peeled.object.data);
+    const hex = objects.formatOid(peeled.oid);
+
+    if (opts.pretty_tformat_short_iso) {
+        var date_buf: [32]u8 = undefined;
+        const iso_date = try formatIsoStrict(commit.author_time, commit.author_tz, &date_buf);
+        const end_subject = std.mem.findScalar(u8, commit.message, '\n') orelse commit.message.len;
+        const subject = std.mem.trimEnd(u8, commit.message[0..end_subject], "\r");
+        try writer.print("{s} {s} {s}\n", .{ hex[0..7], iso_date, subject });
+    } else {
+        var date_buf: [32]u8 = undefined;
+        const formatted_date = try formatBlameDate(commit.author_time, commit.author_tz, &date_buf);
+        try writer.print("commit {s}\nAuthor: {s}\nDate:   {s}\n\n", .{ &hex, commit.author, formatted_date });
+        var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, commit.message, "\n"), '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0) {
+                try writer.writeByte('\n');
+            } else {
+                try writer.print("    {s}\n", .{line});
+            }
+        }
+    }
+
+    if (!opts.stat and !opts.patch) return;
+
+    const commit_tree = try worktree.tree(repo, peeled.oid);
+    defer worktree.free(repo, commit_tree);
+    const parent_tree = if (commit.parent_count > 0)
+        try worktree.tree(repo, commit.parents[0])
+    else
+        try repo.allocator.alloc(worktree.Entry, 0);
+    defer worktree.free(repo, parent_tree);
+
+    const changes = try collectTreeChanges(repo.allocator, parent_tree, commit_tree, pathspecs);
+    defer repo.allocator.free(changes);
+
+    if (opts.stat) {
+        const sep = if (opts.pretty_tformat_short_iso and opts.patch) "---\n" else "\n";
+        try emitDiffStat(repo, changes, opts.quote_path, sep, writer);
+    }
+    if (opts.patch and changes.len > 0) {
+        try writer.writeByte('\n');
+        try emitTreeChangesDiff(repo, changes, opts.quote_path, writer);
+    }
+}
+
+/// Direct O(depth) lookup of a blob OID at `path` inside `tree_oid` without walking unrelated subtrees.
+pub fn treeBlobAt(repo: Repo, tree_oid: objects.Oid, path: []const u8) !?objects.Oid {
+    if (!worktree.validPath(path)) return error.UnsafeTreePath;
+    var current_tree = tree_oid;
+    var parts = std.mem.splitScalar(u8, path, '/');
+    var depth: usize = 0;
+
+    while (parts.next()) |part| : (depth += 1) {
+        if (depth >= worktree.DirCache.max_depth) return error.PathTooDeep;
+        const is_last = parts.peek() == null;
+        const obj = try repo.object(current_tree);
+        defer repo.allocator.free(obj.data);
+        if (obj.kind != .tree) return error.InvalidTree;
+
+        var found = false;
+        var position: usize = 0;
+        while (position < obj.data.len) {
+            const rest = obj.data[position..];
+            const space = std.mem.findScalar(u8, rest, ' ') orelse return error.InvalidTree;
+            const zero = std.mem.findScalar(u8, rest, 0) orelse return error.InvalidTree;
+            if (zero <= space or rest.len - zero - 1 < 20) return error.InvalidTree;
+            const mode = try std.fmt.parseInt(u32, rest[0..space], 8);
+            const name = rest[space + 1 .. zero];
+            const oid: objects.Oid = rest[zero + 1 ..][0..20].*;
+            position += zero + 21;
+
+            if (!std.mem.eql(u8, name, part)) continue;
+            if (is_last) {
+                if (mode == 0o100644 or mode == 0o100755 or mode == 0o120000) return oid;
+                return null;
+            }
+            if (mode == 0o40000) {
+                current_tree = oid;
+                found = true;
+                break;
+            }
+            return null;
+        }
+        if (!found) return null;
+    }
+    return null;
+}
+
+const BlameCommit = struct {
+    oid: objects.Oid,
+    author: []u8,
+    author_time: i64,
+    author_tz: [5]u8,
+    is_root: bool,
+};
+
+const BlameSlot = struct {
+    commit_idx: ?usize,
+    cur_line: usize,
+};
+
+fn addBlameCommit(
+    allocator: std.mem.Allocator,
+    commits: *std.ArrayList(BlameCommit),
+    oid: objects.Oid,
+    commit: graph.Commit,
+) !usize {
+    const author_copy = try allocator.dupe(u8, commit.author);
+    errdefer allocator.free(author_copy);
+    var tz_copy: [5]u8 = undefined;
+    if (commit.author_tz.len == 5) {
+        @memcpy(&tz_copy, commit.author_tz[0..5]);
+    } else {
+        @memcpy(&tz_copy, "+0000");
+    }
+    const idx = commits.items.len;
+    try commits.append(allocator, .{
+        .oid = oid,
+        .author = author_copy,
+        .author_time = commit.author_time,
+        .author_tz = tz_copy,
+        .is_root = commit.parent_count == 0,
+    });
+    return idx;
+}
+
+fn decimalWidth(n: usize) usize {
+    var val = n;
+    var width: usize = 1;
+    while (val >= 10) : (width += 1) {
+        val /= 10;
+    }
+    return width;
+}
+
+/// Runs first-parent line-level `git blame` for 1-indexed inclusive `[start_line, end_line]`.
+pub fn runBlame(
+    repo: Repo,
+    rev_arg: ?[]const u8,
+    path: []const u8,
+    start_line: usize,
+    end_line: usize,
+    writer: *std.Io.Writer,
+) !void {
+    if (!worktree.validPath(path)) return error.UnsafeTreePath;
+    const rev = rev_arg orelse "HEAD";
+    const start_oid = try graph.resolveRev(repo, rev);
+    const first_peeled = try graph.peelObject(repo, start_oid);
+
+    var cur_oid = first_peeled.oid;
+    var cur_commit_data: ?[]u8 = first_peeled.object.data;
+    defer if (cur_commit_data) |bytes| repo.allocator.free(bytes);
+
+    var cur_commit = try graph.parseCommit(first_peeled.object.data);
+    var cur_blob_oid = (try treeBlobAt(repo, cur_commit.tree, path)) orelse return error.FileNotFound;
+
+    const initial_blob_data = try loadBlobBytes(repo, cur_blob_oid);
+    defer repo.allocator.free(initial_blob_data);
+    const target_lines = try splitLines(repo.allocator, initial_blob_data);
+    defer repo.allocator.free(target_lines);
+
+    if (target_lines.len == 0) return;
+    const first_l = if (start_line == 0) 1 else start_line;
+    if (first_l > target_lines.len) return error.InvalidRange;
+    const last_l = if (end_line == 0) target_lines.len else @min(end_line, target_lines.len);
+    if (last_l < first_l) return error.InvalidRange;
+
+    const range_len = last_l - first_l + 1;
+    const slots = try repo.allocator.alloc(BlameSlot, range_len);
+    defer repo.allocator.free(slots);
+    for (slots, 0..) |*slot, i| {
+        slot.* = .{ .commit_idx = null, .cur_line = (first_l - 1) + i };
+    }
+
+    var commits: std.ArrayList(BlameCommit) = .empty;
+    defer {
+        for (commits.items) |c| repo.allocator.free(c.author);
+        commits.deinit(repo.allocator);
+    }
+
+    // Track current commit's blob (starts borrowing `initial_blob_data` / `target_lines`).
+    var owned_cur_blob: ?[]u8 = null;
+    defer if (owned_cur_blob) |bytes| repo.allocator.free(bytes);
+    var owned_cur_lines: ?[]const []const u8 = null;
+    defer if (owned_cur_lines) |lines| repo.allocator.free(lines);
+
+    var cur_lines: []const []const u8 = target_lines;
+    var unresolved: usize = range_len;
+
+    for (0..graph.max_commits) |_| {
+        if (unresolved == 0) break;
+
+        if (cur_commit.parent_count == 0) {
+            const c_idx = try addBlameCommit(repo.allocator, &commits, cur_oid, cur_commit);
+            for (slots) |*slot| {
+                if (slot.commit_idx == null) {
+                    slot.commit_idx = c_idx;
+                    unresolved -= 1;
+                }
+            }
+            break;
+        }
+
+        const parent_oid = cur_commit.parents[0];
+        const parent_obj = try repo.object(parent_oid);
+        var parent_data: ?[]u8 = parent_obj.data;
+        defer if (parent_data) |bytes| repo.allocator.free(bytes);
+        if (parent_obj.kind != .commit) return error.NotCommit;
+        const parent_commit = try graph.parseCommit(parent_obj.data);
+
+        const maybe_parent_blob = try treeBlobAt(repo, parent_commit.tree, path);
+        const parent_blob_oid = maybe_parent_blob orelse {
+            const c_idx = try addBlameCommit(repo.allocator, &commits, cur_oid, cur_commit);
+            for (slots) |*slot| {
+                if (slot.commit_idx == null) {
+                    slot.commit_idx = c_idx;
+                    unresolved -= 1;
+                }
+            }
+            break;
+        };
+
+        if (!std.mem.eql(u8, &parent_blob_oid, &cur_blob_oid)) {
+            const parent_blob_data = try loadBlobBytes(repo, parent_blob_oid);
+            var owned_parent_blob: ?[]u8 = parent_blob_data;
+            defer if (owned_parent_blob) |bytes| repo.allocator.free(bytes);
+
+            const parent_lines = try splitLines(repo.allocator, parent_blob_data);
+            var owned_parent_lines: ?[]const []const u8 = parent_lines;
+            defer if (owned_parent_lines) |lines| repo.allocator.free(lines);
+
+            var ld = try diffLines(repo.allocator, parent_lines, cur_lines);
+            defer ld.deinit(repo.allocator);
+
+            const cur_to_parent = try repo.allocator.alloc(?usize, cur_lines.len);
+            defer repo.allocator.free(cur_to_parent);
+            @memset(cur_to_parent, null);
+
+            var p_idx: usize = 0;
+            var c_idx_line: usize = 0;
+            for (ld.ops) |op| {
+                switch (op) {
+                    .equal => {
+                        cur_to_parent[c_idx_line] = p_idx;
+                        p_idx += 1;
+                        c_idx_line += 1;
+                    },
+                    .delete => p_idx += 1,
+                    .insert => c_idx_line += 1,
+                }
+            }
+
+            var blame_c_idx: ?usize = null;
+            for (slots) |*slot| {
+                if (slot.commit_idx != null) continue;
+                if (cur_to_parent[slot.cur_line]) |mapped| {
+                    slot.cur_line = mapped;
+                } else {
+                    const idx = blame_c_idx orelse blk: {
+                        const created = try addBlameCommit(repo.allocator, &commits, cur_oid, cur_commit);
+                        blame_c_idx = created;
+                        break :blk created;
+                    };
+                    slot.commit_idx = idx;
+                    unresolved -= 1;
+                }
+            }
+
+            if (unresolved == 0) break;
+
+            if (owned_cur_lines) |old_l| repo.allocator.free(old_l);
+            owned_cur_lines = owned_parent_lines;
+            owned_parent_lines = null;
+            cur_lines = parent_lines;
+
+            if (owned_cur_blob) |old_b| repo.allocator.free(old_b);
+            owned_cur_blob = owned_parent_blob;
+            owned_parent_blob = null;
+            cur_blob_oid = parent_blob_oid;
+        }
+
+        if (cur_commit_data) |old_cd| repo.allocator.free(old_cd);
+        cur_commit_data = parent_data;
+        parent_data = null;
+        cur_oid = parent_oid;
+        cur_commit = parent_commit;
+    }
+
+    if (unresolved > 0) return error.TooManyCommits;
+
+    var max_author_len: usize = 0;
+    for (slots) |slot| {
+        const c_idx = slot.commit_idx orelse return error.InvalidCommit;
+        if (commits.items[c_idx].author.len > max_author_len) {
+            max_author_len = commits.items[c_idx].author.len;
+        }
+    }
+    const lineno_width = decimalWidth(last_l);
+
+    var date_buf: [32]u8 = undefined;
+    for (slots, 0..) |slot, idx| {
+        const c_idx = slot.commit_idx orelse return error.InvalidCommit;
+        const meta = commits.items[c_idx];
+        const hex = objects.formatOid(meta.oid);
+        const date_str = try formatBlameDate(meta.author_time, &meta.author_tz, &date_buf);
+        const lineno = first_l + idx;
+        const num_w = decimalWidth(lineno);
+
+        if (meta.is_root) {
+            try writer.print("^{s} ({s}", .{ hex[0..7], meta.author });
+        } else {
+            try writer.print("{s} ({s}", .{ hex[0..8], meta.author });
+        }
+        const author_pad = max_author_len - meta.author.len;
+        for (0..author_pad) |_| try writer.writeByte(' ');
+        try writer.print(" {s} ", .{date_str});
+        for (0..lineno_width - num_w) |_| try writer.writeByte(' ');
+        try writer.print("{d}) ", .{lineno});
+
+        const raw_line = target_lines[(first_l - 1) + idx];
+        const content = std.mem.trimEnd(u8, raw_line, "\n");
+        try writer.writeAll(content);
+        try writer.writeByte('\n');
+    }
+}
+
+/// Returns true iff `commit_oid` modifies at least one path matching `pathspecs` relative to its first parent.
+pub fn commitTouchesPathspecs(repo: Repo, commit_oid: objects.Oid, pathspecs: *const Pathspecs) !bool {
+    if (pathspecs.len == 0) return true;
+
+    const peeled = try graph.peelObject(repo, commit_oid);
+    defer repo.allocator.free(peeled.object.data);
+    var header: graph.CommitHeader = undefined;
+    try graph.parseCommitHeader(peeled.object.data, &header);
+
+    const commit_tree = try worktree.tree(repo, peeled.oid);
+    defer worktree.free(repo, commit_tree);
+
+    if (header.parent_count == 0) {
+        for (commit_tree) |entry| {
+            if (try pathspecs.matches(entry.path)) return true;
+        }
+        return false;
+    }
+
+    const parent_tree = try worktree.tree(repo, header.parents[0]);
+    defer worktree.free(repo, parent_tree);
+
+    var i: usize = 0;
+    var j: usize = 0;
+    while (i < parent_tree.len or j < commit_tree.len) {
+        if (i < parent_tree.len and j < commit_tree.len) {
+            switch (std.mem.order(u8, parent_tree[i].path, commit_tree[j].path)) {
+                .eq => {
+                    const o = parent_tree[i];
+                    const n = commit_tree[j];
+                    if ((o.mode != n.mode or !std.mem.eql(u8, &o.oid, &n.oid)) and try pathspecs.matches(o.path)) {
+                        return true;
+                    }
+                    i += 1;
+                    j += 1;
+                },
+                .lt => {
+                    if (try pathspecs.matches(parent_tree[i].path)) return true;
+                    i += 1;
+                },
+                .gt => {
+                    if (try pathspecs.matches(commit_tree[j].path)) return true;
+                    j += 1;
+                },
+            }
+        } else if (i < parent_tree.len) {
+            if (try pathspecs.matches(parent_tree[i].path)) return true;
+            i += 1;
+        } else {
+            if (try pathspecs.matches(commit_tree[j].path)) return true;
+            j += 1;
+        }
+    }
+    return false;
+}
+
+test "Pathspecs supports positive, exclude, icase, and glob semantics" {
+    _ = &runDiff;
+    _ = &runShow;
+    _ = &runBlame;
+    _ = &commitTouchesPathspecs;
+
+    const specs = try Pathspecs.parse(&.{
+        ":(exclude,icase)*.pem",
+        ":(icase,exclude).env",
+        ":(exclude)secrets/**",
+        ":!**/id_rsa",
+        "src",
+    });
+    try std.testing.expect(try specs.matches("src/main.zig"));
+    try std.testing.expect(try specs.matches("src/sub/diff.zig"));
+    try std.testing.expect(!try specs.matches("README.md"));
+    try std.testing.expect(!try specs.matches("src/cert.PEM"));
+    try std.testing.expect(!try specs.matches("src/nested/key.pem"));
+    try std.testing.expect(!try specs.matches("src/id_rsa"));
+
+    const neg_only = try Pathspecs.parse(&.{
+        ":(exclude,icase).env",
+        ":(exclude,icase)*.pem",
+        ":(exclude)secrets/**",
+        ":!**/id_rsa",
+    });
+    try std.testing.expect(try neg_only.matches("README.md"));
+    try std.testing.expect(!try neg_only.matches(".ENV"));
+    try std.testing.expect(!try neg_only.matches(".env/local"));
+    try std.testing.expect(!try neg_only.matches("deep/path/cert.Pem"));
+    try std.testing.expect(!try neg_only.matches("secrets/api.txt"));
+    try std.testing.expect(!try neg_only.matches("id_rsa"));
+    try std.testing.expect(!try neg_only.matches("a/b/id_rsa"));
+
+    const dot_spec = try Pathspecs.parse(&.{"."});
+    try std.testing.expect(try dot_spec.matches("anything/at/all.zig"));
+
+    try std.testing.expectError(error.InvalidPathspec, Pathspecs.parse(&.{":(unknown)foo"}));
+}
+
+test "diffLines and writeUnifiedHunks format standard Git hunks and no-newline markers" {
+    const allocator = std.testing.allocator;
+
+    // 1. Single-line modification omits `,1` in hunk header.
+    {
+        const old_lines = try splitLines(allocator, "hello\n");
+        defer allocator.free(old_lines);
+        const new_lines = try splitLines(allocator, "world\n");
+        defer allocator.free(new_lines);
+        var ld = try diffLines(allocator, old_lines, new_lines);
+        defer ld.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), ld.insertions);
+        try std.testing.expectEqual(@as(usize, 1), ld.deletions);
+
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        try writeUnifiedHunks(&out.writer, old_lines, new_lines, ld.ops);
+        try std.testing.expectEqualStrings("@@ -1 +1 @@\n-hello\n+world\n", out.written());
+    }
+
+    // 2. Empty to 1-line file uses `-0,0 +1`.
+    {
+        const old_lines = try splitLines(allocator, "");
+        defer allocator.free(old_lines);
+        const new_lines = try splitLines(allocator, "first\n");
+        defer allocator.free(new_lines);
+        var ld = try diffLines(allocator, old_lines, new_lines);
+        defer ld.deinit(allocator);
+
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        try writeUnifiedHunks(&out.writer, old_lines, new_lines, ld.ops);
+        try std.testing.expectEqualStrings("@@ -0,0 +1 @@\n+first\n", out.written());
+    }
+
+    // 3. No newline at end of file marker.
+    {
+        const old_lines = try splitLines(allocator, "alpha\nbeta");
+        defer allocator.free(old_lines);
+        const new_lines = try splitLines(allocator, "alpha\nbeta\n");
+        defer allocator.free(new_lines);
+        var ld = try diffLines(allocator, old_lines, new_lines);
+        defer ld.deinit(allocator);
+
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        try writeUnifiedHunks(&out.writer, old_lines, new_lines, ld.ops);
+        try std.testing.expectEqualStrings(
+            "@@ -1,2 +1,2 @@\n alpha\n-beta\n\\ No newline at end of file\n+beta\n",
+            out.written(),
+        );
+    }
+}
+
+test "ISO-8601 strict and blame date formatting handle epoch, leap day, and timezones" {
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("1970-01-01T00:00:00Z", try formatIsoStrict(0, "+0000", &buf));
+    try std.testing.expectEqualStrings("2023-11-14T22:13:20Z", try formatIsoStrict(1700000000, "+0000", &buf));
+    try std.testing.expectEqualStrings("2023-11-14T15:13:20-07:00", try formatIsoStrict(1700000000, "-0700", &buf));
+    try std.testing.expectEqualStrings("2024-02-29T12:00:00Z", try formatIsoStrict(1709208000, "+0000", &buf));
+    try std.testing.expectEqualStrings("2024-02-29 20:00:00 +0800", try formatBlameDate(1709208000, "+0800", &buf));
+    try std.testing.expectError(error.InvalidCommit, formatIsoStrict(0, "+9900", &buf));
+}
+
+test "isBinary and writePath match Git conventions" {
+    try std.testing.expect(!isBinary("plain utf-8 text\n"));
+    try std.testing.expect(isBinary("abc\x00def"));
+
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writePath(&out.writer, "src/main.zig", true);
+    try std.testing.expectEqualStrings("src/main.zig", out.written());
+
+    out.clearRetainingCapacity();
+    try writePath(&out.writer, "dir/a\tb\"c", true);
+    try std.testing.expectEqualStrings("\"dir/a\\tb\\\"c\"", out.written());
+
+    out.clearRetainingCapacity();
+    try writePath(&out.writer, "dir/a\tb\"c", false);
+    try std.testing.expectEqualStrings("dir/a\tb\"c", out.written());
+}
