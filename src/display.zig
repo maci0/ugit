@@ -556,25 +556,25 @@ pub fn log(repo: Repo, args: []const []const u8, quote_path: bool, out: *std.Io.
                     .oneline => {
                         try writeCommitOneline(out, nodes.items[idx].oid, object.data);
                         if (diff_flags.any()) {
-                            _ = try diff.writeCommitDiffWithFlags(repo, nodes.items[idx].oid, diff_flags, &pathspecs, out);
+                            _ = try diff.writeCommitDiffFromData(repo, object.data, diff_flags, &pathspecs, out);
                         }
                     },
                     .subject => {
                         try writeCommitSubject(out, object.data);
                         if (diff_flags.any()) {
-                            _ = try diff.writeCommitDiffWithFlags(repo, nodes.items[idx].oid, diff_flags, &pathspecs, out);
+                            _ = try diff.writeCommitDiffFromData(repo, object.data, diff_flags, &pathspecs, out);
                         }
                     },
                     .raw_body => {
                         try writeCommitRawBody(out, object.data);
                         if (diff_flags.any()) {
-                            _ = try diff.writeCommitDiffWithFlags(repo, nodes.items[idx].oid, diff_flags, &pathspecs, out);
+                            _ = try diff.writeCommitDiffFromData(repo, object.data, diff_flags, &pathspecs, out);
                         }
                     },
                     .custom => {
                         try writeCommitCustomFormat(out, nodes.items[idx].oid, object.data, custom_format, diff_flags.nul_terminated);
                         if (diff_flags.any()) {
-                            _ = try diff.writeCommitDiffWithFlags(repo, nodes.items[idx].oid, diff_flags, &pathspecs, out);
+                            _ = try diff.writeCommitDiffFromData(repo, object.data, diff_flags, &pathspecs, out);
                         }
                     },
                 }
@@ -707,10 +707,19 @@ fn resolveBranchPush(
     return .{ .remote_name = push_remote, .full_ref = full };
 }
 
-fn refCommitterTime(repo: Repo, oid: objects.Oid) !i64 {
+fn refCommitterTime(repo: Repo, ref: Repo.RefDetail) !?i64 {
+    if (ref.peeled_oid != null) return null;
+    if (try repo.commitGraphLookup(ref.oid)) |meta| {
+        return meta.committer_time;
+    }
+    const kind = repo.objectType(ref.oid) catch |err| switch (err) {
+        error.UnknownObject, error.InvalidObject => return null,
+        else => return err,
+    };
+    if (kind != .commit) return null;
     var hdr: graph.CommitHeader = undefined;
-    _ = graph.peelCommitHeader(repo, oid, &hdr) catch |err| switch (err) {
-        error.NotCommit, error.InvalidTag, error.UnknownObject, error.InvalidObject => return 0,
+    graph.loadCommitHeader(repo, ref.oid, &hdr) catch |err| switch (err) {
+        error.NotCommit, error.UnknownObject, error.InvalidObject => return null,
         else => return err,
     };
     return hdr.committer_time;
@@ -720,7 +729,10 @@ fn formatRefAtom(
     repo: Repo,
     cfg: []const u8,
     ref: Repo.RefDetail,
+    has_cached_time: bool,
     committer_time: ?i64,
+    upstream_cached: *?UpstreamInfo,
+    up_buf: *[4096]u8,
     atom: []const u8,
     out: *std.Io.Writer,
 ) !void {
@@ -734,26 +746,37 @@ fn formatRefAtom(
     } else if (std.mem.eql(u8, atom, "objectname")) {
         try out.writeAll(&objects.formatOid(ref.oid));
     } else if (std.mem.eql(u8, atom, "objecttype")) {
-        const obj = try repo.object(ref.oid);
-        defer repo.allocator.free(obj.data);
-        try out.writeAll(@tagName(obj.kind));
+        const kind = if (ref.peeled_oid != null) objects.Kind.tag else try repo.objectType(ref.oid);
+        try out.writeAll(@tagName(kind));
     } else if (std.mem.eql(u8, atom, "symref")) {
         if (ref.symref) |s| try out.writeAll(s);
     } else if (std.mem.eql(u8, atom, "upstream")) {
-        var up_buf: [4096]u8 = undefined;
-        const up = resolveBranchUpstream(cfg, ref.name, &up_buf);
+        const up = upstream_cached.* orelse blk: {
+            const resolved = resolveBranchUpstream(cfg, ref.name, up_buf);
+            upstream_cached.* = resolved;
+            break :blk resolved;
+        };
         if (up.full_ref) |u| try out.writeAll(u);
     } else if (std.mem.eql(u8, atom, "upstream:short")) {
-        var up_buf: [4096]u8 = undefined;
-        const up = resolveBranchUpstream(cfg, ref.name, &up_buf);
+        const up = upstream_cached.* orelse blk: {
+            const resolved = resolveBranchUpstream(cfg, ref.name, up_buf);
+            upstream_cached.* = resolved;
+            break :blk resolved;
+        };
         if (up.full_ref) |u| try out.writeAll(shortRefName(u));
     } else if (std.mem.eql(u8, atom, "upstream:remoteref")) {
-        var up_buf: [4096]u8 = undefined;
-        const up = resolveBranchUpstream(cfg, ref.name, &up_buf);
+        const up = upstream_cached.* orelse blk: {
+            const resolved = resolveBranchUpstream(cfg, ref.name, up_buf);
+            upstream_cached.* = resolved;
+            break :blk resolved;
+        };
         if (up.remote_ref) |r| try out.writeAll(r);
     } else if (std.mem.eql(u8, atom, "upstream:track,nobracket")) {
-        var up_buf: [4096]u8 = undefined;
-        const up = resolveBranchUpstream(cfg, ref.name, &up_buf);
+        const up = upstream_cached.* orelse blk: {
+            const resolved = resolveBranchUpstream(cfg, ref.name, up_buf);
+            upstream_cached.* = resolved;
+            break :blk resolved;
+        };
         if (up.full_ref) |u| {
             const up_oid: ?objects.Oid = repo.resolveExactRef(u) catch |err| switch (err) {
                 error.UnknownRef, error.InvalidRef => null,
@@ -773,14 +796,20 @@ fn formatRefAtom(
             }
         }
     } else if (std.mem.eql(u8, atom, "push")) {
-        var up_buf: [4096]u8 = undefined;
-        const up = resolveBranchUpstream(cfg, ref.name, &up_buf);
+        const up = upstream_cached.* orelse blk: {
+            const resolved = resolveBranchUpstream(cfg, ref.name, up_buf);
+            upstream_cached.* = resolved;
+            break :blk resolved;
+        };
         var push_buf: [4096]u8 = undefined;
         const p = resolveBranchPush(cfg, ref.name, up, &push_buf);
         if (p.full_ref) |pf| try out.writeAll(pf);
     } else if (std.mem.eql(u8, atom, "push:remotename")) {
-        var up_buf: [4096]u8 = undefined;
-        const up = resolveBranchUpstream(cfg, ref.name, &up_buf);
+        const up = upstream_cached.* orelse blk: {
+            const resolved = resolveBranchUpstream(cfg, ref.name, up_buf);
+            upstream_cached.* = resolved;
+            break :blk resolved;
+        };
         var push_buf: [4096]u8 = undefined;
         const p = resolveBranchPush(cfg, ref.name, up, &push_buf);
         if (p.remote_name) |rn| try out.writeAll(rn);
@@ -790,8 +819,8 @@ fn formatRefAtom(
             try out.writeAll(wt_path);
         }
     } else if (std.mem.eql(u8, atom, "committerdate:unix")) {
-        const ts = committer_time orelse try refCommitterTime(repo, ref.oid);
-        try out.print("{d}", .{ts});
+        const ts_opt = if (has_cached_time) committer_time else try refCommitterTime(repo, ref);
+        if (ts_opt) |ts| try out.print("{d}", .{ts});
     } else {
         return error.UnsupportedFormat;
     }
@@ -801,10 +830,13 @@ fn writeFormattedRef(
     repo: Repo,
     cfg: []const u8,
     ref: Repo.RefDetail,
+    has_cached_time: bool,
     committer_time: ?i64,
     format: []const u8,
     out: *std.Io.Writer,
 ) !void {
+    var upstream_cached: ?UpstreamInfo = null;
+    var up_buf: [4096]u8 = undefined;
     var i: usize = 0;
     while (i < format.len) {
         if (format[i] != '%') {
@@ -823,7 +855,7 @@ fn writeFormattedRef(
         } else if (next == '(') {
             const close = std.mem.findScalarPos(u8, format, i + 2, ')') orelse return error.UnsupportedFormat;
             const atom = format[i + 2 .. close];
-            try formatRefAtom(repo, cfg, ref, committer_time, atom, out);
+            try formatRefAtom(repo, cfg, ref, has_cached_time, committer_time, &upstream_cached, &up_buf, atom, out);
             i = close + 1;
         } else if (i + 2 < format.len and std.ascii.isHex(format[i + 1]) and std.ascii.isHex(format[i + 2])) {
             const byte = std.fmt.parseInt(u8, format[i + 1 .. i + 3], 16) catch return error.UnsupportedFormat;
@@ -899,19 +931,21 @@ pub fn tags(repo: Repo, args: []const []const u8, out: *std.Io.Writer) !void {
         const active_prefixes = prefixes[0..prefix_count];
         const EntryWithTime = struct {
             ref: Repo.RefDetail,
-            time: i64,
+            time: ?i64,
         };
         var filtered: std.ArrayList(EntryWithTime) = .empty;
         defer filtered.deinit(repo.allocator);
         for (ref_details) |ref| {
             if (!matchesAnyPrefix(ref.name, active_prefixes)) continue;
-            const ts: i64 = if (sort_mode == .committerdate_desc) try refCommitterTime(repo, ref.oid) else 0;
+            const ts: ?i64 = if (sort_mode == .committerdate_desc) try refCommitterTime(repo, ref) else null;
             try filtered.append(repo.allocator, .{ .ref = ref, .time = ts });
         }
         if (sort_mode == .committerdate_desc) {
             std.mem.sort(EntryWithTime, filtered.items, {}, struct {
                 fn less(_: void, a: EntryWithTime, b: EntryWithTime) bool {
-                    if (a.time != b.time) return a.time > b.time;
+                    const at = a.time orelse 0;
+                    const bt = b.time orelse 0;
+                    if (at != bt) return at > bt;
                     return std.mem.order(u8, a.ref.name, b.ref.name) == .lt;
                 }
             }.less);
@@ -923,9 +957,9 @@ pub fn tags(repo: Repo, args: []const []const u8, out: *std.Io.Writer) !void {
             }.less);
         }
         const emit_count = @min(limit, filtered.items.len);
+        const has_cached_time = sort_mode == .committerdate_desc;
         for (filtered.items[0..emit_count]) |item| {
-            const cached_time: ?i64 = if (sort_mode == .committerdate_desc) item.time else null;
-            try writeFormattedRef(repo, cfg, item.ref, cached_time, spec, out);
+            try writeFormattedRef(repo, cfg, item.ref, has_cached_time, item.time, spec, out);
         }
         return;
     }

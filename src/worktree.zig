@@ -721,6 +721,7 @@ const LsTreeWorkContext = struct {
     outputs: [][]u8,
     name_only: bool,
     quote_path: bool,
+    nul_terminated: bool,
     next_task: std.atomic.Value(usize),
 };
 
@@ -732,6 +733,7 @@ fn writeLsTreeEntry(
     entry_needs_quote: bool,
     name_only: bool,
     quote_path: bool,
+    nul_terminated: bool,
 ) !void {
     const kind_str: []const u8 = switch (mode) {
         0o40000 => "tree",
@@ -739,10 +741,11 @@ fn writeLsTreeEntry(
         0o160000 => "commit",
         else => return error.InvalidTree,
     };
+    const term: u8 = if (nul_terminated) 0 else '\n';
     if (name_only) {
-        if (!entry_needs_quote) {
+        if (nul_terminated or !entry_needs_quote) {
             try writer.writeAll(path);
-            try writer.writeByte('\n');
+            try writer.writeByte(term);
         } else {
             try writeQuotedPath(writer, path, quote_path, false);
             try writer.writeByte('\n');
@@ -750,9 +753,9 @@ fn writeLsTreeEntry(
     } else {
         const hex = objects.formatOid(oid);
         try writer.print("{o:0>6} {s} {s}\t", .{ mode, kind_str, &hex });
-        if (!entry_needs_quote) {
+        if (nul_terminated or !entry_needs_quote) {
             try writer.writeAll(path);
-            try writer.writeByte('\n');
+            try writer.writeByte(term);
         } else {
             try writeQuotedPath(writer, path, quote_path, false);
             try writer.writeByte('\n');
@@ -768,6 +771,7 @@ fn streamLsTreeSubtree(
     recursive: bool,
     name_only: bool,
     quote_path: bool,
+    nul_terminated: bool,
     writer: *std.Io.Writer,
     visited: *usize,
 ) !void {
@@ -796,6 +800,7 @@ fn streamLsTreeSubtree(
     var path_buf: [4097]u8 = @splat(0);
     if (prefix.len > 4096) return error.UnsafeTreePath;
     if (prefix.len > 0) @memcpy(path_buf[0..prefix.len], prefix);
+    const term: u8 = if (nul_terminated) 0 else '\n';
 
     while (depth > 0) {
         const top = &frames[depth - 1];
@@ -823,7 +828,10 @@ fn streamLsTreeSubtree(
         if (extra_slash == 1) path_buf[top.prefix_len] = '/';
         @memcpy(path_buf[top.prefix_len + extra_slash ..][0..name.len], name);
         const full_path = path_buf[0..full_len];
-        const entry_needs_quote = top.prefix_needs_quote or pathNeedsQuote(name, quote_path, false);
+        const entry_needs_quote = if (nul_terminated)
+            false
+        else
+            (top.prefix_needs_quote or pathNeedsQuote(name, quote_path, false));
 
         if (recursive and mode == 0o40000) {
             if (depth >= DirCache.max_depth) return error.PathTooDeep;
@@ -843,10 +851,10 @@ fn streamLsTreeSubtree(
         }
 
         if (name_only and !entry_needs_quote) {
-            path_buf[full_len] = '\n';
+            path_buf[full_len] = term;
             try writer.writeAll(path_buf[0 .. full_len + 1]);
         } else {
-            try writeLsTreeEntry(writer, mode, oid, full_path, entry_needs_quote, name_only, quote_path);
+            try writeLsTreeEntry(writer, mode, oid, full_path, entry_needs_quote, name_only, quote_path, nul_terminated);
         }
     }
 }
@@ -869,6 +877,7 @@ fn lsTreeWorkerRun(ctx: *LsTreeWorkContext, repo: Repo, visited: *usize) !void {
             true,
             ctx.name_only,
             ctx.quote_path,
+            ctx.nul_terminated,
             &out.writer,
             visited,
         );
@@ -899,6 +908,7 @@ pub fn streamLsTree(
     recursive: bool,
     name_only: bool,
     quote_path: bool,
+    nul_terminated: bool,
     writer: *std.Io.Writer,
 ) !void {
     const root_obj = try repo.object(tree_oid);
@@ -907,7 +917,7 @@ pub fn streamLsTree(
 
     if (!recursive) {
         var visited: usize = 0;
-        return streamLsTreeSubtree(repo, root_obj.data, "", false, false, name_only, quote_path, writer, &visited);
+        return streamLsTreeSubtree(repo, root_obj.data, "", false, false, name_only, quote_path, nul_terminated, writer, &visited);
     }
 
     // Parse root tree entries to see if there are enough top-level subtrees for 2-way concurrency.
@@ -941,7 +951,7 @@ pub fn streamLsTree(
         if (name.len > 4096) return error.UnsafeTreePath;
         const oid: objects.Oid = rest[zero + 1 ..][0..20].*;
         offset += zero + 21;
-        const needs_quote = pathNeedsQuote(name, quote_path, false);
+        const needs_quote = if (nul_terminated) false else pathNeedsQuote(name, quote_path, false);
         var sub_idx: ?usize = null;
         if (mode == 0o40000) {
             sub_idx = sub_tasks.items.len;
@@ -962,7 +972,7 @@ pub fn streamLsTree(
 
     if (!parse_ok or sub_tasks.items.len < 4) {
         var visited: usize = 0;
-        return streamLsTreeSubtree(repo, root_obj.data, "", false, true, name_only, quote_path, writer, &visited);
+        return streamLsTreeSubtree(repo, root_obj.data, "", false, true, name_only, quote_path, nul_terminated, writer, &visited);
     }
 
     const outputs = try repo.allocator.alloc([]u8, sub_tasks.items.len);
@@ -984,6 +994,7 @@ pub fn streamLsTree(
         .outputs = outputs,
         .name_only = name_only,
         .quote_path = quote_path,
+        .nul_terminated = nul_terminated,
         .next_task = std.atomic.Value(usize).init(0),
     };
 
@@ -1000,7 +1011,7 @@ pub fn streamLsTree(
         if (entry.sub_idx) |si| {
             try writer.writeAll(outputs[si]);
         } else {
-            try writeLsTreeEntry(writer, entry.mode, entry.oid, entry.name, entry.needs_quote, name_only, quote_path);
+            try writeLsTreeEntry(writer, entry.mode, entry.oid, entry.name, entry.needs_quote, name_only, quote_path, nul_terminated);
         }
     }
 }

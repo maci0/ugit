@@ -382,6 +382,7 @@ pub const RefDetail = struct {
     name: []u8,
     oid: objects.Oid,
     symref: ?[]u8 = null,
+    peeled_oid: ?objects.Oid = null,
 };
 
 pub fn freeRefDetails(self: Repo, items: []RefDetail) void {
@@ -407,21 +408,34 @@ pub fn refsWithSymrefs(self: Repo) ![]RefDetail {
     defer by_name.deinit(self.allocator);
     if (try self.packs.packedRefs(self.allocator, self.io, self.common)) |data| {
         var lines = std.mem.splitScalar(u8, data, '\n');
+        var last_packed_idx: ?usize = null;
         while (lines.next()) |line| {
-            if (line.len == 0 or line[0] == '#' or line[0] == '^') continue;
+            if (line.len == 0 or line[0] == '#') continue;
+            if (line[0] == '^') {
+                if (last_packed_idx) |idx| {
+                    if (line.len >= 41) {
+                        list.items[idx].peeled_oid = objects.parseOid(line[1..41]) catch null;
+                    }
+                }
+                continue;
+            }
             if (line.len < 42 or line[40] != ' ') return error.InvalidRef;
             const ref_name = line[41..];
             if (!validPath(ref_name)) return error.InvalidRef;
             const oid = try objects.parseOid(line[0..40]);
             if (by_name.get(ref_name)) |idx| {
                 list.items[idx].oid = oid;
+                list.items[idx].peeled_oid = null;
+                last_packed_idx = idx;
             } else {
                 if (list.items.len >= max_refs) return error.TooManyRefs;
                 try list.ensureUnusedCapacity(self.allocator, 1);
                 try by_name.ensureUnusedCapacity(self.allocator, 1);
                 const name = try self.allocator.dupe(u8, ref_name);
-                list.appendAssumeCapacity(.{ .name = name, .oid = oid, .symref = null });
-                by_name.putAssumeCapacity(name, list.items.len - 1);
+                list.appendAssumeCapacity(.{ .name = name, .oid = oid, .symref = null, .peeled_oid = null });
+                const new_idx = list.items.len - 1;
+                by_name.putAssumeCapacity(name, new_idx);
+                last_packed_idx = new_idx;
             }
         }
     }
@@ -447,6 +461,7 @@ pub fn refsWithSymrefs(self: Repo) ![]RefDetail {
             const resolved = self.resolveExactRef(target) catch continue;
             if (by_name.get(path)) |idx| {
                 list.items[idx].oid = resolved;
+                list.items[idx].peeled_oid = null;
                 if (list.items[idx].symref) |old_s| self.allocator.free(old_s);
                 list.items[idx].symref = try self.allocator.dupe(u8, target);
             } else {
@@ -456,7 +471,7 @@ pub fn refsWithSymrefs(self: Repo) ![]RefDetail {
                 const owned = try self.allocator.dupe(u8, path);
                 errdefer self.allocator.free(owned);
                 const owned_target = try self.allocator.dupe(u8, target);
-                list.appendAssumeCapacity(.{ .name = owned, .oid = resolved, .symref = owned_target });
+                list.appendAssumeCapacity(.{ .name = owned, .oid = resolved, .symref = owned_target, .peeled_oid = null });
                 by_name.putAssumeCapacity(owned, list.items.len - 1);
             }
             continue;
@@ -464,6 +479,7 @@ pub fn refsWithSymrefs(self: Repo) ![]RefDetail {
         const oid = try objects.parseOid(std.mem.trim(u8, bytes, "\r\n"));
         if (by_name.get(path)) |idx| {
             list.items[idx].oid = oid;
+            list.items[idx].peeled_oid = null;
             if (list.items[idx].symref) |old_s| {
                 self.allocator.free(old_s);
                 list.items[idx].symref = null;
@@ -491,6 +507,14 @@ pub fn hasObject(self: Repo, oid: objects.Oid) !bool {
         error.FileNotFound => return false,
         else => return err,
     }
+}
+
+/// Returns the Git object kind without inflating commits present in the commit-graph.
+pub fn objectType(self: Repo, oid: objects.Oid) !objects.Kind {
+    if (try self.commitGraphLookup(oid) != null) return .commit;
+    const obj = try self.object(oid);
+    defer self.allocator.free(obj.data);
+    return obj.kind;
 }
 
 /// Caller frees object.data. Loose objects are SHA-1 verified; packed objects

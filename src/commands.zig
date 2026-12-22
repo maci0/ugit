@@ -570,9 +570,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                 try catFileBatch(repo, .full_batch, output);
             } else if (std.mem.eql(u8, invocation.args[0], "-t")) {
                 const oid = try graph.resolveRev(repo, invocation.args[1]);
-                const obj = try repo.object(oid);
-                defer allocator.free(obj.data);
-                try output.print("{s}\n", .{@tagName(obj.kind)});
+                const kind = try repo.objectType(oid);
+                try output.print("{s}\n", .{@tagName(kind)});
             } else if (std.mem.eql(u8, invocation.args[0], "-s")) {
                 const oid = try graph.resolveRev(repo, invocation.args[1]);
                 const obj = try repo.object(oid);
@@ -2746,8 +2745,8 @@ fn lsTreeCommand(repo: Repo, invocation: cli.Invocation, output: *std.Io.Writer)
     }
 
     const root_tree = try resolveTreeOid(repo, rev);
-    if (!nul_terminated and pathspec_args.len == 0) {
-        try worktree.streamLsTree(repo, root_tree, recursive, name_only, quote_path, output);
+    if (pathspec_args.len == 0) {
+        try worktree.streamLsTree(repo, root_tree, recursive, name_only, quote_path, nul_terminated, output);
         return;
     }
 
@@ -3886,18 +3885,35 @@ fn emitBatchLine(
         },
         else => return err,
     };
-    const obj = repo.object(oid) catch |err| switch (err) {
-        error.UnknownObject, error.InvalidObject => {
-            try output.print("{s} missing\n", .{rev});
+    switch (mode) {
+        .check_name => {
+            if (try repo.hasObject(oid)) {
+                try output.print("{s}\n", .{objects.formatOid(oid)});
+            } else {
+                try output.print("{s} missing\n", .{rev});
+            }
             return;
         },
-        else => return err,
-    };
-    defer repo.allocator.free(obj.data);
-    switch (mode) {
-        .check_type => try output.print("{s}\n", .{@tagName(obj.kind)}),
-        .check_name => try output.print("{s}\n", .{objects.formatOid(oid)}),
+        .check_type => {
+            const kind = repo.objectType(oid) catch |err| switch (err) {
+                error.UnknownObject, error.InvalidObject => {
+                    try output.print("{s} missing\n", .{rev});
+                    return;
+                },
+                else => return err,
+            };
+            try output.print("{s}\n", .{@tagName(kind)});
+            return;
+        },
         .full_batch => {
+            const obj = repo.object(oid) catch |err| switch (err) {
+                error.UnknownObject, error.InvalidObject => {
+                    try output.print("{s} missing\n", .{rev});
+                    return;
+                },
+                else => return err,
+            };
+            defer repo.allocator.free(obj.data);
             try output.print("{s} {s} {d}\n", .{ objects.formatOid(oid), @tagName(obj.kind), obj.data.len });
             try output.writeAll(obj.data);
             try output.writeByte('\n');

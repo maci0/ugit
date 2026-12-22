@@ -961,13 +961,64 @@ fn compareGitTreeEntries(
     return std.math.order(a_name[min_len], @as(u8, '/'));
 }
 
+fn findTreeSpaceFast(data: []const u8) ?usize {
+    const limit = @min(data.len, 8);
+    var i: usize = 0;
+    while (i < limit) : (i += 1) {
+        if (data[i] == ' ') return i;
+    }
+    return null;
+}
+
+fn parseOctalModeFast(text: []const u8) !u32 {
+    if (text.len == 0 or text.len > 7) return error.InvalidTree;
+    var val: u32 = 0;
+    for (text) |c| {
+        if (c < '0' or c > '7') return error.InvalidTree;
+        val = (val << 3) | @as(u32, c - '0');
+    }
+    return val;
+}
+
+fn commonPrefixLenSimd(a: []const u8, b: []const u8) usize {
+    const limit = @min(a.len, b.len);
+    const Vec = @Vector(16, u8);
+    var i: usize = 0;
+    while (i + 16 <= limit) : (i += 16) {
+        const va: Vec = a[i..][0..16].*;
+        const vb: Vec = b[i..][0..16].*;
+        const diff_mask = va != vb;
+        if (@reduce(.Or, diff_mask)) {
+            const bits: u16 = @bitCast(diff_mask);
+            return i + @ctz(bits);
+        }
+    }
+    while (i < limit and a[i] == b[i]) : (i += 1) {}
+    return i;
+}
+
+fn skipIdenticalTreePrefix(old_bytes: []const u8, new_bytes: []const u8) usize {
+    if (old_bytes.len == 0 or new_bytes.len == 0) return 0;
+    const diff_pos = commonPrefixLenSimd(old_bytes, new_bytes);
+    if (diff_pos < 23) return 0;
+    var pos: usize = 0;
+    var steps: usize = 0;
+    while (pos < diff_pos and steps < worktree.max_entries) : (steps += 1) {
+        const zero = std.mem.findScalarPos(u8, old_bytes, pos, 0) orelse break;
+        const next_pos = zero + 21;
+        if (next_pos > diff_pos) break;
+        pos = next_pos;
+    }
+    return pos;
+}
+
 fn nextTreeEntry(data: []const u8, pos: *usize) !?RawTreeEntry {
     if (pos.* >= data.len) return null;
     const rest = data[pos.*..];
-    const space = std.mem.findScalar(u8, rest, ' ') orelse return error.InvalidTree;
-    const zero = std.mem.findScalar(u8, rest, 0) orelse return error.InvalidTree;
-    if (zero <= space or rest.len - zero - 1 < 20) return error.InvalidTree;
-    const mode = std.fmt.parseInt(u32, rest[0..space], 8) catch return error.InvalidTree;
+    const space = findTreeSpaceFast(rest) orelse return error.InvalidTree;
+    const zero = std.mem.findScalarPos(u8, rest, space + 1, 0) orelse return error.InvalidTree;
+    if (rest.len - zero - 1 < 20) return error.InvalidTree;
+    const mode = try parseOctalModeFast(rest[0..space]);
     const name = rest[space + 1 .. zero];
     if (std.mem.findScalar(u8, name, '/') != null or !worktree.validPath(name)) {
         return error.UnsafeTreePath;
@@ -1045,6 +1096,9 @@ fn treeChangeLess(_: void, a: TreeChange, b: TreeChange) bool {
 }
 
 fn resolveCommitTreeOid(repo: Repo, rev_oid: objects.Oid) !objects.Oid {
+    if (try repo.commitGraphLookup(rev_oid)) |meta| {
+        return meta.tree;
+    }
     const peeled = try graph.peelObject(repo, rev_oid);
     defer repo.allocator.free(peeled.object.data);
     var header: graph.CommitHeader = undefined;
@@ -1099,8 +1153,9 @@ fn diffTreeObjectsImpl(
 
         const old_bytes: []const u8 = old_data orelse &.{};
         const new_bytes: []const u8 = new_data orelse &.{};
-        var old_pos: usize = 0;
-        var new_pos: usize = 0;
+        const skip = skipIdenticalTreePrefix(old_bytes, new_bytes);
+        var old_pos: usize = skip;
+        var new_pos: usize = skip;
         var old_cur = try nextTreeEntry(old_bytes, &old_pos);
         var new_cur = try nextTreeEntry(new_bytes, &new_pos);
 
@@ -1142,6 +1197,9 @@ fn diffTreeObjectsImpl(
                             }
                         }
                     }
+                    const inner_skip = skipIdenticalTreePrefix(old_bytes[old_pos..], new_bytes[new_pos..]);
+                    old_pos += inner_skip;
+                    new_pos += inner_skip;
                     old_cur = try nextTreeEntry(old_bytes, &old_pos);
                     new_cur = try nextTreeEntry(new_bytes, &new_pos);
                 },
@@ -2540,21 +2598,19 @@ pub const LogDiffFlags = struct {
     }
 };
 
-/// Emits a per-commit diff summary supporting combined `--raw --numstat -z` as used by Paseo.
+/// Emits a per-commit diff summary from already-loaded commit bytes.
 /// Returns true iff at least one file changed (and diff output was written).
-pub fn writeCommitDiffWithFlags(
+pub fn writeCommitDiffFromData(
     repo: Repo,
-    commit_oid: objects.Oid,
+    commit_data: []const u8,
     flags: LogDiffFlags,
     pathspecs: *const Pathspecs,
     writer: *std.Io.Writer,
 ) !bool {
     if (!flags.any()) return false;
 
-    const peeled = try graph.peelObject(repo, commit_oid);
-    defer repo.allocator.free(peeled.object.data);
     var header: graph.CommitHeader = undefined;
-    try graph.parseCommitHeader(peeled.object.data, &header);
+    try graph.parseCommitHeader(commit_data, &header);
 
     const parent_tree_oid: ?objects.Oid = if (header.parent_count > 0)
         try resolveCommitTreeOid(repo, header.parents[0])
@@ -2604,6 +2660,21 @@ pub fn writeCommitDiffWithFlags(
         }, writer);
     }
     return true;
+}
+
+/// Emits a per-commit diff summary supporting combined `--raw --numstat -z` as used by Paseo.
+/// Returns true iff at least one file changed (and diff output was written).
+pub fn writeCommitDiffWithFlags(
+    repo: Repo,
+    commit_oid: objects.Oid,
+    flags: LogDiffFlags,
+    pathspecs: *const Pathspecs,
+    writer: *std.Io.Writer,
+) !bool {
+    if (!flags.any()) return false;
+    const peeled = try graph.peelObject(repo, commit_oid);
+    defer repo.allocator.free(peeled.object.data);
+    return writeCommitDiffFromData(repo, peeled.object.data, flags, pathspecs, writer);
 }
 
 pub fn writeCommitDiff(
