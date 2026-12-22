@@ -242,12 +242,35 @@ fn evaluateRuleSet(set: *const RuleSet, path: []const u8, directory: bool, previ
 /// each directory's `.gitignore` rules on first lookup.
 pub const Matcher = struct {
     repo: Repo,
+    extra_exclude: ?RuleSet,
     exclude: ?RuleSet,
     dir_rules: std.StringHashMapUnmanaged(?RuleSet),
     total_rules: usize,
 
     pub fn init(repo: Repo) !Matcher {
+        return initWithExcludes(repo, null);
+    }
+
+    pub fn initWithExcludes(repo: Repo, extra_excludes_path: ?[]const u8) !Matcher {
         var total_rules: usize = 0;
+        var extra_exclude: ?RuleSet = null;
+        errdefer if (extra_exclude) |*set| set.deinit(repo.allocator);
+        if (extra_excludes_path) |ep| {
+            if (ep.len > 0) {
+                // misra-lint: allow deprecated_api std.fs.path.isAbsolute is current; this is not deprecated std.Io.Dir.path.
+                const base_dir = if (std.fs.path.isAbsolute(ep)) std.Io.Dir.cwd() else repo.dir;
+                const extra_bytes = base_dir.readFileAlloc(repo.io, ep, repo.allocator, .limited(max_ignore_file_bytes)) catch |err| switch (err) {
+                    error.FileNotFound, error.NotDir, error.AccessDenied => null,
+                    else => return err,
+                };
+                if (extra_bytes) |bytes| {
+                    errdefer repo.allocator.free(bytes);
+                    const parsed = try parseRuleSet(repo.allocator, bytes, max_cached_rules);
+                    total_rules += parsed.rules.len;
+                    extra_exclude = parsed;
+                }
+            }
+        }
         var exclude: ?RuleSet = null;
         const exclude_bytes = repo.read("info/exclude") catch |err| switch (err) {
             error.FileNotFound => null,
@@ -255,12 +278,14 @@ pub const Matcher = struct {
         };
         if (exclude_bytes) |bytes| {
             errdefer repo.allocator.free(bytes);
-            const parsed = try parseRuleSet(repo.allocator, bytes, max_cached_rules);
-            total_rules = parsed.rules.len;
+            const remaining = max_cached_rules - total_rules;
+            const parsed = try parseRuleSet(repo.allocator, bytes, remaining);
+            total_rules += parsed.rules.len;
             exclude = parsed;
         }
         return .{
             .repo = repo,
+            .extra_exclude = extra_exclude,
             .exclude = exclude,
             .dir_rules = .empty,
             .total_rules = total_rules,
@@ -268,6 +293,7 @@ pub const Matcher = struct {
     }
 
     pub fn deinit(self: *Matcher) void {
+        if (self.extra_exclude) |*set| set.deinit(self.repo.allocator);
         if (self.exclude) |*set| set.deinit(self.repo.allocator);
         var it = self.dir_rules.iterator();
         while (it.next()) |entry| {
@@ -316,6 +342,9 @@ pub const Matcher = struct {
 
     pub fn isIgnored(self: *Matcher, path: []const u8, directory: bool) !bool {
         var result = false;
+        if (self.extra_exclude) |*set| {
+            result = try evaluateRuleSet(set, path, directory, result);
+        }
         if (self.exclude) |*set| {
             result = try evaluateRuleSet(set, path, directory, result);
         }

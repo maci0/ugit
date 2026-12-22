@@ -660,6 +660,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
         .status => {
             var show_branch = false;
             var show_ignored = false;
+            var porcelain_v2 = false;
+            var nul_terminated = false;
+            var ahead_behind = true;
+            var untracked_mode: enum { normal, all, no } = .normal;
             var pathspec_args: []const []const u8 = &.{};
             for (invocation.args, 0..) |arg, i| {
                 if (std.mem.eql(u8, arg, "--")) {
@@ -670,24 +674,55 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                     show_branch = true;
                 } else if (std.mem.eql(u8, arg, "--ignored")) {
                     show_ignored = true;
+                } else if (std.mem.eql(u8, arg, "--porcelain=v2")) {
+                    porcelain_v2 = true;
+                } else if (std.mem.eql(u8, arg, "-z")) {
+                    nul_terminated = true;
+                } else if (std.mem.eql(u8, arg, "--ahead-behind")) {
+                    ahead_behind = true;
+                } else if (std.mem.eql(u8, arg, "--no-ahead-behind")) {
+                    ahead_behind = false;
+                } else if (std.mem.eql(u8, arg, "--untracked-files=all")) {
+                    untracked_mode = .all;
+                } else if (std.mem.eql(u8, arg, "--untracked-files=no")) {
+                    untracked_mode = .no;
+                } else if (std.mem.eql(u8, arg, "--untracked-files=normal")) {
+                    untracked_mode = .normal;
                 }
             }
-            const pathspecs = try diff.Pathspecs.parse(pathspec_args);
-            const idx = try worktree.indexBorrowed(repo);
-            defer idx.deinit(repo.allocator);
+            const pathspecs = try diff.Pathspecs.parseWithLiteral(pathspec_args, invocation.literal_pathspecs);
+            const idx = worktree.indexBorrowed(repo) catch |err| switch (err) {
+                error.FileNotFound => worktree.BorrowedIndex{ .backing = &.{}, .entries = &.{}, .mtime_ns = 0, .root_tree_oid = null },
+                else => return err,
+            };
+            defer if (idx.backing.len > 0) idx.deinit(repo.allocator);
             const entries = idx.entries;
             ensureSorted(entries);
-            const head_oid = try repo.resolve("HEAD");
+            const maybe_head_oid: ?objects.Oid = repo.resolve("HEAD") catch |err| switch (err) {
+                error.UnknownRef => null,
+                else => return err,
+            };
             if (show_branch) {
                 const current = try repo.head();
                 defer if (current) |name| allocator.free(name);
-                try branchStatus(repo, current, head_oid, output);
+                if (porcelain_v2) {
+                    try branchStatusV2(repo, current, maybe_head_oid, ahead_behind, nul_terminated, output);
+                } else if (maybe_head_oid) |head_oid| {
+                    try branchStatusWithSep(repo, current, head_oid, nul_terminated, output);
+                } else {
+                    const bname = current orelse "HEAD";
+                    const sep: u8 = if (nul_terminated) 0 else '\n';
+                    try output.print("## No commits yet on {s}{c}", .{ bname, sep });
+                }
             }
-            var head_header: graph.CommitHeader = undefined;
-            _ = try graph.peelCommitHeader(repo, head_oid, &head_header);
-            const head_tree_oid = head_header.tree;
-            const head_matches_index = if (idx.root_tree_oid) |root_oid|
-                std.mem.eql(u8, &root_oid, &head_tree_oid)
+            var head_tree_oid: ?objects.Oid = null;
+            if (maybe_head_oid) |head_oid| {
+                var head_header: graph.CommitHeader = undefined;
+                _ = try graph.peelCommitHeader(repo, head_oid, &head_header);
+                head_tree_oid = head_header.tree;
+            }
+            const head_matches_index = if (head_tree_oid) |ht|
+                (if (idx.root_tree_oid) |root_oid| std.mem.eql(u8, &root_oid, &ht) else false)
             else
                 false;
 
@@ -695,7 +730,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
             defer allocator.free(wt_status);
             @memset(wt_status, 'D');
 
-            var matcher = try ignore.Matcher.init(repo);
+            var matcher = try ignore.Matcher.initWithExcludes(repo, invocation.excludes_file);
             defer matcher.deinit();
             var ignored_paths: std.ArrayList([]u8) = .empty;
             defer {
@@ -768,7 +803,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                                 ignored_paths.appendAssumeCapacity(path);
                             }
                         } else {
-                            const collapse_dir = pathspecs.len == 0 or try pathspecs.matches(dir_entry.name);
+                            const collapse_dir = untracked_mode != .all and (pathspecs.len == 0 or try pathspecs.matches(dir_entry.name));
                             if (collapse_dir) {
                                 if (try hasUntrackedFile(io, allocator, root_dir, dir_entry.name, &matcher, &pathspecs, dir_entry.name)) {
                                     if (untracked.items.len >= worktree.max_entries) return error.TooManyFiles;
@@ -856,7 +891,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                 };
 
                 if (top_dirs.items.len >= 2) {
-                    var worker_matcher = try ignore.Matcher.init(repo);
+                    var worker_matcher = try ignore.Matcher.initWithExcludes(repo, invocation.excludes_file);
                     defer worker_matcher.deinit();
                     var worker_ignored: std.ArrayList([]u8) = .empty;
                     defer {
@@ -899,18 +934,34 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                 }
             }
 
+            if (untracked_mode == .all and untracked.items.len > 0) {
+                try expandUntrackedDirs(allocator, io, root_dir, &matcher, &pathspecs, &untracked);
+            }
+
+            const zero_oid: objects.Oid = @splat(0);
             if (head_matches_index) {
                 for (entries, 0..) |entry, ei| {
                     if (pathspecs.len > 0 and !try pathspecs.matches(entry.path)) continue;
                     const marker = wt_status[ei];
                     if (marker != ' ') {
-                        try output.print(" {c} ", .{marker});
-                        try writePath(output, entry.path, invocation.quote_path);
-                        try output.writeByte('\n');
+                        try emitStatusEntry(
+                            output,
+                            porcelain_v2,
+                            nul_terminated,
+                            invocation.quote_path,
+                            ' ',
+                            marker,
+                            entry.mode,
+                            entry.mode,
+                            if (marker == 'D') 0 else entry.mode,
+                            entry.oid,
+                            entry.oid,
+                            entry.path,
+                        );
                     }
                 }
-            } else {
-                var head_iter = try worktree.TreeIter.initTree(repo, head_tree_oid);
+            } else if (head_tree_oid) |ht| {
+                var head_iter = try worktree.TreeIter.initTree(repo, ht);
                 defer head_iter.deinit();
                 var head_cur = try head_iter.next();
                 var ei: usize = 0;
@@ -926,16 +977,38 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                             const marker = wt_status[ei];
                             ei += 1;
                             if (pathspecs.len > 0 and !try pathspecs.matches(entry.path)) continue;
-                            try output.print("A{c} ", .{marker});
-                            try writePath(output, entry.path, invocation.quote_path);
-                            try output.writeByte('\n');
+                            try emitStatusEntry(
+                                output,
+                                porcelain_v2,
+                                nul_terminated,
+                                invocation.quote_path,
+                                'A',
+                                marker,
+                                0,
+                                entry.mode,
+                                if (marker == 'D') 0 else entry.mode,
+                                zero_oid,
+                                entry.oid,
+                                entry.path,
+                            );
                         },
                         .gt => {
                             const head_entry = head_cur orelse break;
                             if (pathspecs.len == 0 or try pathspecs.matches(head_entry.path)) {
-                                try output.writeAll("D  ");
-                                try writePath(output, head_entry.path, invocation.quote_path);
-                                try output.writeByte('\n');
+                                try emitStatusEntry(
+                                    output,
+                                    porcelain_v2,
+                                    nul_terminated,
+                                    invocation.quote_path,
+                                    'D',
+                                    ' ',
+                                    head_entry.mode,
+                                    0,
+                                    0,
+                                    head_entry.oid,
+                                    zero_oid,
+                                    head_entry.path,
+                                );
                             }
                             head_cur = try head_iter.next();
                         },
@@ -947,14 +1020,45 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                             if (pathspecs.len == 0 or try pathspecs.matches(entry.path)) {
                                 const stage_marker: u8 = if (std.mem.eql(u8, &entry.oid, &head_entry.oid) and entry.mode == head_entry.mode) ' ' else 'M';
                                 if (marker != ' ' or stage_marker != ' ') {
-                                    try output.print("{c}{c} ", .{ stage_marker, marker });
-                                    try writePath(output, entry.path, invocation.quote_path);
-                                    try output.writeByte('\n');
+                                    try emitStatusEntry(
+                                        output,
+                                        porcelain_v2,
+                                        nul_terminated,
+                                        invocation.quote_path,
+                                        stage_marker,
+                                        marker,
+                                        head_entry.mode,
+                                        entry.mode,
+                                        if (marker == 'D') 0 else entry.mode,
+                                        head_entry.oid,
+                                        entry.oid,
+                                        entry.path,
+                                    );
                                 }
                             }
                             head_cur = try head_iter.next();
                         },
                     }
+                }
+            } else {
+                // Unborn HEAD: every index entry is staged as 'A'.
+                for (entries, 0..) |entry, ei| {
+                    if (pathspecs.len > 0 and !try pathspecs.matches(entry.path)) continue;
+                    const marker = wt_status[ei];
+                    try emitStatusEntry(
+                        output,
+                        porcelain_v2,
+                        nul_terminated,
+                        invocation.quote_path,
+                        'A',
+                        marker,
+                        0,
+                        entry.mode,
+                        if (marker == 'D') 0 else entry.mode,
+                        zero_oid,
+                        entry.oid,
+                        entry.path,
+                    );
                 }
             }
 
@@ -963,17 +1067,31 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                     return std.mem.order(u8, a, b) == .lt;
                 }
             };
-            std.mem.sort([]u8, untracked.items, {}, Order.less);
-            std.mem.sort([]u8, ignored_paths.items, {}, Order.less);
-            for (untracked.items) |path| {
-                try output.writeAll("?? ");
-                try writePath(output, path, invocation.quote_path);
-                try output.writeByte('\n');
+            if (untracked_mode != .no) {
+                std.mem.sort([]u8, untracked.items, {}, Order.less);
+                for (untracked.items) |path| {
+                    try output.writeAll(if (porcelain_v2) "? " else "?? ");
+                    if (nul_terminated) {
+                        try output.writeAll(path);
+                        try output.writeByte(0);
+                    } else {
+                        try writePath(output, path, invocation.quote_path);
+                        try output.writeByte('\n');
+                    }
+                }
             }
-            for (ignored_paths.items) |path| {
-                try output.writeAll("!! ");
-                try writePath(output, path, invocation.quote_path);
-                try output.writeByte('\n');
+            if (show_ignored) {
+                std.mem.sort([]u8, ignored_paths.items, {}, Order.less);
+                for (ignored_paths.items) |path| {
+                    try output.writeAll(if (porcelain_v2) "! " else "!! ");
+                    if (nul_terminated) {
+                        try output.writeAll(path);
+                        try output.writeByte(0);
+                    } else {
+                        try writePath(output, path, invocation.quote_path);
+                        try output.writeByte('\n');
+                    }
+                }
             }
         },
         .fetch => try fetchCommand(repo, invocation.args),
@@ -987,13 +1105,18 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
         .pull => return try pullCommand(repo, invocation.args),
         .clone => return error.InvalidArguments,
         .fsck => try fsck(repo),
-        .diff => return try diffCommand(repo, invocation.args, invocation.quote_path, output),
+        .diff => return try diffCommand(repo, invocation, output),
         .show => {
             var rev_arg: ?[]const u8 = null;
             var pathspec_args: []const []const u8 = &.{};
             var has_stat = false;
             var has_patch = false;
             var has_pretty_tformat = false;
+            var has_format_empty = false;
+            var has_name_status = false;
+            var nul_terminated = false;
+            var filter_renames = false;
+            var ignore_all_space = false;
             for (invocation.args, 0..) |arg, i| {
                 if (std.mem.eql(u8, arg, "--")) {
                     pathspec_args = invocation.args[i + 1 ..];
@@ -1005,17 +1128,32 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                     has_patch = true;
                 } else if (std.mem.eql(u8, arg, "--pretty=tformat:%h %ad %s")) {
                     has_pretty_tformat = true;
+                } else if (std.mem.eql(u8, arg, "--format=")) {
+                    has_format_empty = true;
+                } else if (std.mem.eql(u8, arg, "--name-status")) {
+                    has_name_status = true;
+                } else if (std.mem.eql(u8, arg, "-z")) {
+                    nul_terminated = true;
+                } else if (std.mem.eql(u8, arg, "--diff-filter=R")) {
+                    filter_renames = true;
+                } else if (std.mem.eql(u8, arg, "-w")) {
+                    ignore_all_space = true;
                 } else if (arg[0] != '-') {
                     rev_arg = arg;
                 }
             }
             const opts: diff.ShowOptions = .{
                 .stat = has_stat,
-                .patch = has_patch or !has_stat,
+                .patch = has_patch or (!has_stat and !has_name_status),
                 .pretty_tformat_short_iso = has_pretty_tformat,
+                .format_empty = has_format_empty,
+                .name_status = has_name_status,
+                .nul_terminated = nul_terminated,
+                .filter_renames_only = filter_renames,
+                .ignore_all_space = ignore_all_space,
                 .quote_path = invocation.quote_path,
             };
-            const pathspecs = try diff.Pathspecs.parse(pathspec_args);
+            const pathspecs = try diff.Pathspecs.parseWithLiteral(pathspec_args, invocation.literal_pathspecs);
             try diff.runShow(repo, rev_arg, &pathspecs, opts, output);
         },
         .blame => {
@@ -1064,7 +1202,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
             }
             try diff.runBlame(repo, rev_arg, path, start_line, end_line, output);
         },
-        .ls_files => try lsFilesCommand(repo, invocation.args, invocation.quote_path, output),
+        .ls_files => try lsFilesCommand(repo, invocation, output),
         .show_ref => {
             var verify = false;
             var quiet = false;
@@ -1130,7 +1268,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
             return if (matched == 0) 1 else 0;
         },
         .tag => try tagCommand(repo, invocation.args, output),
-        .ls_tree => try lsTreeCommand(repo, invocation.args, invocation.quote_path, output),
+        .ls_tree => try lsTreeCommand(repo, invocation, output),
         .hash_object => try hashObjectCommand(repo, invocation.args, output),
         .@"switch" => try switchCommand(repo, invocation.args),
         .merge => return try mergeCommand(repo, invocation.args),
@@ -1164,6 +1302,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
         },
         .ls_remote => try lsRemoteCommand(repo, invocation.args, output),
         .push => try pushCommand(repo, invocation.args),
+        .check_ignore => return try checkIgnoreCommand(repo, invocation, output),
+        .check_attr => try checkAttrCommand(repo, invocation, output),
     }
     return 0;
 }
@@ -1522,26 +1662,42 @@ fn setRemoteUrl(repo: Repo, name: []const u8, url: []const u8) !void {
     try repo.write("config", output.written());
 }
 
-fn branchStatus(repo: Repo, current: ?[]const u8, head_oid: objects.Oid, out: *std.Io.Writer) !void {
+fn branchStatusWithSep(repo: Repo, current: ?[]const u8, head_oid: objects.Oid, nul_terminated: bool, out: *std.Io.Writer) !void {
+    const sep: u8 = if (nul_terminated) 0 else '\n';
     const name = current orelse {
-        try out.writeAll("## HEAD (no branch)\n");
+        try out.print("## HEAD (no branch){c}", .{sep});
         return;
     };
-    const branch = name[11..];
+    const branch = if (std.mem.startsWith(u8, name, "refs/heads/")) name[11..] else name;
     try out.print("## {s}", .{branch});
-    const config = try repo.read("config");
+    const config = repo.read("config") catch |err| switch (err) {
+        error.FileNotFound => {
+            try out.writeByte(sep);
+            return;
+        },
+        else => return err,
+    };
     defer repo.allocator.free(config);
     var section_buf: [4096]u8 = undefined;
     const section = std.mem.print(&section_buf, "branch \"{s}\"", .{branch}) catch return error.InvalidConfig;
     if (config_file.value(config, section, "remote")) |remote| {
         if (config_file.value(config, section, "merge")) |merge_branch| {
             if (!std.mem.startsWith(u8, merge_branch, "refs/heads/")) return error.InvalidConfig;
+            const short_merge = merge_branch[11..];
             var upstream_buf: [4096]u8 = undefined;
-            const upstream = std.mem.print(&upstream_buf, "{s}/{s}", .{ remote, merge_branch[11..] }) catch return error.InvalidConfig;
+            const upstream = if (std.mem.eql(u8, remote, "."))
+                short_merge
+            else
+                std.mem.print(&upstream_buf, "{s}/{s}", .{ remote, short_merge }) catch return error.InvalidConfig;
             try out.print("...{s}", .{upstream});
-            const upstream_oid = repo.resolve(upstream) catch |err| switch (err) {
-                error.UnknownRef => {
-                    try out.writeAll(" [gone]\n");
+            var full_ref_buf: [4096]u8 = undefined;
+            const full_ref = if (std.mem.eql(u8, remote, "."))
+                merge_branch
+            else
+                std.mem.print(&full_ref_buf, "refs/remotes/{s}/{s}", .{ remote, short_merge }) catch return error.InvalidConfig;
+            const upstream_oid = repo.resolveExactRef(full_ref) catch |err| switch (err) {
+                error.UnknownRef, error.InvalidRef => {
+                    try out.print(" [gone]{c}", .{sep});
                     return;
                 },
                 else => return err,
@@ -1556,7 +1712,153 @@ fn branchStatus(repo: Repo, current: ?[]const u8, head_oid: objects.Oid, out: *s
             }
         }
     }
-    try out.writeByte('\n');
+    try out.writeByte(sep);
+}
+
+fn branchStatusV2(
+    repo: Repo,
+    current: ?[]const u8,
+    maybe_head_oid: ?objects.Oid,
+    ahead_behind: bool,
+    nul_terminated: bool,
+    out: *std.Io.Writer,
+) !void {
+    const sep: u8 = if (nul_terminated) 0 else '\n';
+    if (maybe_head_oid) |head_oid| {
+        try out.print("# branch.oid {s}{c}", .{ objects.formatOid(head_oid), sep });
+    } else {
+        try out.print("# branch.oid (initial){c}", .{sep});
+    }
+    const name = current orelse {
+        try out.print("# branch.head (detached){c}", .{sep});
+        return;
+    };
+    const branch = if (std.mem.startsWith(u8, name, "refs/heads/")) name[11..] else name;
+    try out.print("# branch.head {s}{c}", .{ branch, sep });
+    const head_oid = maybe_head_oid orelse return;
+    const config = repo.read("config") catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer repo.allocator.free(config);
+    var section_buf: [4096]u8 = undefined;
+    const section = std.mem.print(&section_buf, "branch \"{s}\"", .{branch}) catch return;
+    const remote = config_file.value(config, section, "remote") orelse return;
+    const merge_branch = config_file.value(config, section, "merge") orelse return;
+    if (!std.mem.startsWith(u8, merge_branch, "refs/heads/")) return;
+    const short_merge = merge_branch[11..];
+    var upstream_buf: [4096]u8 = undefined;
+    const upstream = if (std.mem.eql(u8, remote, "."))
+        short_merge
+    else
+        std.mem.print(&upstream_buf, "{s}/{s}", .{ remote, short_merge }) catch return;
+    try out.print("# branch.upstream {s}{c}", .{ upstream, sep });
+
+    var full_ref_buf: [4096]u8 = undefined;
+    const full_ref = if (std.mem.eql(u8, remote, "."))
+        merge_branch
+    else
+        std.mem.print(&full_ref_buf, "refs/remotes/{s}/{s}", .{ remote, short_merge }) catch return;
+    const upstream_oid = repo.resolveExactRef(full_ref) catch |err| switch (err) {
+        error.UnknownRef, error.InvalidRef => return, // Omit # branch.ab when upstream is gone
+        else => return err,
+    };
+    if (ahead_behind) {
+        const counts = try graph.aheadBehind(repo, head_oid, upstream_oid);
+        try out.print("# branch.ab +{d} -{d}{c}", .{ counts.ahead, counts.behind, sep });
+    } else {
+        try out.print("# branch.ab +? -?{c}", .{sep});
+    }
+}
+
+fn emitStatusEntry(
+    out: *std.Io.Writer,
+    porcelain_v2: bool,
+    nul_terminated: bool,
+    quote_path: bool,
+    x_raw: u8,
+    y_raw: u8,
+    m_head: u32,
+    m_index: u32,
+    m_worktree: u32,
+    oid_head: objects.Oid,
+    oid_index: objects.Oid,
+    path: []const u8,
+) !void {
+    if (porcelain_v2) {
+        const x: u8 = if (x_raw == ' ') '.' else x_raw;
+        const y: u8 = if (y_raw == ' ') '.' else y_raw;
+        try out.print("1 {c}{c} N... {o:0>6} {o:0>6} {o:0>6} {s} {s} ", .{
+            x,
+            y,
+            m_head,
+            m_index,
+            m_worktree,
+            objects.formatOid(oid_head),
+            objects.formatOid(oid_index),
+        });
+    } else {
+        try out.print("{c}{c} ", .{ x_raw, y_raw });
+    }
+    if (nul_terminated) {
+        try out.writeAll(path);
+        try out.writeByte(0);
+    } else {
+        try writePath(out, path, quote_path);
+        try out.writeByte('\n');
+    }
+}
+
+fn expandUntrackedDirs(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root_dir: std.Io.Dir,
+    matcher: *ignore.Matcher,
+    pathspecs: *const diff.Pathspecs,
+    untracked: *std.ArrayList([]u8),
+) !void {
+    var expanded: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (expanded.items) |p| allocator.free(p);
+        expanded.deinit(allocator);
+    }
+    var visited: usize = 0;
+    for (untracked.items) |item| {
+        if (item.len == 0 or item[item.len - 1] != '/') {
+            const copy = try allocator.dupe(u8, item);
+            errdefer allocator.free(copy);
+            try expanded.append(allocator, copy);
+            continue;
+        }
+        const dir_rel = item[0 .. item.len - 1];
+        const sub_dir = root_dir.openDir(io, dir_rel, .{ .iterate = true, .follow_symlinks = false }) catch continue;
+        defer sub_dir.close(io);
+        var walker = try sub_dir.walk(allocator);
+        defer Repo.finishWalk(&walker, io);
+        var path_buf: [4096]u8 = @splat(0);
+        while (try walker.next(io)) |entry| {
+            visited += 1;
+            if (visited > worktree.max_entries) return error.TooManyFiles;
+            if (std.ascii.eqlIgnoreCase(entry.basename, ".git")) {
+                if (entry.kind == .directory) walker.leave(io);
+                continue;
+            }
+            const full = std.mem.print(&path_buf, "{s}/{s}", .{ dir_rel, entry.path }) catch continue;
+            if (try isIgnoredWithAncestors(matcher, full, entry.kind == .directory)) {
+                if (entry.kind == .directory) walker.leave(io);
+                continue;
+            }
+            if (entry.kind == .directory) continue;
+            if (pathspecs.len > 0 and !try pathspecs.matches(full)) continue;
+            if (expanded.items.len >= worktree.max_entries) return error.TooManyFiles;
+            const owned = try allocator.dupe(u8, full);
+            errdefer allocator.free(owned);
+            try expanded.append(allocator, owned);
+        }
+    }
+    for (untracked.items) |p| allocator.free(p);
+    untracked.deinit(allocator);
+    untracked.* = expanded;
 }
 
 fn hasUntrackedFile(
@@ -2098,9 +2400,15 @@ fn listRemotesVerbose(allocator: std.mem.Allocator, config: []const u8, output: 
     }
 }
 
-fn lsFilesCommand(repo: Repo, args: []const []const u8, quote_path: bool, output: *std.Io.Writer) !void {
+fn lsFilesCommand(repo: Repo, invocation: cli.Invocation, output: *std.Io.Writer) !void {
+    const args = invocation.args;
+    const quote_path = invocation.quote_path;
     var others = false;
+    var ignored_only = false;
+    var show_directory = false;
+    var unmerged = false;
     var exclude_standard = false;
+    var exclude_from: ?[]const u8 = invocation.excludes_file;
     var nul_terminated = false;
     var pathspec_buf: [diff.max_pathspecs][]const u8 = @splat("");
     var pathspec_len: usize = 0;
@@ -2112,10 +2420,18 @@ fn lsFilesCommand(repo: Repo, args: []const []const u8, quote_path: bool, output
             saw_dash_dash = true;
             break;
         }
-        if (std.mem.eql(u8, arg, "--others")) {
+        if (std.mem.eql(u8, arg, "--others") or std.mem.eql(u8, arg, "-o")) {
             others = true;
+        } else if (std.mem.eql(u8, arg, "--ignored") or std.mem.eql(u8, arg, "-i")) {
+            ignored_only = true;
+        } else if (std.mem.eql(u8, arg, "--directory")) {
+            show_directory = true;
+        } else if (std.mem.eql(u8, arg, "-u")) {
+            unmerged = true;
         } else if (std.mem.eql(u8, arg, "--exclude-standard")) {
             exclude_standard = true;
+        } else if (std.mem.startsWith(u8, arg, "--exclude-from=")) {
+            exclude_from = arg["--exclude-from=".len..];
         } else if (std.mem.eql(u8, arg, "-z")) {
             nul_terminated = true;
         } else if (arg[0] != '-') {
@@ -2125,29 +2441,53 @@ fn lsFilesCommand(repo: Repo, args: []const []const u8, quote_path: bool, output
         }
     }
     if (!saw_dash_dash) pathspec_args = pathspec_buf[0..pathspec_len];
-    const pathspecs = try diff.Pathspecs.parse(pathspec_args);
+    const pathspecs = try diff.Pathspecs.parseWithLiteral(pathspec_args, invocation.literal_pathspecs);
+
+    if (unmerged) {
+        const idx = worktree.indexBorrowed(repo) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        defer idx.deinit(repo.allocator);
+        for (idx.entries) |entry| {
+            if (entry.stage == 0) continue;
+            if (pathspecs.len > 0 and !try pathspecs.matches(entry.path)) continue;
+            try output.print("{o:0>6} {s} {d}\t", .{ entry.mode, objects.formatOid(entry.oid), entry.stage });
+            if (nul_terminated) {
+                try output.writeAll(entry.path);
+                try output.writeByte(0);
+            } else {
+                try writePathOpts(output, entry.path, quote_path, false);
+                try output.writeByte('\n');
+            }
+        }
+        return;
+    }
 
     if (!others) {
         try worktree.streamLsFiles(repo, &pathspecs, nul_terminated, quote_path, output);
         return;
     }
 
-    const idx = try worktree.indexBorrowed(repo);
-    defer idx.deinit(repo.allocator);
+    const idx = worktree.indexBorrowed(repo) catch |err| switch (err) {
+        error.FileNotFound => worktree.BorrowedIndex{ .backing = &.{}, .entries = &.{}, .mtime_ns = 0, .root_tree_oid = null },
+        else => return err,
+    };
+    defer if (idx.backing.len > 0) idx.deinit(repo.allocator);
     ensureSorted(idx.entries);
 
-    var matcher = try ignore.Matcher.init(repo);
+    var matcher = try ignore.Matcher.initWithExcludes(repo, exclude_from);
     defer matcher.deinit();
-    var untracked: std.ArrayList([]u8) = .empty;
+    var results: std.ArrayList([]u8) = .empty;
     defer {
-        for (untracked.items) |path| repo.allocator.free(path);
-        untracked.deinit(repo.allocator);
+        for (results.items) |path| repo.allocator.free(path);
+        results.deinit(repo.allocator);
     }
 
     var walker = try repo.dir.walk(repo.allocator);
     defer Repo.finishWalk(&walker, repo.io);
     var visited: usize = 0;
-    var nested_buf: [4096]u8 = undefined;
+    var nested_buf: [4096]u8 = @splat(0);
     while (try walker.next(repo.io)) |entry| {
         visited += 1;
         if (visited > worktree.max_entries) return error.TooManyFiles;
@@ -2164,25 +2504,50 @@ fn lsFilesCommand(repo: Repo, args: []const []const u8, quote_path: bool, output
                 } else |_| {}
             } else |_| {}
         }
-        if (exclude_standard and try matcher.isIgnored(entry.path, entry.kind == .directory)) {
-            if (entry.kind == .directory) walker.leave(repo.io);
+        const is_dir = entry.kind == .directory;
+        const is_ign = if (exclude_standard or exclude_from != null)
+            try isIgnoredWithAncestors(&matcher, entry.path, is_dir)
+        else
+            false;
+        if (ignored_only) {
+            if (is_dir) {
+                if (is_ign and show_directory) {
+                    walker.leave(repo.io);
+                    if (pathspecs.len > 0 and !try pathspecs.matches(entry.path)) continue;
+                    if (results.items.len >= worktree.max_entries) return error.TooManyFiles;
+                    try results.ensureUnusedCapacity(repo.allocator, 1);
+                    const owned = try repo.allocator.print("{s}/", .{entry.path});
+                    results.appendAssumeCapacity(owned);
+                }
+                continue;
+            }
+            if (!is_ign) continue;
+            if (pathspecs.len > 0 and !try pathspecs.matches(entry.path)) continue;
+            if (results.items.len >= worktree.max_entries) return error.TooManyFiles;
+            try results.ensureUnusedCapacity(repo.allocator, 1);
+            const owned = try repo.allocator.dupe(u8, entry.path);
+            results.appendAssumeCapacity(owned);
             continue;
         }
-        if (entry.kind == .directory) continue;
+        if (is_ign) {
+            if (is_dir) walker.leave(repo.io);
+            continue;
+        }
+        if (is_dir) continue;
         if (pathspecs.len > 0 and !try pathspecs.matches(entry.path)) continue;
-        if (untracked.items.len >= worktree.max_entries) return error.TooManyFiles;
-        try untracked.ensureUnusedCapacity(repo.allocator, 1);
+        if (results.items.len >= worktree.max_entries) return error.TooManyFiles;
+        try results.ensureUnusedCapacity(repo.allocator, 1);
         const owned = try repo.allocator.dupe(u8, entry.path);
-        untracked.appendAssumeCapacity(owned);
+        results.appendAssumeCapacity(owned);
     }
 
-    std.mem.sort([]u8, untracked.items, {}, struct {
+    std.mem.sort([]u8, results.items, {}, struct {
         fn less(_: void, a: []const u8, b: []const u8) bool {
             return std.mem.order(u8, a, b) == .lt;
         }
     }.less);
 
-    for (untracked.items) |path| {
+    for (results.items) |path| {
         if (nul_terminated) {
             try output.writeAll(path);
             try output.writeByte(0);
@@ -2254,22 +2619,54 @@ fn resolveTreeOid(repo: Repo, rev: []const u8) !objects.Oid {
     return error.TagChainTooDeep;
 }
 
-fn lsTreeCommand(repo: Repo, args: []const []const u8, quote_path: bool, output: *std.Io.Writer) !void {
+fn lsTreeCommand(repo: Repo, invocation: cli.Invocation, output: *std.Io.Writer) !void {
+    const args = invocation.args;
+    const quote_path = invocation.quote_path;
     var recursive = false;
     var name_only = false;
+    var nul_terminated = false;
     var rev: []const u8 = "";
-    for (args) |arg| {
+    var pathspec_args: []const []const u8 = &.{};
+    for (args, 0..) |arg, i| {
+        if (std.mem.eql(u8, arg, "--")) {
+            pathspec_args = args[i + 1 ..];
+            break;
+        }
         if (std.mem.eql(u8, arg, "-r")) {
             recursive = true;
         } else if (std.mem.eql(u8, arg, "--name-only")) {
             name_only = true;
+        } else if (std.mem.eql(u8, arg, "-z")) {
+            nul_terminated = true;
         } else {
             rev = arg;
         }
     }
 
     const root_tree = try resolveTreeOid(repo, rev);
-    try worktree.streamLsTree(repo, root_tree, recursive, name_only, quote_path, output);
+    if (!nul_terminated and pathspec_args.len == 0) {
+        try worktree.streamLsTree(repo, root_tree, recursive, name_only, quote_path, output);
+        return;
+    }
+
+    const pathspecs = try diff.Pathspecs.parseWithLiteral(pathspec_args, invocation.literal_pathspecs);
+    var iter = try worktree.TreeIter.initTree(repo, root_tree);
+    defer iter.deinit();
+    while (try iter.next()) |entry| {
+        if (!recursive and std.mem.findScalar(u8, entry.path, '/') != null) continue;
+        if (pathspecs.len > 0 and !try pathspecs.matches(entry.path)) continue;
+        if (!name_only) {
+            const kind_str: []const u8 = if (entry.mode == 0o40000) "tree" else if (entry.mode == 0o160000) "commit" else "blob";
+            try output.print("{o:0>6} {s} {s}\t", .{ entry.mode, kind_str, objects.formatOid(entry.oid) });
+        }
+        if (nul_terminated) {
+            try output.writeAll(entry.path);
+            try output.writeByte(0);
+        } else {
+            try writePathOpts(output, entry.path, quote_path, false);
+            try output.writeByte('\n');
+        }
+    }
 }
 
 fn hashSinglePath(repo: Repo, file_path: []const u8, write_object: bool, output: *std.Io.Writer) !void {
@@ -2872,12 +3269,14 @@ fn pullCommand(repo: Repo, args: []const []const u8) !u8 {
     return error.NonFastForward;
 }
 
-fn diffCommand(repo: Repo, args: []const []const u8, quote_path: bool, output: *std.Io.Writer) !u8 {
-    var revs: [2][]const u8 = .{ "", "" };
+fn diffCommand(repo: Repo, invocation: cli.Invocation, output: *std.Io.Writer) !u8 {
+    const args = invocation.args;
+    var revs: [2][]const u8 = @splat("");
     var rev_count: usize = 0;
     var pathspec_args: []const []const u8 = &.{};
-    var opts: diff.DiffOptions = .{ .quote_path = quote_path };
+    var opts: diff.DiffOptions = .{ .quote_path = invocation.quote_path };
     var filter_unmerged = false;
+    var no_index = false;
     var after_end_of_options = false;
     for (args, 0..) |arg, i| {
         if (std.mem.eql(u8, arg, "--")) {
@@ -2900,17 +3299,38 @@ fn diffCommand(repo: Repo, args: []const []const u8, quote_path: bool, output: *
             opts.mode = .stat;
         } else if (std.mem.eql(u8, arg, "--shortstat")) {
             opts.mode = .shortstat;
+        } else if (std.mem.eql(u8, arg, "--numstat")) {
+            opts.mode = .numstat;
+        } else if (std.mem.eql(u8, arg, "--raw")) {
+            opts.mode = .raw;
+        } else if (std.mem.eql(u8, arg, "--patch")) {
+            opts.mode = .patch;
         } else if (std.mem.eql(u8, arg, "--quiet")) {
             opts.quiet = true;
         } else if (std.mem.eql(u8, arg, "-z")) {
             opts.nul_terminated = true;
+        } else if (std.mem.eql(u8, arg, "--no-abbrev")) {
+            opts.no_abbrev = true;
+        } else if (std.mem.eql(u8, arg, "-w")) {
+            opts.ignore_all_space = true;
+        } else if (std.mem.eql(u8, arg, "--no-index")) {
+            no_index = true;
         } else if (std.mem.eql(u8, arg, "--name-only")) {
             opts.mode = .name_only;
         } else if (std.mem.eql(u8, arg, "--name-status")) {
             opts.mode = .name_status;
         } else if (std.mem.eql(u8, arg, "--diff-filter=U")) {
             filter_unmerged = true;
-        } else if (std.mem.eql(u8, arg, "--no-renames") or std.mem.eql(u8, arg, "--no-color")) {
+        } else if (std.mem.eql(u8, arg, "--diff-filter=R") or std.mem.eql(u8, arg, "--diff-filter=RC")) {
+            opts.filter_renames_only = true;
+        } else if (std.mem.eql(u8, arg, "--no-renames") or
+            std.mem.eql(u8, arg, "--no-color") or
+            std.mem.eql(u8, arg, "--no-ext-diff") or
+            std.mem.eql(u8, arg, "--no-textconv") or
+            std.mem.eql(u8, arg, "--src-prefix=a/") or
+            std.mem.eql(u8, arg, "--dst-prefix=b/") or
+            std.mem.eql(u8, arg, "-M"))
+        {
             continue;
         } else if (arg[0] != '-') {
             if (rev_count >= 2) return error.InvalidArguments;
@@ -2918,21 +3338,206 @@ fn diffCommand(repo: Repo, args: []const []const u8, quote_path: bool, output: *
             rev_count += 1;
         }
     }
+    if (no_index) {
+        var target_file: ?[]const u8 = null;
+        if (rev_count == 2 and std.mem.eql(u8, revs[0], "/dev/null")) {
+            target_file = revs[1];
+        } else if (rev_count == 1 and std.mem.eql(u8, revs[0], "/dev/null") and pathspec_args.len == 1) {
+            target_file = pathspec_args[0];
+        } else if (rev_count == 0 and pathspec_args.len == 2 and std.mem.eql(u8, pathspec_args[0], "/dev/null")) {
+            target_file = pathspec_args[1];
+        }
+        const path = target_file orelse return error.InvalidArguments;
+        const has_diff = try diff.diffNoIndex(repo, path, opts.quote_path, output);
+        return if (has_diff) 1 else 0;
+    }
     if (filter_unmerged) {
         try merge.unmergedPaths(repo, opts.nul_terminated, output);
         return 0;
     }
-    var range_buf: [cli.max_arg_bytes * 2 + 2]u8 = undefined;
+    var range_buf: [cli.max_arg_bytes * 2 + 2]u8 = @splat(0);
     const rev_arg: ?[]const u8 = switch (rev_count) {
         0 => null,
         1 => revs[0],
         2 => std.mem.print(&range_buf, "{s}..{s}", .{ revs[0], revs[1] }) catch return error.InvalidArguments,
         else => return error.InvalidArguments,
     };
-    const pathspecs = try diff.Pathspecs.parse(pathspec_args);
+    const pathspecs = try diff.Pathspecs.parseWithLiteral(pathspec_args, invocation.literal_pathspecs);
     const has_diff = try diff.runDiff(repo, rev_arg, &pathspecs, opts, output);
     if (opts.quiet) return if (has_diff) 1 else 0;
     return 0;
+}
+
+fn checkIgnoreCommand(repo: Repo, invocation: cli.Invocation, output: *std.Io.Writer) !u8 {
+    var quiet = false;
+    var nul_terminated = false;
+    for (invocation.args) |arg| {
+        if (std.mem.eql(u8, arg, "-q") or std.mem.eql(u8, arg, "--quiet")) {
+            quiet = true;
+        } else if (std.mem.eql(u8, arg, "-z")) {
+            nul_terminated = true;
+        }
+    }
+    const stdin = std.Io.File.stdin();
+    const bytes = try readBoundedFile(repo.allocator, repo.io, stdin, 16 * 1024 * 1024);
+    defer repo.allocator.free(bytes);
+
+    var matcher = try ignore.Matcher.initWithExcludes(repo, invocation.excludes_file);
+    defer matcher.deinit();
+
+    const delim: u8 = if (nul_terminated) 0 else '\n';
+    var parts = std.mem.splitScalar(u8, bytes, delim);
+    var matched_any = false;
+    var count: usize = 0;
+    while (parts.next()) |raw| {
+        const trimmed = if (nul_terminated) raw else std.mem.trimEnd(u8, raw, "\r");
+        if (trimmed.len == 0) continue;
+        count += 1;
+        if (count > worktree.max_entries) return error.TooManyFiles;
+        const is_dir = trimmed[trimmed.len - 1] == '/';
+        const normalized = std.mem.trimEnd(u8, trimmed, "/");
+        if (normalized.len == 0) continue;
+        if (try isIgnoredWithAncestors(&matcher, normalized, is_dir)) {
+            matched_any = true;
+            if (!quiet) {
+                try output.writeAll(trimmed);
+                try output.writeByte(delim);
+            }
+        }
+    }
+    return if (matched_any) 0 else 1;
+}
+
+const AttrEntry = struct {
+    name: []const u8,
+    value: []const u8,
+};
+
+fn applyAttrFile(
+    allocator: std.mem.Allocator,
+    data: []const u8,
+    rel_path: []const u8,
+    attrs: *std.ArrayList(AttrEntry),
+) !void {
+    const basename = if (std.mem.findScalarLast(u8, rel_path, '/')) |slash| rel_path[slash + 1 ..] else rel_path;
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        if (std.mem.startsWith(u8, line, "[attr]")) continue;
+        const sep_idx = std.mem.findAny(u8, line, " \t") orelse continue;
+        const raw_pat = line[0..sep_idx];
+        const pat = if (raw_pat.len > 0 and raw_pat[0] == '/') raw_pat[1..] else raw_pat;
+        const candidate = if (std.mem.findScalar(u8, raw_pat, '/') != null) rel_path else basename;
+        if (!(try ignore.matches(pat, candidate))) continue;
+
+        var tokens = std.mem.tokenizeAny(u8, line[sep_idx + 1 ..], " \t");
+        while (tokens.next()) |tok| {
+            var name: []const u8 = tok;
+            var val: []const u8 = "set";
+            if (tok[0] == '-' and tok.len > 1) {
+                name = tok[1..];
+                val = "unset";
+            } else if (tok[0] == '!' and tok.len > 1) {
+                name = tok[1..];
+                val = "unspecified";
+            } else if (std.mem.findScalar(u8, tok, '=')) |eq_pos| {
+                name = tok[0..eq_pos];
+                val = tok[eq_pos + 1 ..];
+            }
+            if (name.len == 0) continue;
+            var updated = false;
+            for (attrs.items) |*item| {
+                if (std.mem.eql(u8, item.name, name)) {
+                    item.value = val;
+                    updated = true;
+                    break;
+                }
+            }
+            if (!updated) {
+                if (attrs.items.len >= 256) return error.TooManyEntries;
+                try attrs.append(allocator, .{ .name = name, .value = val });
+            }
+        }
+    }
+}
+
+fn checkAttrCommand(repo: Repo, invocation: cli.Invocation, output: *std.Io.Writer) !void {
+    var nul_terminated = false;
+    for (invocation.args) |arg| {
+        if (std.mem.eql(u8, arg, "-z")) nul_terminated = true;
+    }
+    const stdin = std.Io.File.stdin();
+    const bytes = try readBoundedFile(repo.allocator, repo.io, stdin, 16 * 1024 * 1024);
+    defer repo.allocator.free(bytes);
+
+    const info_attrs: ?[]u8 = repo.read("info/attributes") catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    defer if (info_attrs) |b| repo.allocator.free(b);
+
+    var attr_cache: std.StringHashMapUnmanaged(?[]u8) = .empty;
+    defer {
+        var it = attr_cache.iterator();
+        while (it.next()) |entry| {
+            repo.allocator.free(entry.key_ptr.*);
+            if (entry.value_ptr.*) |buf| repo.allocator.free(buf);
+        }
+        attr_cache.deinit(repo.allocator);
+    }
+
+    const delim: u8 = if (nul_terminated) 0 else '\n';
+    var parts = std.mem.splitScalar(u8, bytes, delim);
+    var count: usize = 0;
+    var path_buf: [4096]u8 = @splat(0);
+    while (parts.next()) |raw| {
+        const path = if (nul_terminated) raw else std.mem.trimEnd(u8, raw, "\r");
+        if (path.len == 0) continue;
+        count += 1;
+        if (count > worktree.max_entries) return error.TooManyFiles;
+
+        var attrs: std.ArrayList(AttrEntry) = .empty;
+        defer attrs.deinit(repo.allocator);
+
+        var base: usize = 0;
+        for (0..64) |_| {
+            const prefix = path[0..base];
+            const cached = attr_cache.get(prefix) orelse blk: {
+                const attr_path = std.mem.print(&path_buf, "{s}.gitattributes", .{prefix}) catch break :blk null;
+                const loaded: ?[]u8 = load_blk: {
+                    const p = worktree.parent(repo, attr_path, false) catch break :load_blk null;
+                    defer p.dir.close(repo.io);
+                    break :load_blk p.dir.readFileAlloc(repo.io, p.name, repo.allocator, .limited(1024 * 1024)) catch null;
+                };
+                const key = try repo.allocator.dupe(u8, prefix);
+                errdefer repo.allocator.free(key);
+                try attr_cache.put(repo.allocator, key, loaded);
+                break :blk loaded;
+            };
+            if (cached) |data| {
+                try applyAttrFile(repo.allocator, data, path[base..], &attrs);
+            }
+            const slash = std.mem.findScalarPos(u8, path, base, '/') orelse break;
+            base = slash + 1;
+        }
+        if (info_attrs) |data| {
+            try applyAttrFile(repo.allocator, data, path, &attrs);
+        }
+
+        for (attrs.items) |attr| {
+            if (nul_terminated) {
+                try output.writeAll(path);
+                try output.writeByte(0);
+                try output.writeAll(attr.name);
+                try output.writeByte(0);
+                try output.writeAll(attr.value);
+                try output.writeByte(0);
+            } else {
+                try output.print("{s}: {s}: {s}\n", .{ path, attr.name, attr.value });
+            }
+        }
+    }
 }
 
 fn readBoundedFile(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File, max_bytes: usize) ![]u8 {

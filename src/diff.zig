@@ -1296,6 +1296,8 @@ pub const DiffMode = enum {
     shortstat,
     name_only,
     name_status,
+    numstat,
+    raw,
 };
 
 pub const DiffOptions = struct {
@@ -1304,6 +1306,9 @@ pub const DiffOptions = struct {
     quote_path: bool = true,
     quiet: bool = false,
     nul_terminated: bool = false,
+    no_abbrev: bool = false,
+    ignore_all_space: bool = false,
+    filter_renames_only: bool = false,
 };
 
 fn changeStatusChar(old_mode: ?u32, new_mode: ?u32) u8 {
@@ -1380,6 +1385,109 @@ fn appendFileStat(
     });
 }
 
+fn stripAllSpaceAlloc(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
+    var out = try allocator.alloc(u8, data.len);
+    errdefer allocator.free(out);
+    var len: usize = 0;
+    for (data) |b| {
+        if (b == ' ' or b == '\t' or b == '\r') continue;
+        out[len] = b;
+        len += 1;
+    }
+    return allocator.realloc(out, len);
+}
+
+fn writeRawEntry(
+    old_mode: ?u32,
+    new_mode: ?u32,
+    old_oid: objects.Oid,
+    new_oid: objects.Oid,
+    path: []const u8,
+    opts: DiffOptions,
+    writer: *std.Io.Writer,
+) !void {
+    const om: u32 = old_mode orelse 0;
+    const nm: u32 = new_mode orelse 0;
+    const old_hex = objects.formatOid(if (old_mode != null) old_oid else zero_oid);
+    const new_hex = objects.formatOid(if (new_mode != null) new_oid else zero_oid);
+    const oid_len: usize = if (opts.no_abbrev) 40 else 7;
+    const status_ch = changeStatusChar(old_mode, new_mode);
+    try writer.print(":{o:0>6} {o:0>6} {s} {s} {c}", .{
+        om,
+        nm,
+        old_hex[0..oid_len],
+        new_hex[0..oid_len],
+        status_ch,
+    });
+    if (opts.nul_terminated) {
+        try writer.writeByte(0);
+        try writer.writeAll(path);
+        try writer.writeByte(0);
+    } else {
+        try writer.writeByte('\t');
+        try writePath(writer, path, opts.quote_path);
+        try writer.writeByte('\n');
+    }
+}
+
+fn writeNumstatEntry(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    same_oid: bool,
+    old_data: []const u8,
+    new_data: []const u8,
+    opts: DiffOptions,
+    writer: *std.Io.Writer,
+) !void {
+    const binary = !same_oid and (isBinary(old_data) or isBinary(new_data));
+    if (binary) {
+        try writer.writeAll("-\t-\t");
+    } else if (same_oid) {
+        try writer.writeAll("0\t0\t");
+    } else {
+        var ins: usize = 0;
+        var del: usize = 0;
+        if (opts.ignore_all_space) {
+            const old_clean = try stripAllSpaceAlloc(allocator, old_data);
+            defer allocator.free(old_clean);
+            const new_clean = try stripAllSpaceAlloc(allocator, new_data);
+            defer allocator.free(new_clean);
+            if (std.mem.eql(u8, old_clean, new_clean)) {
+                try writer.writeAll("0\t0\t");
+            } else {
+                const trimmed = trimCommonBytes(old_clean, new_clean, 0);
+                const old_lines = try splitLines(allocator, trimmed.old_slice);
+                defer allocator.free(old_lines);
+                const new_lines = try splitLines(allocator, trimmed.new_slice);
+                defer allocator.free(new_lines);
+                var ld = try diffLines(allocator, old_lines, new_lines);
+                defer ld.deinit(allocator);
+                ins = ld.insertions;
+                del = ld.deletions;
+                try writer.print("{d}\t{d}\t", .{ ins, del });
+            }
+        } else {
+            const trimmed = trimCommonBytes(old_data, new_data, 0);
+            const old_lines = try splitLines(allocator, trimmed.old_slice);
+            defer allocator.free(old_lines);
+            const new_lines = try splitLines(allocator, trimmed.new_slice);
+            defer allocator.free(new_lines);
+            var ld = try diffLines(allocator, old_lines, new_lines);
+            defer ld.deinit(allocator);
+            ins = ld.insertions;
+            del = ld.deletions;
+            try writer.print("{d}\t{d}\t", .{ ins, del });
+        }
+    }
+    if (opts.nul_terminated) {
+        try writer.writeAll(path);
+        try writer.writeByte(0);
+    } else {
+        try writePath(writer, path, opts.quote_path);
+        try writer.writeByte('\n');
+    }
+}
+
 fn diffEntriesAgainstWorktree(
     repo: Repo,
     entries: []const worktree.Entry,
@@ -1388,6 +1496,7 @@ fn diffEntriesAgainstWorktree(
     opts: DiffOptions,
     writer: *std.Io.Writer,
 ) !bool {
+    if (opts.filter_renames_only) return false;
     var dir_cache = worktree.DirCache.init(repo);
     defer dir_cache.deinit();
 
@@ -1440,7 +1549,11 @@ fn diffEntriesAgainstWorktree(
                 }
                 continue;
             },
-            .patch, .stat, .shortstat => {},
+            .raw => {
+                try writeRawEntry(entry.mode, new_mode, entry.oid, new_oid, entry.path, opts, writer);
+                continue;
+            },
+            .patch, .stat, .shortstat, .numstat => {},
         }
 
         const same_oid = new_mode != null and std.mem.eql(u8, &new_oid, &entry.oid);
@@ -1459,7 +1572,9 @@ fn diffEntriesAgainstWorktree(
             try repo.allocator.alloc(u8, 0);
         defer repo.allocator.free(new_data);
 
-        if (opts.mode == .stat or opts.mode == .shortstat) {
+        if (opts.mode == .numstat) {
+            try writeNumstatEntry(repo.allocator, entry.path, same_oid, old_data, new_data, opts, writer);
+        } else if (opts.mode == .stat or opts.mode == .shortstat) {
             try appendFileStat(
                 repo.allocator,
                 &stats,
@@ -1535,6 +1650,7 @@ fn emitTreeChanges(
     opts: DiffOptions,
     writer: *std.Io.Writer,
 ) !bool {
+    if (opts.filter_renames_only) return false;
     if (opts.quiet) return changes.len > 0;
     switch (opts.mode) {
         .patch => try emitTreeChangesDiff(repo, changes, opts.quote_path, writer),
@@ -1565,8 +1681,62 @@ fn emitTreeChanges(
                 }
             }
         },
+        .raw => {
+            for (changes) |ch| {
+                try writeRawEntry(ch.old_mode, ch.new_mode, ch.old_oid, ch.new_oid, ch.path, opts, writer);
+            }
+        },
+        .numstat => {
+            for (changes) |ch| {
+                const same_oid = std.mem.eql(u8, &ch.old_oid, &ch.new_oid);
+                const old_data = if (ch.old_mode == null or same_oid)
+                    try repo.allocator.alloc(u8, 0)
+                else
+                    try loadBlobBytes(repo, ch.old_oid);
+                defer repo.allocator.free(old_data);
+
+                const new_data = if (ch.new_mode == null or same_oid)
+                    try repo.allocator.alloc(u8, 0)
+                else
+                    try loadBlobBytes(repo, ch.new_oid);
+                defer repo.allocator.free(new_data);
+
+                try writeNumstatEntry(repo.allocator, ch.path, same_oid, old_data, new_data, opts, writer);
+            }
+        },
     }
     return changes.len > 0;
+}
+
+/// Runs `git diff --no-index /dev/null <path>` for an untracked working-tree file.
+/// Returns true iff the file exists and was emitted.
+pub fn diffNoIndex(
+    repo: Repo,
+    file_path: []const u8,
+    quote_path: bool,
+    writer: *std.Io.Writer,
+) !bool {
+    var dir_cache = worktree.DirCache.init(repo);
+    defer dir_cache.deinit();
+    const stat = try repo.dir.statFile(repo.io, file_path, .{ .follow_symlinks = false });
+    const actual_mode: u32 = switch (stat.kind) {
+        .sym_link => 0o120000,
+        .file => if ((stat.permissions.toMode() & 0o111) != 0) 0o100755 else 0o100644,
+        else => return error.InvalidPath,
+    };
+    const new_data = try readWorktreeBytes(repo, &dir_cache, file_path, actual_mode);
+    defer repo.allocator.free(new_data);
+    const new_oid = try objects.hash(.blob, new_data);
+    try writeFileDiff(repo.allocator, .{
+        .path = file_path,
+        .old_mode = null,
+        .new_mode = actual_mode,
+        .old_oid = zero_oid,
+        .new_oid = new_oid,
+        .old_data = "",
+        .new_data = new_data,
+    }, quote_path, writer);
+    return true;
 }
 
 /// Runs `git diff` for index-vs-worktree, `--cached`/`--staged`, `a...b`, `a..b`, or `<rev>`-vs-worktree.
@@ -1745,6 +1915,11 @@ pub const ShowOptions = struct {
     stat: bool = false,
     patch: bool = true,
     pretty_tformat_short_iso: bool = false,
+    format_empty: bool = false,
+    name_status: bool = false,
+    nul_terminated: bool = false,
+    filter_renames_only: bool = false,
+    ignore_all_space: bool = false,
     quote_path: bool = true,
 };
 
@@ -1975,7 +2150,8 @@ pub fn runShow(
     const rev = rev_arg orelse "HEAD";
     if (std.mem.findScalar(u8, rev, ':')) |colon| {
         const rev_part = if (colon == 0) "HEAD" else rev[0..colon];
-        const path_part = rev[colon + 1 ..];
+        var path_part = rev[colon + 1 ..];
+        if (std.mem.startsWith(u8, path_part, "./")) path_part = path_part[2..];
         const resolved = try graph.resolveRev(repo, rev_part);
         const peeled = try graph.peelObject(repo, resolved);
         defer repo.allocator.free(peeled.object.data);
@@ -1993,7 +2169,9 @@ pub fn runShow(
     const commit = try graph.parseCommit(peeled.object.data);
     const hex = objects.formatOid(peeled.oid);
 
-    if (opts.pretty_tformat_short_iso) {
+    if (opts.format_empty) {
+        // Suppress commit header when --format= is specified
+    } else if (opts.pretty_tformat_short_iso) {
         var date_buf: [32]u8 = undefined;
         const iso_date = try formatIsoStrict(commit.author_time, commit.author_tz, &date_buf);
         const end_subject = std.mem.findScalar(u8, commit.message, '\n') orelse commit.message.len;
@@ -2013,7 +2191,7 @@ pub fn runShow(
         }
     }
 
-    if (!opts.stat and !opts.patch) return;
+    if (!opts.stat and !opts.patch and !opts.name_status) return;
 
     const parent_tree_oid: ?objects.Oid = if (commit.parent_count > 0)
         try resolveCommitTreeOid(repo, commit.parents[0])
@@ -2023,13 +2201,20 @@ pub fn runShow(
     const changes = try diffTreeObjects(repo, parent_tree_oid, commit.tree, pathspecs);
     defer freeTreeChanges(repo.allocator, changes);
 
-    if (opts.stat and opts.patch) {
+    if (opts.name_status) {
+        _ = try emitTreeChanges(repo, changes, .{
+            .mode = .name_status,
+            .quote_path = opts.quote_path,
+            .nul_terminated = opts.nul_terminated,
+            .filter_renames_only = opts.filter_renames_only,
+        }, writer);
+    } else if (opts.stat and opts.patch) {
         const sep = if (opts.pretty_tformat_short_iso) "---\n" else "\n";
         try emitDiffStatAndPatch(repo, changes, opts.quote_path, sep, writer);
     } else if (opts.stat) {
         try emitDiffStat(repo, changes, opts.quote_path, "\n", false, writer);
     } else if (opts.patch and changes.len > 0) {
-        try writer.writeByte('\n');
+        if (!opts.format_empty) try writer.writeByte('\n');
         try emitTreeChangesDiff(repo, changes, opts.quote_path, writer);
     }
 }
@@ -2341,20 +2526,30 @@ pub const LogDiffMode = enum {
 
 /// Emits a per-commit diff summary (diffstat, name-only, or name-status) comparing
 /// `commit_oid`'s first parent tree (or an empty tree for a root commit) to its tree.
-pub fn writeCommitDiff(
+pub const LogDiffFlags = struct {
+    stat: bool = false,
+    name_only: bool = false,
+    name_status: bool = false,
+    raw: bool = false,
+    numstat: bool = false,
+    nul_terminated: bool = false,
+    quote_path: bool = true,
+
+    pub fn any(self: LogDiffFlags) bool {
+        return self.stat or self.name_only or self.name_status or self.raw or self.numstat;
+    }
+};
+
+/// Emits a per-commit diff summary supporting combined `--raw --numstat -z` as used by Paseo.
+/// Returns true iff at least one file changed (and diff output was written).
+pub fn writeCommitDiffWithFlags(
     repo: Repo,
     commit_oid: objects.Oid,
-    mode: LogDiffMode,
+    flags: LogDiffFlags,
     pathspecs: *const Pathspecs,
-    quote_path: bool,
     writer: *std.Io.Writer,
-) !void {
-    const diff_mode: DiffMode = switch (mode) {
-        .none => return,
-        .stat => .stat,
-        .name_only => .name_only,
-        .name_status => .name_status,
-    };
+) !bool {
+    if (!flags.any()) return false;
 
     const peeled = try graph.peelObject(repo, commit_oid);
     defer repo.allocator.free(peeled.object.data);
@@ -2368,12 +2563,64 @@ pub fn writeCommitDiff(
 
     const changes = try diffTreeObjects(repo, parent_tree_oid, header.tree, pathspecs);
     defer freeTreeChanges(repo.allocator, changes);
-    if (changes.len == 0) return;
+    if (changes.len == 0) return false;
 
-    _ = try emitTreeChanges(repo, changes, .{
-        .mode = diff_mode,
-        .quote_path = quote_path,
-    }, writer);
+    if (flags.nul_terminated and (flags.raw or flags.numstat)) {
+        try writer.writeByte('\n');
+    }
+    if (flags.raw) {
+        _ = try emitTreeChanges(repo, changes, .{
+            .mode = .raw,
+            .quote_path = flags.quote_path,
+            .nul_terminated = flags.nul_terminated,
+        }, writer);
+    }
+    if (flags.numstat) {
+        _ = try emitTreeChanges(repo, changes, .{
+            .mode = .numstat,
+            .quote_path = flags.quote_path,
+            .nul_terminated = flags.nul_terminated,
+        }, writer);
+    }
+    if (flags.stat) {
+        _ = try emitTreeChanges(repo, changes, .{
+            .mode = .stat,
+            .quote_path = flags.quote_path,
+            .nul_terminated = flags.nul_terminated,
+        }, writer);
+    }
+    if (flags.name_only) {
+        _ = try emitTreeChanges(repo, changes, .{
+            .mode = .name_only,
+            .quote_path = flags.quote_path,
+            .nul_terminated = flags.nul_terminated,
+        }, writer);
+    }
+    if (flags.name_status) {
+        _ = try emitTreeChanges(repo, changes, .{
+            .mode = .name_status,
+            .quote_path = flags.quote_path,
+            .nul_terminated = flags.nul_terminated,
+        }, writer);
+    }
+    return true;
+}
+
+pub fn writeCommitDiff(
+    repo: Repo,
+    commit_oid: objects.Oid,
+    mode: LogDiffMode,
+    pathspecs: *const Pathspecs,
+    quote_path: bool,
+    writer: *std.Io.Writer,
+) !void {
+    const flags: LogDiffFlags = switch (mode) {
+        .none => return,
+        .stat => .{ .stat = true, .quote_path = quote_path },
+        .name_only => .{ .name_only = true, .quote_path = quote_path },
+        .name_status => .{ .name_status = true, .quote_path = quote_path },
+    };
+    _ = try writeCommitDiffWithFlags(repo, commit_oid, flags, pathspecs, writer);
 }
 
 test "Pathspecs supports positive, exclude, icase, and glob semantics" {

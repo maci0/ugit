@@ -47,6 +47,8 @@ pub const Command = enum {
     ls_remote,
     push,
     version,
+    check_ignore,
+    check_attr,
 };
 
 pub const ConfigOverride = struct {
@@ -639,7 +641,20 @@ fn validateDiff(args: []const []const u8) ParseError!void {
         "--name-only",
         "--name-status",
         "--diff-filter=U",
+        "--diff-filter=R",
+        "--diff-filter=RC",
         "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "-M",
+        "-w",
+        "--patch",
+        "--numstat",
+        "--raw",
+        "--no-abbrev",
+        "--no-index",
     };
     var operand_count: usize = 0;
     var after_end_of_options = false;
@@ -824,10 +839,28 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
     switch (command) {
         .status => {
             const split = splitDashDash(args);
-            const has_porcelain = isOneOf("--porcelain", split.head);
+            const has_porcelain = isOneOf("--porcelain", split.head) or
+                isOneOf("--porcelain=v1", split.head) or
+                isOneOf("--porcelain=v2", split.head);
             const has_short = isOneOf("--short", split.head);
             if (!has_porcelain and !has_short) return error.InvalidArguments;
-            if (try operands(split.head, &.{ "--porcelain", "-b", "--ignored", "--short", "--branch" }, &.{}) != 0) {
+            const status_flags: []const []const u8 = &.{
+                "--porcelain",
+                "--porcelain=v1",
+                "--porcelain=v2",
+                "-b",
+                "--ignored",
+                "--short",
+                "--branch",
+                "-z",
+                "--ahead-behind",
+                "--no-ahead-behind",
+                "--untracked-files=normal",
+                "--untracked-files=all",
+                "--untracked-files=no",
+                "--ignore-submodules=none",
+            };
+            if (try operands(split.head, status_flags, &.{}) != 0) {
                 return error.InvalidArguments;
             }
         },
@@ -894,6 +927,17 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
                 "--patch",
                 "--pretty=tformat:%h %ad %s",
                 "--date=iso-strict",
+                "--format=",
+                "--diff-merges=first-parent",
+                "--name-status",
+                "-z",
+                "-M",
+                "--diff-filter=R",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "-w",
             };
             if (try operands(split.head, show_flags, &.{}) > 1) {
                 return error.InvalidArguments;
@@ -904,13 +948,18 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
             const split = splitDashDash(args);
             const ls_files_flags: []const []const u8 = &.{
                 "--others",
+                "-o",
+                "--ignored",
+                "-i",
+                "--directory",
+                "-u",
                 "--exclude-standard",
                 "-z",
             };
             if (split.tail != null) {
-                if (try operands(split.head, ls_files_flags, &.{}) != 0) return error.InvalidArguments;
+                if (try operands(split.head, ls_files_flags, &.{"--exclude-from="}) != 0) return error.InvalidArguments;
             } else {
-                _ = try operands(split.head, ls_files_flags, &.{});
+                _ = try operands(split.head, ls_files_flags, &.{"--exclude-from="});
             }
         },
         .show_ref => {
@@ -922,7 +971,8 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
         },
         .tag => try validateTag(args),
         .ls_tree => {
-            if (try operands(args, &.{ "-r", "--name-only" }, &.{}) != 1) {
+            const split = splitDashDash(args);
+            if (try operands(split.head, &.{ "-r", "--name-only", "-z" }, &.{}) != 1) {
                 return error.InvalidArguments;
             }
         },
@@ -960,6 +1010,14 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
         .ls_remote => try validateLsRemote(args),
         .push => try validatePush(args),
         .version => if (args.len != 0) return error.InvalidArguments,
+        .check_ignore => {
+            if (try operands(args, &.{ "--stdin", "-z", "-q", "--quiet" }, &.{}) != 0) return error.InvalidArguments;
+            if (!isOneOf("--stdin", args)) return error.InvalidArguments;
+        },
+        .check_attr => {
+            if (try operands(args, &.{ "--all", "-z", "--stdin" }, &.{}) != 0) return error.InvalidArguments;
+            if (!isOneOf("--all", args) or !isOneOf("--stdin", args)) return error.InvalidArguments;
+        },
     }
 }
 
@@ -1147,6 +1205,7 @@ test "gitflow commands and flags are validated" {
         &.{ "tag", "-m", "release 1.0.0", "-a", "v1.0.0", "HEAD~1" },
         &.{ "tag", "-d", "v1.0.0" },
         &.{ "merge", "--ff-only", "origin/main" },
+        &.{ "ls-tree", "-z", "HEAD" },
     };
     for (valid) |args| _ = try parse(args);
 
@@ -1162,7 +1221,6 @@ test "gitflow commands and flags are validated" {
         &.{"ls-tree"},
         &.{ "ls-tree", "-r" },
         &.{ "ls-tree", "HEAD", "src" },
-        &.{ "ls-tree", "-z", "HEAD" },
         &.{"hash-object"},
         &.{ "hash-object", "-w" },
         &.{ "hash-object", "-w", "a", "b" },

@@ -225,7 +225,82 @@ const LogFormat = enum {
     oneline,
     subject,
     raw_body,
+    custom,
 };
+
+fn writeCommitCustomFormat(out: *std.Io.Writer, oid: objects.Oid, data: []const u8, spec: []const u8, nul_terminated: bool) !void {
+    const commit = try graph.parseCommit(data);
+    const hex = objects.formatOid(oid);
+    const end_subject = std.mem.find(u8, commit.message, "\n\n") orelse commit.message.len;
+    const subject = std.mem.trim(u8, commit.message[0..end_subject], "\r\n");
+    const body = if (end_subject < commit.message.len) commit.message[end_subject + 2 ..] else "";
+
+    var i: usize = 0;
+    while (i < spec.len) {
+        if (spec[i] != '%') {
+            try out.writeByte(spec[i]);
+            i += 1;
+            continue;
+        }
+        if (i + 1 >= spec.len) {
+            try out.writeByte('%');
+            break;
+        }
+        const next = spec[i + 1];
+        if (next == '%') {
+            try out.writeByte('%');
+            i += 2;
+        } else if (next == 'H') {
+            try out.writeAll(&hex);
+            i += 2;
+        } else if (next == 'h') {
+            try out.writeAll(hex[0..7]);
+            i += 2;
+        } else if (next == 's') {
+            var pos: usize = 0;
+            while (pos < subject.len) {
+                const nl = std.mem.findScalarPos(u8, subject, pos, '\n') orelse subject.len;
+                try out.writeAll(std.mem.trimEnd(u8, subject[pos..nl], "\r"));
+                if (nl == subject.len) break;
+                try out.writeByte(' ');
+                pos = nl + 1;
+            }
+            i += 2;
+        } else if (next == 'b') {
+            try out.writeAll(body);
+            i += 2;
+        } else if (next == 'B') {
+            try out.writeAll(commit.message);
+            i += 2;
+        } else if (next == 'a' and i + 2 < spec.len) {
+            const sub = spec[i + 2];
+            if (sub == 'n') {
+                try out.writeAll(commit.author);
+                i += 3;
+            } else if (sub == 'I') {
+                var date_buf: [32]u8 = undefined;
+                const iso = try diff.formatIsoStrict(commit.author_time, commit.author_tz, &date_buf);
+                try out.writeAll(iso);
+                i += 3;
+            } else if (sub == 't') {
+                try out.print("{d}", .{commit.author_time});
+                i += 3;
+            } else {
+                return error.UnsupportedFormat;
+            }
+        } else if (next == 'c' and i + 2 < spec.len and spec[i + 2] == 't') {
+            try out.print("{d}", .{commit.timestamp});
+            i += 3;
+        } else if (next == 'x' and i + 3 < spec.len) {
+            const byte = std.fmt.parseInt(u8, spec[i + 2 .. i + 4], 16) catch return error.UnsupportedFormat;
+            try out.writeByte(byte);
+            i += 4;
+        } else {
+            return error.UnsupportedFormat;
+        }
+    }
+    try out.writeByte(if (nul_terminated) 0 else '\n');
+}
 
 fn writeCommitSubject(out: *std.Io.Writer, data: []const u8) !void {
     const commit = try graph.parseCommit(data);
@@ -251,9 +326,10 @@ fn writeCommitRawBody(out: *std.Io.Writer, data: []const u8) !void {
 pub fn log(repo: Repo, args: []const []const u8, quote_path: bool, out: *std.Io.Writer) !void {
     var expression: []const u8 = "";
     var format: LogFormat = .moonraker;
+    var custom_format: []const u8 = "";
     var format_explicit = false;
     var oneline = false;
-    var log_diff_mode: diff.LogDiffMode = .none;
+    var diff_flags: diff.LogDiffFlags = .{ .quote_path = quote_path };
     var has_limit = false;
     var limit: usize = 100;
     var since_time: ?i64 = null;
@@ -279,12 +355,24 @@ pub fn log(repo: Repo, args: []const []const u8, quote_path: bool, out: *std.Io.
         } else if (std.mem.eql(u8, arg, "--oneline")) {
             oneline = true;
         } else if (std.mem.eql(u8, arg, "--stat")) {
-            log_diff_mode = .stat;
+            diff_flags.stat = true;
         } else if (std.mem.eql(u8, arg, "--name-only")) {
-            log_diff_mode = .name_only;
+            diff_flags.name_only = true;
         } else if (std.mem.eql(u8, arg, "--name-status")) {
-            log_diff_mode = .name_status;
-        } else if (std.mem.eql(u8, arg, "--no-color")) {
+            diff_flags.name_status = true;
+        } else if (std.mem.eql(u8, arg, "--raw")) {
+            diff_flags.raw = true;
+        } else if (std.mem.eql(u8, arg, "--numstat")) {
+            diff_flags.numstat = true;
+        } else if (std.mem.eql(u8, arg, "-z")) {
+            diff_flags.nul_terminated = true;
+        } else if (std.mem.eql(u8, arg, "--no-color") or
+            std.mem.eql(u8, arg, "--root") or
+            std.mem.eql(u8, arg, "--diff-merges=first-parent") or
+            std.mem.eql(u8, arg, "--no-show-signature") or
+            std.mem.eql(u8, arg, "--no-relative") or
+            std.mem.eql(u8, arg, "-M"))
+        {
             continue;
         } else if (std.mem.eql(u8, arg, "-1")) {
             limit = 1;
@@ -304,7 +392,8 @@ pub fn log(repo: Repo, args: []const []const u8, quote_path: bool, out: *std.Io.
             } else if (std.mem.eql(u8, spec, "%B")) {
                 format = .raw_body;
             } else {
-                return error.UnsupportedFormat;
+                format = .custom;
+                custom_format = spec;
             }
             format_explicit = true;
         } else if (std.mem.startsWith(u8, arg, "--since=")) {
@@ -315,7 +404,7 @@ pub fn log(repo: Repo, args: []const []const u8, quote_path: bool, out: *std.Io.
             has_limit = true;
         }
     }
-    const summary_mode = oneline or log_diff_mode != .none;
+    const summary_mode = oneline or diff_flags.any();
     if (summary_mode and !format_explicit) format = .oneline;
     const allow_single_rev = summary_mode or format != .moonraker or since_time != null or has_limit;
     if (allow_single_rev and !has_limit) limit = graph.max_commits;
@@ -466,20 +555,26 @@ pub fn log(repo: Repo, args: []const []const u8, quote_path: bool, out: *std.Io.
                     .moonraker => try writeCommitLog(out, nodes.items[idx].oid, object.data),
                     .oneline => {
                         try writeCommitOneline(out, nodes.items[idx].oid, object.data);
-                        if (log_diff_mode != .none) {
-                            try diff.writeCommitDiff(repo, nodes.items[idx].oid, log_diff_mode, &pathspecs, quote_path, out);
+                        if (diff_flags.any()) {
+                            _ = try diff.writeCommitDiffWithFlags(repo, nodes.items[idx].oid, diff_flags, &pathspecs, out);
                         }
                     },
                     .subject => {
                         try writeCommitSubject(out, object.data);
-                        if (log_diff_mode != .none) {
-                            try diff.writeCommitDiff(repo, nodes.items[idx].oid, log_diff_mode, &pathspecs, quote_path, out);
+                        if (diff_flags.any()) {
+                            _ = try diff.writeCommitDiffWithFlags(repo, nodes.items[idx].oid, diff_flags, &pathspecs, out);
                         }
                     },
                     .raw_body => {
                         try writeCommitRawBody(out, object.data);
-                        if (log_diff_mode != .none) {
-                            try diff.writeCommitDiff(repo, nodes.items[idx].oid, log_diff_mode, &pathspecs, quote_path, out);
+                        if (diff_flags.any()) {
+                            _ = try diff.writeCommitDiffWithFlags(repo, nodes.items[idx].oid, diff_flags, &pathspecs, out);
+                        }
+                    },
+                    .custom => {
+                        try writeCommitCustomFormat(out, nodes.items[idx].oid, object.data, custom_format, diff_flags.nul_terminated);
+                        if (diff_flags.any()) {
+                            _ = try diff.writeCommitDiffWithFlags(repo, nodes.items[idx].oid, diff_flags, &pathspecs, out);
                         }
                     },
                 }
