@@ -2661,11 +2661,10 @@ fn lsFilesCommand(repo: Repo, invocation: cli.Invocation, output: *std.Io.Writer
 
 fn tagCommand(repo: Repo, args: []const []const u8, output: *std.Io.Writer) !void {
     if (args.len == 0 or (args.len == 1 and (std.mem.eql(u8, args[0], "-l") or std.mem.eql(u8, args[0], "--list")))) {
-        const refs = try repo.refs();
+        const refs = try repo.refsWithPrefix("refs/tags/");
         defer repo.freeRefs(refs);
         sortRefsByName(refs);
         for (refs) |ref| {
-            if (!std.mem.startsWith(u8, ref.name, "refs/tags/")) continue;
             try output.print("{s}\n", .{ref.name[10..]});
         }
         return;

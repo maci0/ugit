@@ -319,6 +319,12 @@ pub fn freeRefs(self: Repo, refs_data: []Ref) void {
 
 /// Caller releases the result with freeRefs.
 pub fn refs(self: Repo) ![]Ref {
+    return self.refsWithPrefix("");
+}
+
+/// Lists refs whose full name starts with `prefix` (or all refs when `prefix` is empty).
+/// Caller releases the result with freeRefs.
+pub fn refsWithPrefix(self: Repo, prefix: []const u8) ![]Ref {
     var list: std.ArrayList(Ref) = .empty;
     errdefer {
         for (list.items) |ref| self.allocator.free(ref.name);
@@ -332,6 +338,7 @@ pub fn refs(self: Repo) ![]Ref {
             if (line.len == 0 or line[0] == '#' or line[0] == '^') continue;
             if (line.len < 42 or line[40] != ' ') return error.InvalidRef;
             const ref_name = line[41..];
+            if (prefix.len > 0 and !std.mem.startsWith(u8, ref_name, prefix)) continue;
             if (!validPath(ref_name)) return error.InvalidRef;
             const oid = try objects.parseOid(line[0..40]);
             if (by_name.get(ref_name)) |idx| {
@@ -346,7 +353,13 @@ pub fn refs(self: Repo) ![]Ref {
             }
         }
     }
-    const refs_dir = self.common.openDir(self.io, "refs", .{ .iterate = true }) catch |err| switch (err) {
+    const walk_sub = if (std.mem.startsWith(u8, prefix, "refs/tags/"))
+        "refs/tags"
+    else if (std.mem.startsWith(u8, prefix, "refs/heads/"))
+        "refs/heads"
+    else
+        "refs";
+    const refs_dir = self.common.openDir(self.io, walk_sub, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return list.toOwnedSlice(self.allocator),
         else => return err,
     };
@@ -359,7 +372,8 @@ pub fn refs(self: Repo) ![]Ref {
         visits += 1;
         if (visits > max_refs) return error.TooManyRefs;
         if (entry.kind != .file) continue;
-        const path = try std.mem.print(&path_buf, "refs/{s}", .{entry.path});
+        const path = try std.mem.print(&path_buf, "{s}/{s}", .{ walk_sub, entry.path });
+        if (prefix.len > 0 and !std.mem.startsWith(u8, path, prefix)) continue;
         const bytes = try self.read(path);
         defer self.allocator.free(bytes);
         if (std.mem.startsWith(u8, bytes, "ref: ")) continue;
@@ -393,9 +407,27 @@ pub fn freeRefDetails(self: Repo, items: []RefDetail) void {
     self.allocator.free(items);
 }
 
+fn matchesAnyRefPrefix(name: []const u8, prefixes: []const []const u8) bool {
+    if (prefixes.len == 0) return true;
+    for (prefixes) |prefix| {
+        const trimmed = std.mem.trimEnd(u8, prefix, "/");
+        if (trimmed.len == 0) return true;
+        if (std.mem.startsWith(u8, name, trimmed) and (name.len == trimmed.len or name[trimmed.len] == '/')) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// Lists all refs including symbolic refs (such as `refs/remotes/origin/HEAD`).
 /// Caller frees the returned slice with `freeRefDetails`.
 pub fn refsWithSymrefs(self: Repo) ![]RefDetail {
+    return self.refsWithSymrefsFiltered(&.{});
+}
+
+/// Lists refs matching `prefixes` (or all refs when `prefixes` is empty), including symbolic refs.
+/// Caller frees the returned slice with `freeRefDetails`.
+pub fn refsWithSymrefsFiltered(self: Repo, prefixes: []const []const u8) ![]RefDetail {
     var list: std.ArrayList(RefDetail) = .empty;
     errdefer {
         for (list.items) |item| {
@@ -421,6 +453,10 @@ pub fn refsWithSymrefs(self: Repo) ![]RefDetail {
             }
             if (line.len < 42 or line[40] != ' ') return error.InvalidRef;
             const ref_name = line[41..];
+            if (!matchesAnyRefPrefix(ref_name, prefixes)) {
+                last_packed_idx = null;
+                continue;
+            }
             if (!validPath(ref_name)) return error.InvalidRef;
             const oid = try objects.parseOid(line[0..40]);
             if (by_name.get(ref_name)) |idx| {
@@ -453,6 +489,7 @@ pub fn refsWithSymrefs(self: Repo) ![]RefDetail {
         if (visits > max_refs) return error.TooManyRefs;
         if (entry.kind != .file) continue;
         const path = try std.mem.print(&path_buf, "refs/{s}", .{entry.path});
+        if (!matchesAnyRefPrefix(path, prefixes)) continue;
         const bytes = try self.read(path);
         defer self.allocator.free(bytes);
         if (std.mem.startsWith(u8, bytes, "ref: ")) {
@@ -489,7 +526,7 @@ pub fn refsWithSymrefs(self: Repo) ![]RefDetail {
             try list.ensureUnusedCapacity(self.allocator, 1);
             try by_name.ensureUnusedCapacity(self.allocator, 1);
             const owned = try self.allocator.dupe(u8, path);
-            list.appendAssumeCapacity(.{ .name = owned, .oid = oid, .symref = null });
+            list.appendAssumeCapacity(.{ .name = owned, .oid = oid, .symref = null, .peeled_oid = null });
             by_name.putAssumeCapacity(owned, list.items.len - 1);
         }
     }

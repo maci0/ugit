@@ -1153,10 +1153,9 @@ pub fn tags(repo: Repo, args: []const []const u8, out: *std.Io.Writer) !void {
         defer if (cfg_bytes) |b| repo.allocator.free(b);
         const cfg = cfg_bytes orelse "";
 
-        const ref_details = try repo.refsWithSymrefs();
-        defer repo.freeRefDetails(ref_details);
-
         const active_prefixes = prefixes[0..prefix_count];
+        const ref_details = try repo.refsWithSymrefsFiltered(active_prefixes);
+        defer repo.freeRefDetails(ref_details);
         const EntryWithTime = struct {
             ref: Repo.RefDetail,
             time: ?i64,
@@ -1164,7 +1163,6 @@ pub fn tags(repo: Repo, args: []const []const u8, out: *std.Io.Writer) !void {
         var filtered: std.ArrayList(EntryWithTime) = .empty;
         defer filtered.deinit(repo.allocator);
         for (ref_details) |ref| {
-            if (!matchesAnyPrefix(ref.name, active_prefixes)) continue;
             const ts: ?i64 = if (sort_mode == .committerdate_desc) try refCommitterTime(repo, ref) else null;
             try filtered.append(repo.allocator, .{ .ref = ref, .time = ts });
         }
