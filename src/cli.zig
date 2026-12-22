@@ -267,6 +267,14 @@ fn validateLog(args: []const []const u8) ParseError!void {
             "--name-only",
             "--name-status",
             "-1",
+            "--root",
+            "--diff-merges=first-parent",
+            "--no-show-signature",
+            "--no-relative",
+            "-z",
+            "--raw",
+            "--numstat",
+            "-M",
         })) {
             has_mode_flag = true;
             continue;
@@ -283,7 +291,7 @@ fn validateLog(args: []const []const u8) ParseError!void {
             has_mode_flag = true;
             continue;
         }
-        if (std.mem.startsWith(u8, arg, "--format=") and arg.len > "--format=".len) {
+        if (std.mem.startsWith(u8, arg, "--format=")) {
             has_mode_flag = true;
             continue;
         }
@@ -1518,4 +1526,70 @@ test "phases 1-5 gauntlet commands and flags are validated" {
         &.{ "reset", "--hard", "HEAD", "--", "extra" },
     };
     for (invalid) |args| try std.testing.expectError(error.InvalidArguments, parse(args));
+}
+
+test "paseo internal commands and flags are validated" {
+    const valid: []const []const []const u8 = &.{
+        &.{"--version"},
+        &.{ "--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit", "-c", "diff.suppressBlankEmpty=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "fetch.writeCommitGraph=false", "status", "--porcelain=v2", "--branch", "--ahead-behind", "--untracked-files=normal" },
+        &.{ "status", "--porcelain=v2", "--branch", "--no-ahead-behind", "--untracked-files=all", "--ignore-submodules=none", "-z" },
+        &.{ "status", "--porcelain=v1", "-z" },
+        &.{ "config", "--null", "--list", "--show-origin" },
+        &.{ "config", "--get-regexp", "^remote\\..+\\.url$" },
+        &.{ "config", "--type=bool", "--get", "core.bare" },
+        &.{ "config", "--add", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*" },
+        &.{ "config", "branch.main.remote", "origin" },
+        &.{ "rev-parse", "--absolute-git-dir", "--git-common-dir" },
+        &.{ "rev-parse", "--path-format=absolute", "--git-path", "index" },
+        &.{ "rev-parse", "--symbolic-full-name", "HEAD" },
+        &.{ "rev-parse", "--verify", "--quiet", ":0:README.md" },
+        &.{ "symbolic-ref", "--short", "HEAD" },
+        &.{ "branch", "--show-current" },
+        &.{ "branch", "--set-upstream-to=origin/main", "main" },
+        &.{ "branch", "--track", "feat", "origin/main" },
+        &.{ "for-each-ref", "--format=%(refname)%00%(symref)%00%(upstream)%00%(upstream:remoteref)%00%(objectname)%00%(upstream:track,nobracket)", "refs/heads/", "refs/remotes/" },
+        &.{ "for-each-ref", "--sort=-committerdate", "--format=%(refname)%09%(committerdate:unix)%09%(objectname)", "refs/heads/" },
+        &.{ "cat-file", "--batch" },
+        &.{ "cat-file", "--batch-check=%(objectname)" },
+        &.{ "hash-object", "--stdin-paths" },
+        &.{ "rev-list", "HEAD", "--not", "--remotes" },
+        &.{ "rev-list", "--parents", "--max-count=1", "--end-of-options", "HEAD" },
+        &.{ "show-ref", "--verify", "--quiet", "refs/heads/main" },
+        &.{ "merge-base", "--is-ancestor", "--", "HEAD~1", "HEAD" },
+        &.{ "diff", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "-M", "-w", "--raw", "--no-abbrev", "-z", "HEAD" },
+        &.{ "diff", "--numstat", "-z", "HEAD" },
+        &.{ "diff", "--no-index", "--", "/dev/null", "untracked.txt" },
+        &.{ "show", "--format=", "--diff-merges=first-parent", "--name-status", "-z", "-M", "--diff-filter=R", "HEAD" },
+        &.{ "log", "HEAD", "--max-count=10", "--root", "--diff-merges=first-parent", "--no-show-signature", "--no-relative", "-z", "--format=%x1e%H%x00%h%x00%an%x00%aI%x00%s", "--raw", "--numstat", "-M" },
+        &.{ "ls-files", "-o", "-i", "--directory", "--exclude-standard", "-z" },
+        &.{ "ls-files", "-u" },
+        &.{ "ls-files", "-z", "--", ":(literal)src/main.zig" },
+        &.{ "ls-tree", "-r", "-z", "HEAD", "--", ":(literal)src/main.zig" },
+        &.{ "-c", "core.excludesFile=/tmp/ex", "-c", "core.ignoreCase=true", "check-ignore", "--stdin", "-z" },
+        &.{ "check-attr", "--all", "-z", "--stdin" },
+        &.{ "init", "-q", "--template=" },
+        &.{ "rm", "--cached", "-r", "-q", "--ignore-unmatch", "--", "a.txt" },
+        &.{ "mv", "--", "old.txt", "new.txt" },
+        &.{ "update-index", "-z", "--index-info" },
+        &.{ "read-tree", "--empty" },
+        &.{ "reset", "-q", "HEAD", "--", "a.txt" },
+        &.{ "checkout", "-q", "--", "a.txt" },
+        &.{ "checkout", "-b", "feat", "--track", "origin/main" },
+        &.{ "checkout", "-b", "feat", "--no-track", "origin/main" },
+        &.{ "clean", "-fd", "-q", "--", "untracked.txt" },
+        &.{ "update-ref", "--stdin", "-z", "-m", "paseo" },
+        &.{ "worktree", "list", "--porcelain", "-z" },
+        &.{ "worktree", "add", "/tmp/wt", "-b", "feat", "--no-track", "main" },
+        &.{ "worktree", "remove", "/tmp/wt", "--force" },
+        &.{"pull"},
+        &.{ "fetch", "--dry-run", "--porcelain", "--no-recurse-submodules", "--force", "origin", "+refs/heads/main:refs/remotes/origin/main" },
+        &.{ "clone", "--no-checkout", "--filter=blob:none", "--", "https://example.invalid/repo.git", "dir" },
+        &.{ "clone", "https://example.invalid/repo.git", "dir" },
+        &.{ "ls-remote", "--symref", "--", "https://example.invalid/repo.git", "HEAD" },
+        &.{ "stash", "list", "--format=%gd%x00%s" },
+        &.{ "stash", "push", "--include-untracked", "-m", "paseo" },
+        &.{ "stash", "pop", "stash@{0}" },
+        &.{ "submodule", "update", "--init", "--recursive" },
+    };
+    for (valid) |args| _ = try parse(args);
 }

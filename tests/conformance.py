@@ -531,7 +531,136 @@ def main():
             checked(['git', '-C', p_repo, 'fsck', '--full'])
             total += 10
 
-            assert run([binary, 'init']).returncode != 0
+            # Paseo upstream (getpaseo/paseo eafd3847) byte-for-byte conformance suite.
+            paseo_repo = Path(scratch) / 'paseo-repo'
+            paseo_repo.mkdir()
+            checked([binary, '-C', paseo_repo, 'init', '-q'])
+            assert (paseo_repo / '.git' / 'HEAD').exists()
+            checked(['git', '-C', paseo_repo, 'config', 'user.name', 'Test User'])
+            checked(['git', '-C', paseo_repo, 'config', 'user.email', 'test@example.invalid'])
+            # Unborn status --porcelain=v2
+            assert checked([binary, '-C', paseo_repo, 'status', '--porcelain=v2', '--branch']) == checked(
+                ['git', '-C', paseo_repo, 'status', '--porcelain=v2', '--branch']
+            )
+            (paseo_repo / '.gitignore').write_text('*.log\nignored_dir/\n')
+            (paseo_repo / '.gitattributes').write_text('*.txt text eol=lf\n*.bin -text\n')
+            (paseo_repo / 'hello.txt').write_text('hello\nworld\n')
+            (paseo_repo / 'sub').mkdir()
+            (paseo_repo / 'sub' / 'nested.txt').write_text('nested\n')
+            checked(['git', '-C', paseo_repo, 'add', '-A'])
+            checked(['git', '-C', paseo_repo, 'commit', '-m', 'initial commit'])
+            (paseo_repo / 'hello.txt').write_text('hello\npaseo\n')
+            checked(['git', '-C', paseo_repo, 'add', 'hello.txt'])
+            checked(['git', '-C', paseo_repo, 'commit', '-m', 'second commit'])
+            (paseo_repo / 'ignored_dir').mkdir()
+            (paseo_repo / 'ignored_dir' / 'secret.txt').write_text('x\n')
+            (paseo_repo / 'debug.log').write_text('log\n')
+            (paseo_repo / 'untracked.txt').write_text('brand new\n')
+
+            def compare_paseo(*args, stdin=None, returncode=0):
+                nonlocal total
+                exp = subprocess.run(['git', '-C', str(paseo_repo), *args], input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                act = subprocess.run([str(binary), '-C', str(paseo_repo), *args], input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                assert exp.returncode == act.returncode == returncode, (args, exp.returncode, act.returncode, act.stderr)
+                assert exp.stdout == act.stdout, (args, exp.stdout, act.stdout)
+                total += 1
+
+            # Version & global Paseo flags
+            ver = checked([binary, '--version'])
+            assert ver.startswith(b'git version ')
+            total += 1
+
+            compare_paseo(
+                '--no-optional-locks',
+                '--literal-pathspecs',
+                '-c', 'core.fsmonitor=false',
+                '-c', 'safe.bareRepository=explicit',
+                '-c', 'diff.suppressBlankEmpty=false',
+                '-c', 'maintenance.auto=false',
+                '-c', 'gc.auto=0',
+                '-c', 'fetch.writeCommitGraph=false',
+                'status', '--porcelain=v2', '--branch', '--ahead-behind', '--untracked-files=normal',
+            )
+            compare_paseo('status', '--porcelain=v2', '--branch', '--no-ahead-behind', '--untracked-files=all', '-z')
+            compare_paseo('status', '--porcelain=v1', '-z')
+            compare_paseo('rev-parse', '--absolute-git-dir', '--git-common-dir')
+            compare_paseo('rev-parse', '--symbolic-full-name', 'HEAD')
+            compare_paseo('rev-parse', '--verify', '--quiet', ':0:hello.txt')
+            compare_paseo('symbolic-ref', '--short', 'HEAD')
+            compare_paseo('branch', '--show-current')
+            compare_paseo('show-ref', '--verify', '--quiet', 'refs/heads/main')
+            compare_paseo('show-ref', '--verify', '--quiet', 'refs/heads/missing', returncode=1)
+            compare_paseo('check-ref-format', 'refs/heads/main')
+            compare_paseo('check-ref-format', 'refs/heads/bad..name', returncode=1)
+            compare_paseo('merge-base', '--is-ancestor', '--', 'HEAD~1', 'HEAD')
+            compare_paseo('rev-list', '--parents', '--max-count=1', '--end-of-options', 'HEAD')
+            compare_paseo('rev-list', 'HEAD', '--not', '--remotes')
+            compare_paseo('for-each-ref', '--format=%(refname)%00%(symref)%00%(upstream)%00%(upstream:remoteref)%00%(objectname)%00%(upstream:track,nobracket)', 'refs/heads/', 'refs/remotes/')
+            compare_paseo('for-each-ref', '--sort=-committerdate', '--format=%(refname)%09%(committerdate:unix)%09%(objectname)', 'refs/heads/')
+            compare_paseo('for-each-ref', '--format=%(refname:strip=2)%00%(worktreepath)', 'refs/heads/')
+            compare_paseo('cat-file', '--batch-check=%(objectname)', stdin=b'HEAD\nHEAD:hello.txt\n:0:hello.txt\nmissing-ref\n')
+            compare_paseo('cat-file', '--batch', stdin=b'HEAD:hello.txt\nmissing-ref\n')
+            compare_paseo('hash-object', '--stdin-paths', stdin=b'hello.txt\nsub/nested.txt\n')
+            compare_paseo('config', '--type=bool', '--get', 'core.bare')
+            compare_paseo('show', 'HEAD:./hello.txt')
+            compare_paseo('show', '--format=', '--diff-merges=first-parent', '--name-status', '-z', 'HEAD')
+            compare_paseo('diff', '--no-ext-diff', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/', '--raw', '--no-abbrev', '-z', 'HEAD~1', 'HEAD')
+            compare_paseo('diff', '--numstat', '-z', 'HEAD~1', 'HEAD')
+            compare_paseo('diff', '-w', '--numstat', '-z', 'HEAD~1', 'HEAD')
+            compare_paseo('diff', '--no-index', '--', '/dev/null', 'untracked.txt', returncode=1)
+            compare_paseo('log', 'HEAD', '--max-count=2', '--root', '--diff-merges=first-parent', '--no-show-signature', '--no-relative', '-z', '--format=%x1e%H%x00%h%x00%an%x00%aI%x00%s', '--raw', '--numstat', '-M')
+            compare_paseo('ls-files', '-o', '-i', '--directory', '--exclude-standard', '-z')
+            compare_paseo('ls-files', '-z', '--', ':(literal)hello.txt')
+            compare_paseo('ls-tree', '-r', '-z', 'HEAD', '--', ':(literal)sub/nested.txt')
+            compare_paseo('check-ignore', '--stdin', '-z', stdin=b'debug.log\0hello.txt\0ignored_dir/secret.txt\0')
+            compare_paseo('check-ignore', '--stdin', '-z', stdin=b'hello.txt\0', returncode=1)
+            compare_paseo('check-attr', '--all', '-z', '--stdin', stdin=b'hello.txt\0app.bin\0')
+            compare_paseo('worktree', 'list', '--porcelain', '-z')
+
+            # GIT_INDEX_FILE + read-tree --empty + update-index -z --index-info
+            tmp_idx = Path(scratch) / 'paseo-temp.index'
+            env_idx = dict(os.environ)
+            env_idx['GIT_INDEX_FILE'] = str(tmp_idx)
+            subprocess.run([binary, '-C', paseo_repo, 'read-tree', '--empty'], check=True, env=env_idx)
+            ls_tree_z = checked([binary, '-C', paseo_repo, 'ls-tree', '-r', '-z', 'HEAD'])
+            subprocess.run([binary, '-C', paseo_repo, 'update-index', '-z', '--index-info'], input=ls_tree_z, check=True, env=env_idx)
+            assert subprocess.run([binary, '-C', paseo_repo, 'write-tree'], check=True, stdout=subprocess.PIPE, env=env_idx).stdout == checked(['git', '-C', paseo_repo, 'rev-parse', 'HEAD^{tree}'])
+            total += 1
+
+            # update-ref --stdin -z
+            head_oid_b = checked(['git', '-C', paseo_repo, 'rev-parse', 'HEAD']).strip()
+            batch_in = b'create refs/heads/paseo-batch\0' + head_oid_b + b'\0delete refs/heads/paseo-batch\0' + head_oid_b + b'\0'
+            subprocess.run([str(binary), '-C', str(paseo_repo), 'update-ref', '--stdin', '-z'], input=batch_in, check=True)
+            assert run(['git', '-C', paseo_repo, 'show-ref', '--verify', '--quiet', 'refs/heads/paseo-batch']).returncode == 1
+            total += 1
+
+            # mv, rm --cached, reset HEAD -- <path>, checkout -- <path>, clean -fd -- <path>
+            checked([binary, '-C', paseo_repo, 'mv', '--', 'sub/nested.txt', 'sub/moved.txt'])
+            assert (paseo_repo / 'sub' / 'moved.txt').exists()
+            checked([binary, '-C', paseo_repo, 'rm', '--cached', '-q', '--', 'sub/moved.txt'])
+            checked([binary, '-C', paseo_repo, 'reset', '-q', 'HEAD', '--', 'sub/nested.txt'])
+            checked([binary, '-C', paseo_repo, 'checkout', '-q', '--', 'sub/nested.txt'])
+            checked([binary, '-C', paseo_repo, 'clean', '-fd', '-q', '--', 'sub/moved.txt'])
+            assert (paseo_repo / 'sub' / 'nested.txt').exists()
+            assert not (paseo_repo / 'sub' / 'moved.txt').exists()
+            total += 1
+
+            # stash push / list / pop
+            (paseo_repo / 'hello.txt').write_text('stashed content\n')
+            checked([binary, '-C', paseo_repo, 'stash', 'push', '-m', 'paseo-wip'])
+            assert (paseo_repo / 'hello.txt').read_text() == 'hello\npaseo\n'
+            stash_out = checked([binary, '-C', paseo_repo, 'stash', 'list', '--format=%gd%x00%s'])
+            assert b'stash@{0}\x00On main: paseo-wip\n' == stash_out, stash_out
+            checked([binary, '-C', paseo_repo, 'stash', 'pop', 'stash@{0}'])
+            assert (paseo_repo / 'hello.txt').read_text() == 'stashed content\n'
+            assert checked([binary, '-C', paseo_repo, 'stash', 'list']) == b''
+            total += 1
+
+            # submodule update --init --recursive (no-op when .gitmodules absent)
+            checked([binary, '-C', paseo_repo, 'submodule', 'update', '--init', '--recursive'])
+            total += 1
+
+            assert run([binary, 'archive']).returncode != 0
             assert run([binary, '-C', destination, 'rebase', 'main']).returncode != 0
             assert run([binary, '-C', destination, 'tag', '-f', 'v9.9.9']).returncode != 0
             total += 21

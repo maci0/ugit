@@ -15,66 +15,81 @@ used only to create test fixtures:
   `f9252faa005cfb31993d48c2ef87a2f31422e9944a079d759e8a82ff1e566c3b`.
 - Phobos `src/components/feather_updates.zig`, SHA-256
   `38dae9a5c08cc63e7ba01015504033cea30cb7bdd41240f878ae8e39816cbd45`.
+- Upstream `getpaseo/paseo` (`packages/server/src/`), commit
+  `eafd384786b6cc82c3eeea91626ceb707be203a9`.
 
-ugit accepts repeatable global options `-C <directory>`, `--no-pager`, and
-`-c core.quotePath={false,true}` before a command. No shell is used.
-There are 41 command families (18 Moonraker/Phobos updater families plus
+ugit accepts repeatable global options `-C <directory>`, `--no-pager`,
+`--no-optional-locks`, `--literal-pathspecs`, and `-c <key>=<value>`
+(`core.quotePath`, `core.fsmonitor`, `safe.bareRepository`,
+`diff.suppressBlankEmpty`, `maintenance.auto`, `gc.auto`,
+`fetch.writeCommitGraph`, `core.excludesFile`, `core.ignoreCase`) before a
+command, plus `--version` and environment variables `GIT_DIR`,
+`GIT_INDEX_FILE`, and `GIT_LITERAL_PATHSPECS`. No shell is used.
+There are 50 command families (18 Moonraker/Phobos updater families plus
 `diff`, `show`, `blame`, `ls-files`, `show-ref`, `tag`, `ls-tree`,
 `hash-object`, `switch`, `merge`, `symbolic-ref`, `check-ref-format`,
 `update-ref`, `write-tree`, `read-tree`, `add`, `commit`, `restore`,
-`worktree`, `rebase`, `cherry-pick`, `ls-remote`, and `push`):
+`worktree`, `rebase`, `cherry-pick`, `ls-remote`, `push`, `--version`,
+`check-ignore`, `check-attr`, `init`, `rm`, `mv`, `update-index`, `stash`,
+and `submodule`):
 
 | Command | Caller forms |
 | --- | --- |
-| `status` | `--porcelain [-b] [--ignored]`; `--short [--branch] [-- <pathspecs...>]` |
-| `branch` | `[--list] [--no-color] [-a\|--all] [-r\|--remotes] [--format=%(refname:short)] [-- <pattern...>]`; `-d\|-D [--] <name...>`; `-m [--] [<old>] <new>` |
-| `config` | `--get <key>` |
-| `remote` | no arguments; `-v\|--verbose`; `get-url <remote>`; `set-url <remote> <url>` |
-| `fetch` | `[--all] [--prune\|-p] [--progress] [--quiet\|-q] [--no-tags] [--] [<remote>] [<refspec>]` |
-| `rev-parse` | `HEAD`; `<ref>` (including `~[N]`/`^[N]`/`^{commit}`); `--abbrev-ref HEAD`; `--show-toplevel`; `--git-dir`; `--git-common-dir`; `--is-inside-work-tree`; `--short[=<N>] <rev>`; `--verify [-q\|--quiet] [--end-of-options] <rev>` |
+| `--version` | prints `git version 2.47.0 (ugit 0.3.0)` |
+| `status` | `--porcelain[=v1\|v2] [-b\|--branch] [--ignored] [--short] [-z] [--ahead-behind\|--no-ahead-behind] [--untracked-files=normal\|all\|no] [--ignore-submodules=none] [-- <pathspecs...>]` |
+| `branch` | `[--list] [--no-color] [-a\|--all] [-r\|--remotes] [--format=%(refname:short)] [-- <pattern...>]`; `--show-current`; `--set-upstream-to=<upstream> [<branch>]`; `--track <branch> <start>`; `-d\|-D [--] <name...>`; `-m [--] [<old>] <new>` |
+| `config` | `--get <key>`; `--get-all <key>`; `--get-regexp <pattern>`; `--type=bool --get <key>`; `--list\|-l [--null\|-z] [--show-origin]`; `[--add] [--] <key> <value>` |
+| `remote` | no arguments; `-v\|--verbose`; `get-url [--push] <remote>`; `set-url <remote> <url>` |
+| `fetch` | `[--all] [--prune\|-p] [--progress] [--quiet\|-q] [--no-tags] [--dry-run] [--porcelain] [--no-recurse-submodules] [--force\|-f] [--] [<remote>] [<refspecs...>]` |
+| `rev-parse` | `HEAD`; `<ref>` (including `~[N]`/`^[N]`/`^{commit}`, `:0:<path>`); `--abbrev-ref HEAD`; `--symbolic-full-name <rev>`; `--show-toplevel`; `--git-dir`; `--absolute-git-dir`; `--git-common-dir`; `--is-inside-work-tree`; `[--path-format=absolute] --git-path <path>` (repeatable/combinable); `--short[=<N>] <rev>`; `--verify [-q\|--quiet] [--end-of-options] <rev>` |
 | `describe` | caller combinations of `--always --tags --long --dirty --abbrev=8` and an optional ref |
-| `rev-list` | `<ref> --count`; `<base>..<tip> --count`; `--left-right --count <a>...<b>`; `--tags --max-count=1` |
-| `merge-base` | `--is-ancestor <base> <tip>`; `<a> <b>` |
-| `log` | `<base>..<tip> --format=<Moonraker format> --max-count=100`; `[--oneline] [--stat\|--name-only\|--name-status] [--no-color] [-1] [-n <count>] [--max-count=<count>] [--since=<unix-seconds>] [--format=%s\|%B] [--end-of-options] [<rev>] [-- <pathspecs...>]` |
-| `for-each-ref` | `[--count=<N>] [--sort=-creatordate] [--contains=<rev>] [--merged=<rev>] --format=<Moonraker format> refs/tags`; `[--count=<N>] --format=%(refname)%09%(objectname) [<prefix>]` |
-| `pull` | `--progress [--rebase] [<remote> <commit>]` |
-| `checkout` | `[-q\|--quiet] [-f\|--force] [--detach] <branch-or-ref> [--]`; `[-q\|--quiet] [-f\|--force] -b <new-branch> [<start>] [--]`; `-q -- .` |
+| `rev-list` | `<ref> --count`; `<base>..<tip> --count`; `--left-right --count <a>...<b>`; `--tags --max-count=1`; `<rev> --not --remotes`; `--parents --max-count=<N> [--end-of-options] <rev>` |
+| `merge-base` | `--is-ancestor [--] <base> <tip>`; `<a> <b>` |
+| `log` | `<base>..<tip> --format=<Moonraker format> --max-count=100`; `[--oneline] [--stat\|--name-only\|--name-status\|--raw\|--numstat] [-z] [-M] [--root] [--diff-merges=first-parent] [--no-show-signature] [--no-relative] [--no-color] [-1] [-n <count>] [--max-count=<count>] [--since=<unix-seconds>] [--format=<spec>] [--end-of-options] [<rev>] [-- <pathspecs...>]` |
+| `for-each-ref` | `[--count=<N>] [--sort=-creatordate\|-committerdate] [--contains=<rev>] [--merged=<rev>] [--format=<spec>] [<prefix...>]` (supporting `%(refname)`, `%(refname:short)`, `%(refname:strip=N)`, `%(objectname)`, `%(objecttype)`, `%(symref)`, `%(upstream)`, `%(upstream:short)`, `%(upstream:remoteref)`, `%(upstream:track,nobracket)`, `%(push)`, `%(push:remotename)`, `%(worktreepath)`, `%(committerdate:unix)`, `%00`, `%09`) |
+| `pull` | no arguments; `--progress [--rebase] [<remote> <commit>]` |
+| `checkout` | `[-q\|--quiet] [-f\|--force] [--detach] <branch-or-ref> [--]`; `[-q\|--quiet] [-f\|--force] -b <new-branch> [--track\|--no-track] [<start>] [--]`; `[-q] -- <paths...>` |
 | `switch` | `[-q\|--quiet] [--detach] [--] <branch-or-ref> [--]`; `[-q\|--quiet] -c <new-branch> [<start>]` |
 | `merge` | `--abort`; `[--ff-only\|--no-ff\|--squash] [--no-verify] [-m <msg>] [--] <ref>` |
 | `rebase` | `--abort` |
 | `cherry-pick` | `<commit>` |
-| `reset` | `--hard <ref> [--]` |
-| `clone` | `--branch <branch> --filter=blob:none <url> <destination>` |
-| `cat-file` | `-e <commit>^{commit}`; `-t <rev>`; `-s <rev>`; `-p <rev>`; `--batch-check=%(objecttype)` |
+| `reset` | `--hard <ref> [--]`; `[-q\|--quiet] <ref> -- <paths...>` |
+| `clone` | `[--branch\|-b <branch>] [--no-checkout] [--filter=blob:none] [-q\|--quiet] [--] <url> <destination>` |
+| `cat-file` | `-e <commit>^{commit}`; `-t <rev>`; `-s <rev>`; `-p <rev>`; `--batch-check=%(objecttype)`; `--batch-check=%(objectname)`; `--batch` |
 | `fsck` | `--full` |
-| `clean` | `-fd`; `-d -f` |
-| `diff` | `[--no-color] [--cached\|--staged] [--stat\|--shortstat\|--name-only\|--name-status] [--quiet] [-z] [--diff-filter=U] [--no-renames] [--end-of-options] [<rev-or-range> \| <from> <to>] [-- <pathspecs...>]` (including `<a>..<b>` and `<a>...<b>`) |
-| `show` | `[--no-color] [--stat] [--patch] [--pretty=tformat:%h %ad %s] [--date=iso-strict] [<rev>\|<rev>:<path>] [-- <pathspecs...>]` |
+| `clean` | `-fd`; `-d -f`; `-fd [-q\|--quiet] -- <paths...>` |
+| `diff` | `[--no-color] [--no-ext-diff] [--no-textconv] [--src-prefix=a/] [--dst-prefix=b/] [-M] [-w] [--cached\|--staged] [--patch\|--stat\|--shortstat\|--numstat\|--raw\|--name-only\|--name-status] [--no-abbrev] [--quiet] [-z] [--diff-filter=U\|R\|RC] [--no-renames] [--no-index] [--end-of-options] [<rev-or-range> \| <from> <to>] [-- <pathspecs...>]` |
+| `show` | `[--no-color] [--no-ext-diff] [--no-textconv] [--src-prefix=a/] [--dst-prefix=b/] [-M] [-w] [--stat] [--patch] [--name-status] [-z] [--diff-filter=R] [--diff-merges=first-parent] [--format=] [--pretty=tformat:%h %ad %s] [--date=iso-strict] [<rev>\|<rev>:[./]<path>] [-- <pathspecs...>]` |
 | `blame` | `[-L <start>,<end>] [<rev>] [-- <path>]` (or `[-L <start>,<end>] [<rev>] <path>`) |
-| `ls-files` | `[--others] [--exclude-standard] [-z] [-- <pathspecs...>]` |
-| `ls-tree` | `[-r] [--name-only] <rev>` |
-| `hash-object` | `[-w] <file>` |
-| `show-ref` | `[--heads] [--tags]` |
+| `ls-files` | `[--others\|-o] [--ignored\|-i] [--directory] [-u] [--exclude-standard] [--exclude-from=<file>] [-z] [-- <pathspecs...>]` |
+| `ls-tree` | `[-r] [--name-only] [-z] <rev> [-- <pathspecs...>]` |
+| `hash-object` | `[-w] <file>`; `--stdin-paths` |
+| `show-ref` | `[--heads] [--tags]`; `--verify [-q\|--quiet] <ref>` |
 | `tag` | `[-l\|--list]`; `<name> [<rev>]`; `-a <name> -m <msg> [<rev>]`; `-d <name>` |
-| `symbolic-ref` | `[-q\|--quiet] <ref>` |
-| `check-ref-format` | `--branch <name>` |
-| `update-ref` | `[--no-deref] <ref> <new> [<old>]`; `[--no-deref] -d <ref> [<old>]` |
+| `symbolic-ref` | `[-q\|--quiet] [--short] <ref>` |
+| `check-ref-format` | `<ref>`; `--branch <name>` |
+| `update-ref` | `[--no-deref] <ref> <new> [<old>]`; `[--no-deref] -d <ref> [<old>]`; `--stdin [-z] [--no-deref] [-m <msg>]` |
 | `write-tree` | no arguments |
-| `read-tree` | `[-u] [--reset] <tree>` |
+| `read-tree` | `[-u] [--reset] <tree>`; `--empty` |
 | `add` | `[-A] [--] [<paths...>]` |
 | `commit` | `[--no-verify] [--quiet\|-q] [--amend] [-m <msg>] [-F <path\|->] ` |
 | `restore` | `[--staged] [--] <paths...>` |
-| `worktree` | `list --porcelain`; `add [-q\|--quiet] [--detach \| -b <branch>] <dir> [<base>]`; `unlock <dir>`; `remove [-f\|--force] <dir>`; `prune` |
-| `ls-remote` | `[--heads] [--tags] [--] <remote-or-url> [<refs...>]` |
+| `worktree` | `list --porcelain [-z]`; `add [-q\|--quiet] [--no-track\|--track] [--detach \| -b <branch>] <dir> [<base>]` (flags in any order); `unlock <dir>`; `remove [-f\|--force] <dir>`; `prune` |
+| `ls-remote` | `[--heads] [--tags] [--symref] [--] <remote-or-url> [<refs...>]` |
 | `push` | `[--set-upstream\|-u] [--dry-run] [--] [<remote>] [<refspec>...]` |
+| `check-ignore` | `--stdin [-z] [-q\|--quiet]` |
+| `check-attr` | `--all [-z] --stdin` |
+| `init` | `[-q\|--quiet] [--template=<dir>]` |
+| `rm` | `[--cached] [-r] [-q\|--quiet] [--ignore-unmatch] [-f\|--force] [--] <paths...>` |
+| `mv` | `[-f\|--force] [-k] [--] <src> <dst>` |
+| `update-index` | `[-z] --index-info` |
+| `stash` | `list [--format=<spec>]`; `push [-u\|--include-untracked] [-q\|--quiet] [-m <msg>]`; `pop [-q\|--quiet] [<stash>]` |
+| `submodule` | `update [--init] [--recursive] [-q\|--quiet]` (no-op when `.gitmodules` absent) |
 
 Pathspecs after `--` support literal prefixes, globs (`*`, `**/`, `?`, `[...]`),
-and exclusion/case-insensitive magic (`:(exclude)`, `:(exclude,icase)`, `:(top)`,
-`:!`, `:^`). Revision expressions support `~[N]`, `^[N]`, and `^{commit}`
-stepping. The changelog, tag, and `show` formats are fixed constants in
-`src/display.zig` and `src/diff.zig`. Generic Git format languages are outside
-this contract. Dead Moonraker config setter helpers, and Git commands appearing
-only in Phobos fixture setup, do not expand the runtime surface. Unsupported
+and exclusion/literal/case-insensitive magic (`:(literal)`, `:(literal,icase)`,
+`:(exclude)`, `:(exclude,icase)`, `:(top)`, `:!`, `:^`). Revision expressions
+support `~[N]`, `^[N]`, `^{commit}`, and `:0:<path>` index lookups. Unsupported
 commands and options return an error.
 
 Moonraker fetches and checks ancestry before choosing reset, checkout, or pull.

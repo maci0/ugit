@@ -1279,10 +1279,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                 return if (Repo.validRef(invocation.args[0])) 0 else 1;
             }
             const name = invocation.args[1];
-            if (name[0] == '-') return 1;
+            if (name[0] == '-') return error.InvalidRef;
             var ref_buf: [4096]u8 = undefined;
-            const full = std.mem.print(&ref_buf, "refs/heads/{s}", .{name}) catch return 1;
-            if (!Repo.validRef(full)) return 1;
+            const full = std.mem.print(&ref_buf, "refs/heads/{s}", .{name}) catch return error.InvalidRef;
+            if (!Repo.validRef(full)) return error.InvalidRef;
             try output.print("{s}\n", .{name});
             return 0;
         },
@@ -2460,7 +2460,7 @@ fn revParseCommand(repo: Repo, args: []const []const u8, output: *std.Io.Writer)
     if (std.mem.startsWith(u8, rev, ":")) {
         const maybe_oid = try resolveIndexEntryOid(repo, rev);
         if (maybe_oid) |oid| {
-            if (!quiet) try output.print("{s}\n", .{objects.formatOid(oid)});
+            try output.print("{s}\n", .{objects.formatOid(oid)});
             return 0;
         }
         return if (quiet) 1 else error.UnknownRef;
@@ -2472,7 +2472,7 @@ fn revParseCommand(repo: Repo, args: []const []const u8, output: *std.Io.Writer)
         },
         else => return err,
     };
-    if (!quiet) try output.print("{s}\n", .{objects.formatOid(oid)});
+    try output.print("{s}\n", .{objects.formatOid(oid)});
     return 0;
 }
 
