@@ -7,7 +7,8 @@ const graph = @import("graph.zig");
 const objects = @import("objects.zig");
 const pack = @import("pack.zig");
 
-pub const max_entries: usize = 500_000;
+pub const max_entries: usize = 2_000_000;
+pub const max_index_bytes: usize = 256 * 1024 * 1024;
 
 pub const Entry = struct {
     path: []const u8,
@@ -194,7 +195,7 @@ pub fn indexWithMeta(repo: Repo) !IndexData {
     const stat = try file.stat(repo.io);
     var read_buf: [16384]u8 = undefined;
     var file_reader = file.reader(repo.io, &read_buf);
-    const bytes = try file_reader.interface.allocRemaining(repo.allocator, .limited(Repo.max_file_bytes));
+    const bytes = try file_reader.interface.allocRemaining(repo.allocator, .limited(max_index_bytes));
     defer repo.allocator.free(bytes);
 
     if (bytes.len < 32 or !std.mem.eql(u8, bytes[0..4], "DIRC")) return error.InvalidIndex;
@@ -289,7 +290,7 @@ pub fn verifyIndexChecksum(repo: Repo) !void {
     defer file.close(repo.io);
     var read_buf: [16384]u8 = undefined;
     var file_reader = file.reader(repo.io, &read_buf);
-    const bytes = try file_reader.interface.allocRemaining(repo.allocator, .limited(Repo.max_file_bytes));
+    const bytes = try file_reader.interface.allocRemaining(repo.allocator, .limited(max_index_bytes));
     defer repo.allocator.free(bytes);
 
     if (bytes.len < 32 or !std.mem.eql(u8, bytes[0..4], "DIRC")) return error.InvalidIndex;
@@ -315,7 +316,7 @@ pub fn indexBorrowed(repo: Repo) !BorrowedIndex {
     };
     defer file.close(repo.io);
     const stat = try file.stat(repo.io);
-    if (stat.size > Repo.max_file_bytes) return error.InvalidIndex;
+    if (stat.size > max_index_bytes) return error.InvalidIndex;
     const file_len = std.math.cast(usize, stat.size) orelse return error.InvalidIndex;
     const backing = try repo.allocator.alloc(u8, file_len);
     errdefer repo.allocator.free(backing);
@@ -462,7 +463,7 @@ pub fn streamLsFiles(
     };
     defer file.close(repo.io);
     const stat = try file.stat(repo.io);
-    if (stat.size > Repo.max_file_bytes) return error.InvalidIndex;
+    if (stat.size > max_index_bytes) return error.InvalidIndex;
     const file_len = std.math.cast(usize, stat.size) orelse return error.InvalidIndex;
     const bytes = try repo.allocator.alloc(u8, file_len);
     defer repo.allocator.free(bytes);

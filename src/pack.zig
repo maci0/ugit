@@ -8,7 +8,8 @@ pub const max_pack_bytes: usize = 64 * 1024 * 1024;
 pub const max_pack_objects: usize = 1000000;
 pub const max_local_pack_bytes: u64 = 16 * 1024 * 1024 * 1024;
 pub const max_local_pack_objects: usize = 32_000_000;
-const inline_index_max_bytes: u64 = 2 * 1024 * 1024;
+const inline_index_max_bytes: u64 = 64 * 1024;
+const max_total_inline_index_bytes: u64 = 256 * 1024;
 const idx_search_buf_entries: usize = 400;
 const max_packs: usize = 1024;
 const max_delta_depth: usize = 64;
@@ -19,7 +20,7 @@ const large_pack_threshold_bytes: u64 = 16 * 1024 * 1024;
 const small_pack_window_bytes: usize = 64 * 1024;
 const large_pack_window_bytes: usize = 8 * 1024;
 const idx_page_size: usize = 4096;
-const idx_page_slots: usize = 128;
+const idx_page_slots: usize = 512;
 const idx_page_cache_bytes: usize = idx_page_size * idx_page_slots;
 const max_compressed_scratch_bytes: usize = 2 * 1024 * 1024;
 pub const Object = struct { kind: objects.Kind, data: []u8 };
@@ -572,6 +573,7 @@ pub const Cache = struct {
 
     entries: std.ArrayList(Entry),
     loaded: bool,
+    last_hit_pack: usize,
     obj_cache: [obj_cache_slots]ObjSlot,
     cached_bytes: usize,
     idx_pages: ?[]u8,
@@ -583,6 +585,7 @@ pub const Cache = struct {
     pub const init: Cache = .{
         .entries = .empty,
         .loaded = false,
+        .last_hit_pack = 0,
         .obj_cache = @splat(.{}),
         .cached_bytes = 0,
         .idx_pages = null,
@@ -605,15 +608,23 @@ pub const Cache = struct {
         defer dir.close(io);
         var iterator = dir.iterate();
         var visited: usize = 0;
+        var inlined_bytes: u64 = 0;
         while (try iterator.next(io)) |entry| {
             visited += 1;
             if (visited > max_packs) return error.TooManyPacks;
             if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".idx")) continue;
             if (self.entries.items.len >= max_packs) return error.TooManyPacks;
-            const opened_idx = try openIndex(allocator, io, dir, entry.name, inline_index_max_bytes);
+            const remaining_inline = if (inlined_bytes < max_total_inline_index_bytes)
+                @min(inline_index_max_bytes, max_total_inline_index_bytes - inlined_bytes)
+            else
+                0;
+            const opened_idx = try openIndex(allocator, io, dir, entry.name, remaining_inline);
             errdefer {
                 if (opened_idx.index) |buf| allocator.free(buf);
                 if (opened_idx.idx_file) |f| f.close(io);
+            }
+            if (opened_idx.index) |buf| {
+                inlined_bytes += buf.len;
             }
             var name_buf: [256]u8 = undefined;
             const pack_name = try std.mem.print(&name_buf, "{s}.pack", .{entry.name[0 .. entry.name.len - 4]});
@@ -635,6 +646,7 @@ pub const Cache = struct {
             }
         };
         std.mem.sortUnstable(Entry, self.entries.items, {}, SortCtx.greaterThan);
+        self.last_hit_pack = 0;
         self.loaded = true;
     }
 
@@ -732,8 +744,16 @@ pub const Cache = struct {
     /// Returns caller-owned bytes or null when no cached pack contains oid.
     pub fn find(self: *Cache, allocator: std.mem.Allocator, io: std.Io, common: std.Io.Dir, oid: objects.Oid) !?FoundObject {
         try self.ensureLoaded(allocator, io, common);
+        const count = self.entries.items.len;
+        if (count == 0) return null;
+        const hint = if (self.last_hit_pack < count) self.last_hit_pack else 0;
+        if (try lookupOffsetInEntry(self, allocator, io, hint, &self.entries.items[hint], oid)) |offset| {
+            return try decodeFromCachedPack(self, allocator, io, hint, offset, oid);
+        }
         for (self.entries.items, 0..) |*entry, pack_index| {
+            if (pack_index == hint) continue;
             const offset = try lookupOffsetInEntry(self, allocator, io, pack_index, entry, oid) orelse continue;
+            self.last_hit_pack = pack_index;
             return try decodeFromCachedPack(self, allocator, io, pack_index, offset, oid);
         }
         return null;
@@ -741,8 +761,18 @@ pub const Cache = struct {
 
     pub fn has(self: *Cache, allocator: std.mem.Allocator, io: std.Io, common: std.Io.Dir, oid: objects.Oid) !bool {
         try self.ensureLoaded(allocator, io, common);
+        const count = self.entries.items.len;
+        if (count == 0) return false;
+        const hint = if (self.last_hit_pack < count) self.last_hit_pack else 0;
+        if (try lookupOffsetInEntry(self, allocator, io, hint, &self.entries.items[hint], oid) != null) {
+            return true;
+        }
         for (self.entries.items, 0..) |*entry, pack_index| {
-            if (try lookupOffsetInEntry(self, allocator, io, pack_index, entry, oid) != null) return true;
+            if (pack_index == hint) continue;
+            if (try lookupOffsetInEntry(self, allocator, io, pack_index, entry, oid) != null) {
+                self.last_hit_pack = pack_index;
+                return true;
+            }
         }
         return false;
     }
