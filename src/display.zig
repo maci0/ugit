@@ -8,6 +8,7 @@ const worktree = @import("worktree.zig");
 const diff = @import("diff.zig");
 const config = @import("config.zig");
 const worktrees = @import("worktrees.zig");
+const commit_graph = @import("commit_graph.zig");
 
 pub const log_format: []const u8 = "sha:%H%x1Dauthor:%an%x1Ddate:%ct%x1Dsubject:%s%x1Dmessage:%b%x1E";
 pub const ref_format: []const u8 = "%(if)%(*objecttype)%(then)%(*objecttype) %(*objectname)%(else)%(objecttype) %(objectname)%(end) %(refname)";
@@ -433,6 +434,35 @@ pub fn log(repo: Repo, args: []const []const u8, quote_path: bool, out: *std.Io.
         if (std.mem.eql(u8, &b_oid, &tip_oid)) return;
     }
 
+    var tree_cache: diff.TreeByteCache = .init;
+    defer tree_cache.deinit(repo.allocator);
+    const active_tree_cache: ?*diff.TreeByteCache = if (diff_flags.any() or pathspecs.len > 0) &tree_cache else null;
+
+    if (repo.cg) |cg| {
+        if (try cg.lookupIndex(repo.allocator, repo.io, repo.common, tip_oid)) |tip_cg_idx| {
+            const base_cg_idx: ?u32 = if (base_peeled_oid) |b_oid|
+                try cg.lookupIndex(repo.allocator, repo.io, repo.common, b_oid)
+            else
+                null;
+            if (base_peeled_oid == null or base_cg_idx != null) {
+                return logFast(
+                    repo,
+                    cg,
+                    tip_cg_idx,
+                    base_cg_idx,
+                    limit,
+                    since_time,
+                    format,
+                    custom_format,
+                    diff_flags,
+                    &pathspecs,
+                    active_tree_cache,
+                    out,
+                );
+            }
+        }
+    }
+
     var oid_to_idx: std.AutoHashMapUnmanaged(objects.Oid, u32) = .empty;
     defer oid_to_idx.deinit(repo.allocator);
     var nodes: std.ArrayList(LogNode) = .empty;
@@ -546,38 +576,9 @@ pub fn log(repo: Repo, args: []const []const u8, quote_path: bool, out: *std.Io.
             const should_emit = time_ok and (if (pathspecs.len == 0)
                 true
             else
-                try diff.commitTouchesPathspecs(repo, nodes.items[idx].oid, &pathspecs));
+                try diff.commitTouchesPathspecsCached(repo, nodes.items[idx].oid, &pathspecs, active_tree_cache));
             if (should_emit) {
-                const object = try repo.object(nodes.items[idx].oid);
-                defer repo.allocator.free(object.data);
-                if (object.kind != .commit) return error.NotCommit;
-                switch (format) {
-                    .moonraker => try writeCommitLog(out, nodes.items[idx].oid, object.data),
-                    .oneline => {
-                        try writeCommitOneline(out, nodes.items[idx].oid, object.data);
-                        if (diff_flags.any()) {
-                            _ = try diff.writeCommitDiffFromData(repo, object.data, diff_flags, &pathspecs, out);
-                        }
-                    },
-                    .subject => {
-                        try writeCommitSubject(out, object.data);
-                        if (diff_flags.any()) {
-                            _ = try diff.writeCommitDiffFromData(repo, object.data, diff_flags, &pathspecs, out);
-                        }
-                    },
-                    .raw_body => {
-                        try writeCommitRawBody(out, object.data);
-                        if (diff_flags.any()) {
-                            _ = try diff.writeCommitDiffFromData(repo, object.data, diff_flags, &pathspecs, out);
-                        }
-                    },
-                    .custom => {
-                        try writeCommitCustomFormat(out, nodes.items[idx].oid, object.data, custom_format, diff_flags.nul_terminated);
-                        if (diff_flags.any()) {
-                            _ = try diff.writeCommitDiffFromData(repo, object.data, diff_flags, &pathspecs, out);
-                        }
-                    },
-                }
+                try emitLogCommit(repo, nodes.items[idx].oid, format, custom_format, diff_flags, &pathspecs, active_tree_cache, out);
                 emitted += 1;
                 if (emitted >= limit) return;
             }
@@ -609,6 +610,233 @@ pub fn log(repo: Repo, args: []const []const u8, quote_path: bool, out: *std.Io.
                 heap.appendAssumeCapacity(.{
                     .idx = new_idx,
                     .time = header.committer_time,
+                    .excluded = false,
+                });
+                logHeapSiftUp(heap.items);
+                included_in_heap += 1;
+            }
+        }
+    }
+    return error.TooManyCommits;
+}
+
+const FastLogNode = struct {
+    cg_idx: u32,
+    time: i64,
+    parent_start: u32,
+    parent_count: u8,
+    color: LogColor,
+    in_heap: bool,
+    pushed_excluded: bool,
+    expanded_excluded: bool,
+};
+
+fn emitLogCommit(
+    repo: Repo,
+    oid: objects.Oid,
+    format: anytype,
+    custom_format: []const u8,
+    diff_flags: diff.LogDiffFlags,
+    pathspecs: *const diff.Pathspecs,
+    tree_cache: ?*diff.TreeByteCache,
+    out: *std.Io.Writer,
+) !void {
+    const object = try repo.object(oid);
+    defer repo.allocator.free(object.data);
+    if (object.kind != .commit) return error.NotCommit;
+    switch (format) {
+        .moonraker => try writeCommitLog(out, oid, object.data),
+        .oneline => {
+            try writeCommitOneline(out, oid, object.data);
+            if (diff_flags.any()) {
+                _ = try diff.writeCommitDiffFromDataCached(repo, object.data, diff_flags, pathspecs, tree_cache, out);
+            }
+        },
+        .subject => {
+            try writeCommitSubject(out, object.data);
+            if (diff_flags.any()) {
+                _ = try diff.writeCommitDiffFromDataCached(repo, object.data, diff_flags, pathspecs, tree_cache, out);
+            }
+        },
+        .raw_body => {
+            try writeCommitRawBody(out, object.data);
+            if (diff_flags.any()) {
+                _ = try diff.writeCommitDiffFromDataCached(repo, object.data, diff_flags, pathspecs, tree_cache, out);
+            }
+        },
+        .custom => {
+            try writeCommitCustomFormat(out, oid, object.data, custom_format, diff_flags.nul_terminated);
+            if (diff_flags.any()) {
+                _ = try diff.writeCommitDiffFromDataCached(repo, object.data, diff_flags, pathspecs, tree_cache, out);
+            }
+        },
+    }
+}
+
+fn logFast(
+    repo: Repo,
+    cg: *commit_graph.Chain,
+    tip_cg_idx: u32,
+    base_cg_idx: ?u32,
+    limit: usize,
+    since_time: ?i64,
+    format: anytype,
+    custom_format: []const u8,
+    diff_flags: diff.LogDiffFlags,
+    pathspecs: *const diff.Pathspecs,
+    tree_cache: ?*diff.TreeByteCache,
+    out: *std.Io.Writer,
+) !void {
+    var cg_to_node: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    defer cg_to_node.deinit(repo.allocator);
+    var nodes: std.ArrayList(FastLogNode) = .empty;
+    defer nodes.deinit(repo.allocator);
+    var edges: std.ArrayList(u32) = .empty;
+    defer edges.deinit(repo.allocator);
+    var heap: std.ArrayList(LogHeapItem) = .empty;
+    defer heap.deinit(repo.allocator);
+
+    if (base_cg_idx) |b_idx| {
+        const fc = (try cg.loadFast(repo.io, b_idx)) orelse return error.InvalidObject;
+        const p_start = std.math.cast(u32, edges.items.len) orelse return error.TooManyCommits;
+        try edges.appendSlice(repo.allocator, fc.parents[0..fc.parent_count]);
+        const p_count = std.math.cast(u8, fc.parent_count) orelse return error.TooManyParents;
+        try nodes.append(repo.allocator, .{
+            .cg_idx = b_idx,
+            .time = fc.committer_time,
+            .parent_start = p_start,
+            .parent_count = p_count,
+            .color = .excluded,
+            .in_heap = false,
+            .pushed_excluded = true,
+            .expanded_excluded = false,
+        });
+        try cg_to_node.put(repo.allocator, b_idx, 0);
+        try logHeapPush(repo.allocator, &heap, .{ .idx = 0, .time = fc.committer_time, .excluded = true });
+    }
+
+    const tip_fc = (try cg.loadFast(repo.io, tip_cg_idx)) orelse return error.InvalidObject;
+    const tip_p_start = std.math.cast(u32, edges.items.len) orelse return error.TooManyCommits;
+    try edges.appendSlice(repo.allocator, tip_fc.parents[0..tip_fc.parent_count]);
+    const tip_p_count = std.math.cast(u8, tip_fc.parent_count) orelse return error.TooManyParents;
+    const tip_node_idx = std.math.cast(u32, nodes.items.len) orelse return error.TooManyCommits;
+    try nodes.append(repo.allocator, .{
+        .cg_idx = tip_cg_idx,
+        .time = tip_fc.committer_time,
+        .parent_start = tip_p_start,
+        .parent_count = tip_p_count,
+        .color = .included,
+        .in_heap = true,
+        .pushed_excluded = false,
+        .expanded_excluded = false,
+    });
+    try cg_to_node.put(repo.allocator, tip_cg_idx, tip_node_idx);
+    try logHeapPush(repo.allocator, &heap, .{ .idx = tip_node_idx, .time = tip_fc.committer_time, .excluded = false });
+
+    var included_in_heap: usize = 1;
+    var emitted: usize = 0;
+    const max_pops = graph.max_commits * 2;
+    for (0..max_pops) |_| {
+        if (included_in_heap == 0 or emitted >= limit) return;
+        const item = logHeapPop(&heap) orelse return;
+        const idx = item.idx;
+        if (item.excluded) {
+            if (nodes.items[idx].expanded_excluded) continue;
+            nodes.items[idx].expanded_excluded = true;
+            const p_start: usize = nodes.items[idx].parent_start;
+            const p_count: usize = nodes.items[idx].parent_count;
+            for (0..p_count) |p_i| {
+                const parent_cg = edges.items[p_start + p_i];
+                if (cg_to_node.get(parent_cg)) |p_idx| {
+                    if (nodes.items[p_idx].color == .included) {
+                        nodes.items[p_idx].color = .excluded;
+                        if (nodes.items[p_idx].in_heap) {
+                            included_in_heap -= 1;
+                        }
+                    }
+                    if (!nodes.items[p_idx].pushed_excluded) {
+                        nodes.items[p_idx].pushed_excluded = true;
+                        try logHeapPush(repo.allocator, &heap, .{
+                            .idx = p_idx,
+                            .time = nodes.items[p_idx].time,
+                            .excluded = true,
+                        });
+                    }
+                } else {
+                    if (included_in_heap == 0) break;
+                    if (nodes.items.len >= graph.max_commits) return error.TooManyCommits;
+                    const fc = (try cg.loadFast(repo.io, parent_cg)) orelse return error.InvalidObject;
+                    const new_idx = std.math.cast(u32, nodes.items.len) orelse return error.TooManyCommits;
+                    const new_p_start = std.math.cast(u32, edges.items.len) orelse return error.TooManyCommits;
+                    try edges.appendSlice(repo.allocator, fc.parents[0..fc.parent_count]);
+                    const new_p_count = std.math.cast(u8, fc.parent_count) orelse return error.TooManyParents;
+                    try nodes.ensureUnusedCapacity(repo.allocator, 1);
+                    try cg_to_node.ensureUnusedCapacity(repo.allocator, 1);
+                    try heap.ensureUnusedCapacity(repo.allocator, 1);
+                    nodes.appendAssumeCapacity(.{
+                        .cg_idx = parent_cg,
+                        .time = fc.committer_time,
+                        .parent_start = new_p_start,
+                        .parent_count = new_p_count,
+                        .color = .excluded,
+                        .in_heap = false,
+                        .pushed_excluded = true,
+                        .expanded_excluded = false,
+                    });
+                    cg_to_node.putAssumeCapacity(parent_cg, new_idx);
+                    heap.appendAssumeCapacity(.{
+                        .idx = new_idx,
+                        .time = fc.committer_time,
+                        .excluded = true,
+                    });
+                    logHeapSiftUp(heap.items);
+                }
+            }
+        } else {
+            nodes.items[idx].in_heap = false;
+            if (nodes.items[idx].color == .excluded) continue;
+            included_in_heap -= 1;
+            const time_ok = if (since_time) |since| nodes.items[idx].time >= since else true;
+            if (time_ok) {
+                const oid = (try cg.oidAt(repo.io, nodes.items[idx].cg_idx)) orelse return error.InvalidObject;
+                const should_emit = if (pathspecs.len == 0)
+                    true
+                else
+                    try diff.commitTouchesPathspecsCached(repo, oid, pathspecs, tree_cache);
+                if (should_emit) {
+                    try emitLogCommit(repo, oid, format, custom_format, diff_flags, pathspecs, tree_cache, out);
+                    emitted += 1;
+                    if (emitted >= limit) return;
+                }
+            }
+            const p_start: usize = nodes.items[idx].parent_start;
+            const p_count: usize = nodes.items[idx].parent_count;
+            for (0..p_count) |p_i| {
+                const parent_cg = edges.items[p_start + p_i];
+                if (cg_to_node.contains(parent_cg)) continue;
+                if (nodes.items.len >= graph.max_commits) return error.TooManyCommits;
+                const fc = (try cg.loadFast(repo.io, parent_cg)) orelse return error.InvalidObject;
+                const new_idx = std.math.cast(u32, nodes.items.len) orelse return error.TooManyCommits;
+                const new_p_start = std.math.cast(u32, edges.items.len) orelse return error.TooManyCommits;
+                try edges.appendSlice(repo.allocator, fc.parents[0..fc.parent_count]);
+                const new_p_count = std.math.cast(u8, fc.parent_count) orelse return error.TooManyParents;
+                try nodes.ensureUnusedCapacity(repo.allocator, 1);
+                try cg_to_node.ensureUnusedCapacity(repo.allocator, 1);
+                try heap.ensureUnusedCapacity(repo.allocator, 1);
+                nodes.appendAssumeCapacity(.{
+                    .cg_idx = parent_cg,
+                    .time = fc.committer_time,
+                    .parent_start = new_p_start,
+                    .parent_count = new_p_count,
+                    .color = .included,
+                    .in_heap = true,
+                    .pushed_excluded = false,
+                    .expanded_excluded = false,
+                });
+                cg_to_node.putAssumeCapacity(parent_cg, new_idx);
+                heap.appendAssumeCapacity(.{
+                    .idx = new_idx,
+                    .time = fc.committer_time,
                     .excluded = false,
                 });
                 logHeapSiftUp(heap.items);

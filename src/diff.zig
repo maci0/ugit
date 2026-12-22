@@ -1038,6 +1038,91 @@ fn nextTreeEntry(data: []const u8, pos: *usize) !?RawTreeEntry {
     };
 }
 
+/// Bounded direct-mapped cache of decoded tree object payloads for multi-commit tree diffs.
+/// Caller releases all cached buffers with `deinit`.
+pub const TreeByteCache = struct {
+    const slot_count: usize = 256;
+    const max_total_bytes: usize = 4 * 1024 * 1024;
+    const max_entry_bytes: usize = 512 * 1024;
+
+    const Slot = struct {
+        valid: bool = false,
+        oid: objects.Oid = @splat(0),
+        data: []u8 = &.{},
+    };
+
+    slots: [slot_count]Slot = @splat(.{}),
+    total_bytes: usize = 0,
+
+    pub const init: TreeByteCache = .{};
+
+    pub fn deinit(self: *TreeByteCache, allocator: std.mem.Allocator) void {
+        for (&self.slots) |*slot| {
+            if (slot.valid) {
+                allocator.free(slot.data);
+                slot.* = .{};
+            }
+        }
+        self.total_bytes = 0;
+    }
+
+    fn slotIndex(oid: objects.Oid) usize {
+        const h = std.mem.readInt(u32, oid[0..4], .little);
+        return @as(usize, h) & (slot_count - 1);
+    }
+
+    const Loaded = struct {
+        bytes: []const u8,
+        owned: bool,
+        pinned_slot: ?usize,
+    };
+
+    fn getOrLoad(
+        self: *TreeByteCache,
+        repo: Repo,
+        oid: objects.Oid,
+        pinned_slot: ?usize,
+    ) !Loaded {
+        const idx = slotIndex(oid);
+        const slot = &self.slots[idx];
+        if (slot.valid and std.mem.eql(u8, &slot.oid, &oid)) {
+            return .{ .bytes = slot.data, .owned = false, .pinned_slot = idx };
+        }
+        const data = try loadTreeBytes(repo, oid);
+        errdefer repo.allocator.free(data);
+
+        if (data.len > max_entry_bytes or (pinned_slot != null and pinned_slot.? == idx)) {
+            return .{ .bytes = data, .owned = true, .pinned_slot = null };
+        }
+        const existing_len: usize = if (slot.valid) slot.data.len else 0;
+        if (data.len > max_total_bytes - (self.total_bytes - existing_len)) {
+            var i: usize = 1;
+            while (i < slot_count) : (i += 1) {
+                if (data.len <= max_total_bytes - (self.total_bytes - existing_len)) break;
+                const pos = (idx + i) & (slot_count - 1);
+                if (pinned_slot != null and pinned_slot.? == pos) continue;
+                const ev = &self.slots[pos];
+                if (ev.valid) {
+                    self.total_bytes -= ev.data.len;
+                    repo.allocator.free(ev.data);
+                    ev.* = .{};
+                }
+            }
+        }
+        const existing_after: usize = if (slot.valid) slot.data.len else 0;
+        if (data.len > max_total_bytes - (self.total_bytes - existing_after)) {
+            return .{ .bytes = data, .owned = true, .pinned_slot = null };
+        }
+        if (slot.valid) {
+            self.total_bytes -= slot.data.len;
+            repo.allocator.free(slot.data);
+        }
+        slot.* = .{ .valid = true, .oid = oid, .data = data };
+        self.total_bytes += data.len;
+        return .{ .bytes = data, .owned = false, .pinned_slot = idx };
+    }
+};
+
 fn loadTreeBytes(repo: Repo, oid: objects.Oid) ![]u8 {
     const obj = try repo.object(oid);
     errdefer repo.allocator.free(obj.data);
@@ -1118,6 +1203,7 @@ fn diffTreeObjectsImpl(
     new_tree_oid: ?objects.Oid,
     pathspecs: *const Pathspecs,
     changes_out: ?*std.ArrayList(TreeChange),
+    tree_cache: ?*TreeByteCache,
 ) !bool {
     if (old_tree_oid == null and new_tree_oid == null) return false;
     if (old_tree_oid) |old_oid| {
@@ -1145,14 +1231,26 @@ fn diffTreeObjectsImpl(
             }
         }
 
-        const old_data: ?[]u8 = if (frame.old_tree) |oid| try loadTreeBytes(repo, oid) else null;
-        defer if (old_data) |bytes| repo.allocator.free(bytes);
+        const old_loaded: TreeByteCache.Loaded = if (frame.old_tree) |oid|
+            if (tree_cache) |cache|
+                try cache.getOrLoad(repo, oid, null)
+            else
+                .{ .bytes = try loadTreeBytes(repo, oid), .owned = true, .pinned_slot = null }
+        else
+            .{ .bytes = &.{}, .owned = false, .pinned_slot = null };
+        defer if (old_loaded.owned) repo.allocator.free(old_loaded.bytes);
 
-        const new_data: ?[]u8 = if (frame.new_tree) |oid| try loadTreeBytes(repo, oid) else null;
-        defer if (new_data) |bytes| repo.allocator.free(bytes);
+        const new_loaded: TreeByteCache.Loaded = if (frame.new_tree) |oid|
+            if (tree_cache) |cache|
+                try cache.getOrLoad(repo, oid, old_loaded.pinned_slot)
+            else
+                .{ .bytes = try loadTreeBytes(repo, oid), .owned = true, .pinned_slot = null }
+        else
+            .{ .bytes = &.{}, .owned = false, .pinned_slot = null };
+        defer if (new_loaded.owned) repo.allocator.free(new_loaded.bytes);
 
-        const old_bytes: []const u8 = old_data orelse &.{};
-        const new_bytes: []const u8 = new_data orelse &.{};
+        const old_bytes: []const u8 = old_loaded.bytes;
+        const new_bytes: []const u8 = new_loaded.bytes;
         const skip = skipIdenticalTreePrefix(old_bytes, new_bytes);
         var old_pos: usize = skip;
         var new_pos: usize = skip;
@@ -1246,20 +1344,32 @@ fn diffTreeObjectsImpl(
 
 /// Diffs two Git tree objects iteratively with subtree-OID pruning and pathspec filtering.
 /// Returns changes sorted by path ascending. Caller releases the result via `freeTreeChanges`.
-pub fn diffTreeObjects(
+pub fn diffTreeObjectsCached(
     repo: Repo,
     old_tree_oid: ?objects.Oid,
     new_tree_oid: ?objects.Oid,
     pathspecs: *const Pathspecs,
+    tree_cache: ?*TreeByteCache,
 ) ![]TreeChange {
     var changes: std.ArrayList(TreeChange) = .empty;
     errdefer {
         for (changes.items) |ch| repo.allocator.free(ch.path);
         changes.deinit(repo.allocator);
     }
-    _ = try diffTreeObjectsImpl(repo, old_tree_oid, new_tree_oid, pathspecs, &changes);
+    _ = try diffTreeObjectsImpl(repo, old_tree_oid, new_tree_oid, pathspecs, &changes, tree_cache);
     std.mem.sort(TreeChange, changes.items, {}, treeChangeLess);
     return changes.toOwnedSlice(repo.allocator);
+}
+
+/// Diffs two Git tree objects iteratively with subtree-OID pruning and pathspec filtering.
+/// Returns changes sorted by path ascending. Caller releases the result via `freeTreeChanges`.
+pub fn diffTreeObjects(
+    repo: Repo,
+    old_tree_oid: ?objects.Oid,
+    new_tree_oid: ?objects.Oid,
+    pathspecs: *const Pathspecs,
+) ![]TreeChange {
+    return diffTreeObjectsCached(repo, old_tree_oid, new_tree_oid, pathspecs, null);
 }
 
 fn collectTreeChanges(
@@ -2560,19 +2670,27 @@ pub fn runBlame(
 
 /// Returns true iff `commit_oid` modifies at least one path matching `pathspecs` relative to its first parent.
 pub fn commitTouchesPathspecs(repo: Repo, commit_oid: objects.Oid, pathspecs: *const Pathspecs) !bool {
+    return commitTouchesPathspecsCached(repo, commit_oid, pathspecs, null);
+}
+
+/// Returns true iff `commit_oid` modifies at least one path matching `pathspecs` relative to its first parent.
+pub fn commitTouchesPathspecsCached(
+    repo: Repo,
+    commit_oid: objects.Oid,
+    pathspecs: *const Pathspecs,
+    tree_cache: ?*TreeByteCache,
+) !bool {
     if (pathspecs.len == 0) return true;
 
-    const peeled = try graph.peelObject(repo, commit_oid);
-    defer repo.allocator.free(peeled.object.data);
     var header: graph.CommitHeader = undefined;
-    try graph.parseCommitHeader(peeled.object.data, &header);
+    _ = try graph.peelCommitHeader(repo, commit_oid, &header);
 
     const parent_tree_oid: ?objects.Oid = if (header.parent_count > 0)
         try resolveCommitTreeOid(repo, header.parents[0])
     else
         null;
 
-    return diffTreeObjectsImpl(repo, parent_tree_oid, header.tree, pathspecs, null);
+    return diffTreeObjectsImpl(repo, parent_tree_oid, header.tree, pathspecs, null, tree_cache);
 }
 
 pub const LogDiffMode = enum {
@@ -2598,13 +2716,14 @@ pub const LogDiffFlags = struct {
     }
 };
 
-/// Emits a per-commit diff summary from already-loaded commit bytes.
+/// Emits a per-commit diff summary from already-loaded commit bytes with optional tree cache.
 /// Returns true iff at least one file changed (and diff output was written).
-pub fn writeCommitDiffFromData(
+pub fn writeCommitDiffFromDataCached(
     repo: Repo,
     commit_data: []const u8,
     flags: LogDiffFlags,
     pathspecs: *const Pathspecs,
+    tree_cache: ?*TreeByteCache,
     writer: *std.Io.Writer,
 ) !bool {
     if (!flags.any()) return false;
@@ -2617,7 +2736,7 @@ pub fn writeCommitDiffFromData(
     else
         null;
 
-    const changes = try diffTreeObjects(repo, parent_tree_oid, header.tree, pathspecs);
+    const changes = try diffTreeObjectsCached(repo, parent_tree_oid, header.tree, pathspecs, tree_cache);
     defer freeTreeChanges(repo.allocator, changes);
     if (changes.len == 0) return false;
 
@@ -2660,6 +2779,18 @@ pub fn writeCommitDiffFromData(
         }, writer);
     }
     return true;
+}
+
+/// Emits a per-commit diff summary from already-loaded commit bytes.
+/// Returns true iff at least one file changed (and diff output was written).
+pub fn writeCommitDiffFromData(
+    repo: Repo,
+    commit_data: []const u8,
+    flags: LogDiffFlags,
+    pathspecs: *const Pathspecs,
+    writer: *std.Io.Writer,
+) !bool {
+    return writeCommitDiffFromDataCached(repo, commit_data, flags, pathspecs, null, writer);
 }
 
 /// Emits a per-commit diff summary supporting combined `--raw --numstat -z` as used by Paseo.
