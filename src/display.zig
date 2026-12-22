@@ -6,6 +6,8 @@ const objects = @import("objects.zig");
 const graph = @import("graph.zig");
 const worktree = @import("worktree.zig");
 const diff = @import("diff.zig");
+const config = @import("config.zig");
+const worktrees = @import("worktrees.zig");
 
 pub const log_format: []const u8 = "sha:%H%x1Dauthor:%an%x1Ddate:%ct%x1Dsubject:%s%x1Dmessage:%b%x1E";
 pub const ref_format: []const u8 = "%(if)%(*objecttype)%(then)%(*objecttype) %(*objectname)%(else)%(objecttype) %(objectname)%(end) %(refname)";
@@ -530,13 +532,226 @@ fn matchesRefPrefix(name: []const u8, prefix: []const u8) bool {
     return name.len == trimmed.len or name[trimmed.len] == '/';
 }
 
+fn matchesAnyPrefix(name: []const u8, prefixes: []const []const u8) bool {
+    if (prefixes.len == 0) return true;
+    for (prefixes) |prefix| {
+        if (matchesRefPrefix(name, prefix)) return true;
+    }
+    return false;
+}
+
+fn shortRefName(name: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, name, "refs/heads/")) return name["refs/heads/".len..];
+    if (std.mem.startsWith(u8, name, "refs/remotes/")) return name["refs/remotes/".len..];
+    if (std.mem.startsWith(u8, name, "refs/tags/")) return name["refs/tags/".len..];
+    return name;
+}
+
+fn stripRefComponents(name: []const u8, count: usize) []const u8 {
+    var rest = name;
+    var stripped: usize = 0;
+    while (stripped < count) : (stripped += 1) {
+        const slash = std.mem.findScalar(u8, rest, '/') orelse return rest;
+        rest = rest[slash + 1 ..];
+    }
+    return rest;
+}
+
+const UpstreamInfo = struct {
+    full_ref: ?[]const u8 = null,
+    remote_ref: ?[]const u8 = null,
+    remote_name: ?[]const u8 = null,
+};
+
+fn resolveBranchUpstream(
+    cfg: []const u8,
+    ref_name: []const u8,
+    out_buf: *[4096]u8,
+) UpstreamInfo {
+    if (!std.mem.startsWith(u8, ref_name, "refs/heads/")) return .{};
+    const branch = ref_name["refs/heads/".len..];
+    var sec_buf: [512]u8 = undefined;
+    const section = std.mem.print(&sec_buf, "branch \"{s}\"", .{branch}) catch return .{};
+    const remote = config.value(cfg, section, "remote") orelse return .{};
+    const merge_ref = config.value(cfg, section, "merge") orelse return .{};
+    if (std.mem.eql(u8, remote, ".")) {
+        return .{ .full_ref = merge_ref, .remote_ref = merge_ref, .remote_name = remote };
+    }
+    const short_merge = if (std.mem.startsWith(u8, merge_ref, "refs/heads/"))
+        merge_ref["refs/heads/".len..]
+    else
+        merge_ref;
+    const full = std.mem.print(out_buf, "refs/remotes/{s}/{s}", .{ remote, short_merge }) catch return .{};
+    return .{ .full_ref = full, .remote_ref = merge_ref, .remote_name = remote };
+}
+
+fn resolveBranchPush(
+    cfg: []const u8,
+    ref_name: []const u8,
+    upstream: UpstreamInfo,
+    out_buf: *[4096]u8,
+) struct { remote_name: ?[]const u8 = null, full_ref: ?[]const u8 = null } {
+    if (!std.mem.startsWith(u8, ref_name, "refs/heads/")) return .{};
+    const branch = ref_name["refs/heads/".len..];
+    var sec_buf: [512]u8 = undefined;
+    const section = std.mem.print(&sec_buf, "branch \"{s}\"", .{branch}) catch return .{};
+    const push_remote = config.value(cfg, section, "pushRemote") orelse
+        config.value(cfg, "remote", "pushDefault") orelse
+        upstream.remote_name orelse
+        return .{};
+    if (std.mem.eql(u8, push_remote, ".")) {
+        return .{ .remote_name = push_remote, .full_ref = upstream.full_ref };
+    }
+    const push_default = config.value(cfg, "push", "default") orelse "simple";
+    if ((std.mem.eql(u8, push_default, "upstream") or std.mem.eql(u8, push_default, "tracking")) and
+        upstream.remote_name != null and std.mem.eql(u8, upstream.remote_name.?, push_remote))
+    {
+        return .{ .remote_name = push_remote, .full_ref = upstream.full_ref };
+    }
+    const full = std.mem.print(out_buf, "refs/remotes/{s}/{s}", .{ push_remote, branch }) catch return .{};
+    return .{ .remote_name = push_remote, .full_ref = full };
+}
+
+fn refCommitterTime(repo: Repo, oid: objects.Oid) !i64 {
+    var hdr: graph.CommitHeader = undefined;
+    _ = graph.peelCommitHeader(repo, oid, &hdr) catch |err| switch (err) {
+        error.NotCommit, error.InvalidTag, error.UnknownObject, error.InvalidObject => return 0,
+        else => return err,
+    };
+    return hdr.committer_time;
+}
+
+fn formatRefAtom(
+    repo: Repo,
+    cfg: []const u8,
+    ref: Repo.RefDetail,
+    committer_time: ?i64,
+    atom: []const u8,
+    out: *std.Io.Writer,
+) !void {
+    if (std.mem.eql(u8, atom, "refname")) {
+        try out.writeAll(ref.name);
+    } else if (std.mem.eql(u8, atom, "refname:short")) {
+        try out.writeAll(shortRefName(ref.name));
+    } else if (std.mem.startsWith(u8, atom, "refname:strip=")) {
+        const n = std.fmt.parseInt(usize, atom["refname:strip=".len..], 10) catch return error.UnsupportedFormat;
+        try out.writeAll(stripRefComponents(ref.name, n));
+    } else if (std.mem.eql(u8, atom, "objectname")) {
+        try out.writeAll(&objects.formatOid(ref.oid));
+    } else if (std.mem.eql(u8, atom, "objecttype")) {
+        const obj = try repo.object(ref.oid);
+        defer repo.allocator.free(obj.data);
+        try out.writeAll(@tagName(obj.kind));
+    } else if (std.mem.eql(u8, atom, "symref")) {
+        if (ref.symref) |s| try out.writeAll(s);
+    } else if (std.mem.eql(u8, atom, "upstream")) {
+        var up_buf: [4096]u8 = undefined;
+        const up = resolveBranchUpstream(cfg, ref.name, &up_buf);
+        if (up.full_ref) |u| try out.writeAll(u);
+    } else if (std.mem.eql(u8, atom, "upstream:short")) {
+        var up_buf: [4096]u8 = undefined;
+        const up = resolveBranchUpstream(cfg, ref.name, &up_buf);
+        if (up.full_ref) |u| try out.writeAll(shortRefName(u));
+    } else if (std.mem.eql(u8, atom, "upstream:remoteref")) {
+        var up_buf: [4096]u8 = undefined;
+        const up = resolveBranchUpstream(cfg, ref.name, &up_buf);
+        if (up.remote_ref) |r| try out.writeAll(r);
+    } else if (std.mem.eql(u8, atom, "upstream:track,nobracket")) {
+        var up_buf: [4096]u8 = undefined;
+        const up = resolveBranchUpstream(cfg, ref.name, &up_buf);
+        if (up.full_ref) |u| {
+            const up_oid: ?objects.Oid = repo.resolveExactRef(u) catch |err| switch (err) {
+                error.UnknownRef, error.InvalidRef => null,
+                else => return err,
+            };
+            if (up_oid) |target_oid| {
+                const ab = try graph.aheadBehind(repo, ref.oid, target_oid);
+                if (ab.ahead > 0 and ab.behind > 0) {
+                    try out.print("ahead {d}, behind {d}", .{ ab.ahead, ab.behind });
+                } else if (ab.ahead > 0) {
+                    try out.print("ahead {d}", .{ab.ahead});
+                } else if (ab.behind > 0) {
+                    try out.print("behind {d}", .{ab.behind});
+                }
+            } else {
+                try out.writeAll("gone");
+            }
+        }
+    } else if (std.mem.eql(u8, atom, "push")) {
+        var up_buf: [4096]u8 = undefined;
+        const up = resolveBranchUpstream(cfg, ref.name, &up_buf);
+        var push_buf: [4096]u8 = undefined;
+        const p = resolveBranchPush(cfg, ref.name, up, &push_buf);
+        if (p.full_ref) |pf| try out.writeAll(pf);
+    } else if (std.mem.eql(u8, atom, "push:remotename")) {
+        var up_buf: [4096]u8 = undefined;
+        const up = resolveBranchUpstream(cfg, ref.name, &up_buf);
+        var push_buf: [4096]u8 = undefined;
+        const p = resolveBranchPush(cfg, ref.name, up, &push_buf);
+        if (p.remote_name) |rn| try out.writeAll(rn);
+    } else if (std.mem.eql(u8, atom, "worktreepath")) {
+        if (try worktrees.branchWorktreePath(repo, ref.name)) |wt_path| {
+            defer repo.allocator.free(wt_path);
+            try out.writeAll(wt_path);
+        }
+    } else if (std.mem.eql(u8, atom, "committerdate:unix")) {
+        const ts = committer_time orelse try refCommitterTime(repo, ref.oid);
+        try out.print("{d}", .{ts});
+    } else {
+        return error.UnsupportedFormat;
+    }
+}
+
+fn writeFormattedRef(
+    repo: Repo,
+    cfg: []const u8,
+    ref: Repo.RefDetail,
+    committer_time: ?i64,
+    format: []const u8,
+    out: *std.Io.Writer,
+) !void {
+    var i: usize = 0;
+    while (i < format.len) {
+        if (format[i] != '%') {
+            try out.writeByte(format[i]);
+            i += 1;
+            continue;
+        }
+        if (i + 1 >= format.len) {
+            try out.writeByte('%');
+            break;
+        }
+        const next = format[i + 1];
+        if (next == '%') {
+            try out.writeByte('%');
+            i += 2;
+        } else if (next == '(') {
+            const close = std.mem.findScalarPos(u8, format, i + 2, ')') orelse return error.UnsupportedFormat;
+            const atom = format[i + 2 .. close];
+            try formatRefAtom(repo, cfg, ref, committer_time, atom, out);
+            i = close + 1;
+        } else if (i + 2 < format.len and std.ascii.isHex(format[i + 1]) and std.ascii.isHex(format[i + 2])) {
+            const byte = std.fmt.parseInt(u8, format[i + 1 .. i + 3], 16) catch return error.UnsupportedFormat;
+            try out.writeByte(byte);
+            i += 3;
+        } else {
+            try out.writeByte('%');
+            i += 1;
+        }
+    }
+    try out.writeByte('\n');
+}
+
 pub fn tags(repo: Repo, args: []const []const u8, out: *std.Io.Writer) !void {
     var count: usize = 0;
     var has_count = false;
-    var contains: []const u8 = "HEAD";
-    var merged: []const u8 = "HEAD";
-    var tab_mode = false;
-    var prefix: []const u8 = "";
+    var contains: ?[]const u8 = null;
+    var merged: ?[]const u8 = null;
+    var format_spec: ?[]const u8 = null;
+    var sort_mode: enum { name, creatordate_desc, committerdate_desc } = .name;
+    var prefixes: [32][]const u8 = @splat("");
+    var prefix_count: usize = 0;
+
     for (args) |arg| {
         if (std.mem.startsWith(u8, arg, "--count=")) {
             count = try std.fmt.parseInt(usize, arg[8..], 10);
@@ -546,49 +761,86 @@ pub fn tags(repo: Repo, args: []const []const u8, out: *std.Io.Writer) !void {
         } else if (std.mem.startsWith(u8, arg, "--merged=")) {
             merged = arg[9..];
         } else if (std.mem.startsWith(u8, arg, "--format=")) {
-            const spec = arg[9..];
-            if (std.mem.eql(u8, spec, ref_format)) {
-                tab_mode = false;
-            } else if (std.mem.eql(u8, spec, tab_ref_format)) {
-                tab_mode = true;
-            } else {
-                return error.UnsupportedFormat;
-            }
+            format_spec = arg[9..];
         } else if (std.mem.startsWith(u8, arg, "--sort=")) {
-            if (!std.mem.eql(u8, arg[7..], "-creatordate")) return error.UnsupportedSort;
-        } else if (arg[0] != '-') {
-            prefix = arg;
+            const sort_arg = arg[7..];
+            if (std.mem.eql(u8, sort_arg, "-creatordate")) {
+                sort_mode = .creatordate_desc;
+            } else if (std.mem.eql(u8, sort_arg, "-committerdate")) {
+                sort_mode = .committerdate_desc;
+            } else {
+                return error.UnsupportedSort;
+            }
+        } else if (arg.len > 0 and arg[0] != '-') {
+            if (prefix_count >= prefixes.len) return error.InvalidArguments;
+            prefixes[prefix_count] = arg;
+            prefix_count += 1;
         } else {
             return error.InvalidArguments;
         }
     }
 
-    if (tab_mode) {
+    const is_moonraker_tag_mode = (format_spec != null and std.mem.eql(u8, format_spec.?, ref_format)) or
+        contains != null or merged != null or sort_mode == .creatordate_desc;
+
+    if (!is_moonraker_tag_mode) {
         const limit: usize = if (has_count and count != 0) count else Repo.max_refs;
         if (limit > Repo.max_refs) return error.TooManyRefs;
-        const refs = try repo.refs();
-        defer repo.freeRefs(refs);
-        std.mem.sort(Repo.Ref, refs, {}, struct {
-            fn less(_: void, a: Repo.Ref, b: Repo.Ref) bool {
-                return std.mem.order(u8, a.name, b.name) == .lt;
+        const spec = format_spec orelse "%(objectname) %(objecttype)%09%(refname)";
+        const needs_cfg = std.mem.find(u8, spec, "%(upstream") != null or std.mem.find(u8, spec, "%(push") != null;
+        const cfg_bytes: ?[]u8 = if (needs_cfg)
+            repo.read("config") catch |err| switch (err) {
+                error.FileNotFound => null,
+                else => return err,
             }
-        }.less);
-        var emitted: usize = 0;
-        for (refs) |ref| {
-            if (!matchesRefPrefix(ref.name, prefix)) continue;
-            if (emitted >= limit) break;
-            try out.print("{s}\t{s}\n", .{ ref.name, objects.formatOid(ref.oid) });
-            emitted += 1;
+        else
+            null;
+        defer if (cfg_bytes) |b| repo.allocator.free(b);
+        const cfg = cfg_bytes orelse "";
+
+        const ref_details = try repo.refsWithSymrefs();
+        defer repo.freeRefDetails(ref_details);
+
+        const active_prefixes = prefixes[0..prefix_count];
+        const EntryWithTime = struct {
+            ref: Repo.RefDetail,
+            time: i64,
+        };
+        var filtered: std.ArrayList(EntryWithTime) = .empty;
+        defer filtered.deinit(repo.allocator);
+        for (ref_details) |ref| {
+            if (!matchesAnyPrefix(ref.name, active_prefixes)) continue;
+            const ts: i64 = if (sort_mode == .committerdate_desc) try refCommitterTime(repo, ref.oid) else 0;
+            try filtered.append(repo.allocator, .{ .ref = ref, .time = ts });
+        }
+        if (sort_mode == .committerdate_desc) {
+            std.mem.sort(EntryWithTime, filtered.items, {}, struct {
+                fn less(_: void, a: EntryWithTime, b: EntryWithTime) bool {
+                    if (a.time != b.time) return a.time > b.time;
+                    return std.mem.order(u8, a.ref.name, b.ref.name) == .lt;
+                }
+            }.less);
+        } else {
+            std.mem.sort(EntryWithTime, filtered.items, {}, struct {
+                fn less(_: void, a: EntryWithTime, b: EntryWithTime) bool {
+                    return std.mem.order(u8, a.ref.name, b.ref.name) == .lt;
+                }
+            }.less);
+        }
+        const emit_count = @min(limit, filtered.items.len);
+        for (filtered.items[0..emit_count]) |item| {
+            const cached_time: ?i64 = if (sort_mode == .committerdate_desc) item.time else null;
+            try writeFormattedRef(repo, cfg, item.ref, cached_time, spec, out);
         }
         return;
     }
 
-    if (!std.mem.eql(u8, prefix, "refs/tags")) return error.InvalidArguments;
+    if (prefix_count != 1 or !std.mem.eql(u8, prefixes[0], "refs/tags")) return error.InvalidArguments;
     if (!has_count) count = 100;
     if (count == 0) count = Repo.max_refs;
     if (count > Repo.max_refs) return error.TooManyRefs;
-    const start = try graph.peel(repo, try graph.resolveRev(repo, contains));
-    const tip = try graph.resolveRev(repo, merged);
+    const start = try graph.peel(repo, try graph.resolveRev(repo, contains orelse "HEAD"));
+    const tip = try graph.resolveRev(repo, merged orelse "HEAD");
     var cg = try graph.CommitGraph.build(repo, tip);
     defer cg.deinit(repo.allocator);
     const descendants = try cg.descendantsOf(repo.allocator, start);

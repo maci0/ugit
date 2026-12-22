@@ -280,10 +280,13 @@ fn expandTree(repo: Repo, tree_oid: objects.Oid) ![]worktree.Entry {
 }
 
 fn writeIndexLocked(repo: Repo, entries: []const worktree.Entry) !void {
-    const index_lock = try repo.git.createFile(repo.io, "index.lock", .{ .exclusive = true });
+    var lock_buf: [4096]u8 = undefined;
+    const lock_path = try repo.indexLockPath(&lock_buf);
+    const idx_dir = repo.indexBaseDir();
+    const index_lock = try idx_dir.createFile(repo.io, lock_path, .{ .exclusive = true });
     defer index_lock.close(repo.io);
     var installed_index = false;
-    defer if (!installed_index) repo.git.deleteFile(repo.io, "index.lock") catch |err| std.log.err("remove index lock: {s}", .{@errorName(err)});
+    defer if (!installed_index) idx_dir.deleteFile(repo.io, lock_path) catch |err| std.log.err("remove index lock: {s}", .{@errorName(err)});
     try worktree.writeIndex(repo, entries, index_lock);
     installed_index = true;
 }

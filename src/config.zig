@@ -22,6 +22,138 @@ pub fn value(config: []const u8, section: []const u8, key: []const u8) ?[]const 
     return result;
 }
 
+pub const Entry = struct {
+    key: []u8,
+    value: []const u8,
+};
+
+pub const max_entries: usize = 16384;
+
+pub fn freeEntries(allocator: std.mem.Allocator, entries: []Entry) void {
+    for (entries) |entry| allocator.free(entry.key);
+    allocator.free(entries);
+}
+
+/// Parses all `section[.subsection].key = value` entries from Git config bytes.
+/// Entry values borrow `config`; caller frees keys and slice via `freeEntries`.
+pub fn parseEntries(allocator: std.mem.Allocator, config: []const u8) ![]Entry {
+    var list: std.ArrayList(Entry) = .empty;
+    errdefer {
+        for (list.items) |entry| allocator.free(entry.key);
+        list.deinit(allocator);
+    }
+
+    var sec_name: []const u8 = "";
+    var sub_name: ?[]const u8 = null;
+    var lines = std.mem.splitScalar(u8, config, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#' or line[0] == ';') continue;
+        if (line[0] == '[') {
+            if (!std.mem.endsWith(u8, line, "]")) continue;
+            const inner = std.mem.trim(u8, line[1 .. line.len - 1], " \t");
+            if (std.mem.findScalar(u8, inner, '"')) |q1| {
+                const q2 = std.mem.findScalarLast(u8, inner, '"') orelse continue;
+                if (q2 <= q1) continue;
+                sec_name = std.mem.trim(u8, inner[0..q1], " \t");
+                sub_name = inner[q1 + 1 .. q2];
+            } else {
+                sec_name = inner;
+                sub_name = null;
+            }
+            continue;
+        }
+        if (sec_name.len == 0) continue;
+        const raw_key, const raw_val = std.mem.cutScalar(u8, line, '=') orelse .{ line, "true" };
+        const var_name = std.mem.trim(u8, raw_key, " \t");
+        if (var_name.len == 0) continue;
+        var val = std.mem.trim(u8, raw_val, " \t");
+        if (val.len >= 2 and val[0] == '"' and val[val.len - 1] == '"') {
+            val = val[1 .. val.len - 1];
+        }
+        if (list.items.len >= max_entries) return error.InvalidConfig;
+        const full_len = sec_name.len + 1 + (if (sub_name) |s| s.len + 1 else 0) + var_name.len;
+        const key_buf = try allocator.alloc(u8, full_len);
+        errdefer allocator.free(key_buf);
+        var pos: usize = 0;
+        for (sec_name) |c| {
+            key_buf[pos] = std.ascii.toLower(c);
+            pos += 1;
+        }
+        key_buf[pos] = '.';
+        pos += 1;
+        if (sub_name) |s| {
+            @memcpy(key_buf[pos..][0..s.len], s);
+            pos += s.len;
+            key_buf[pos] = '.';
+            pos += 1;
+        }
+        for (var_name) |c| {
+            key_buf[pos] = std.ascii.toLower(c);
+            pos += 1;
+        }
+        try list.append(allocator, .{ .key = key_buf, .value = val });
+    }
+    return list.toOwnedSlice(allocator);
+}
+
+/// Sets or appends `key = val` in Git config text. Caller frees returned bytes.
+pub fn setOrAdd(allocator: std.mem.Allocator, config: []const u8, full_key: []const u8, new_val: []const u8, add_only: bool) ![]u8 {
+    if (std.mem.findAny(u8, new_val, "\r\n\x00") != null) return error.InvalidConfig;
+    const first = std.mem.findScalar(u8, full_key, '.') orelse return error.InvalidArguments;
+    const last = std.mem.findScalarLast(u8, full_key, '.') orelse return error.InvalidArguments;
+    const sec = full_key[0..first];
+    const var_name = full_key[last + 1 ..];
+    if (sec.len == 0 or var_name.len == 0) return error.InvalidArguments;
+
+    var header_buf: [4096]u8 = undefined;
+    const header = if (first == last)
+        std.mem.print(&header_buf, "{s}", .{sec}) catch return error.InvalidConfig
+    else
+        std.mem.print(&header_buf, "{s} \"{s}\"", .{ sec, full_key[first + 1 .. last] }) catch return error.InvalidConfig;
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+
+    var in_section = false;
+    var found_section = false;
+    var replaced = false;
+    var lines = std.mem.splitScalar(u8, config, '\n');
+    while (lines.next()) |raw| {
+        const is_last_empty = lines.peek() == null and raw.len == 0;
+        if (is_last_empty) break;
+        const trimmed = std.mem.trim(u8, raw, " \t\r");
+        if (trimmed.len > 0 and trimmed[0] == '[') {
+            if (in_section and add_only and !replaced) {
+                try out.writer.print("\t{s} = {s}\n", .{ var_name, new_val });
+                replaced = true;
+            }
+            const inner = if (std.mem.endsWith(u8, trimmed, "]")) trimmed[1 .. trimmed.len - 1] else "";
+            in_section = std.mem.eql(u8, inner, header);
+            if (in_section) found_section = true;
+            try out.writer.print("{s}\n", .{raw});
+            continue;
+        }
+        if (in_section and !add_only and !replaced) {
+            if (std.mem.cutScalar(u8, trimmed, '=')) |kv| {
+                if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, kv[0], " \t"), var_name)) {
+                    try out.writer.print("\t{s} = {s}\n", .{ var_name, new_val });
+                    replaced = true;
+                    continue;
+                }
+            }
+        }
+        try out.writer.print("{s}\n", .{raw});
+    }
+    if (!replaced) {
+        if (!found_section) {
+            try out.writer.print("[{s}]\n", .{header});
+        }
+        try out.writer.print("\t{s} = {s}\n", .{ var_name, new_val });
+    }
+    return out.toOwnedSlice();
+}
+
 test "config values preserve subsection names and select last value" {
     try std.testing.expectEqualStrings("https://example/repo.git", value("[remote \"origin\"]\n url = https://example/repo.git\n", "remote \"origin\"", "url") orelse return error.MissingValue);
     try std.testing.expectEqualStrings("second", value("[core]\n x = first\n x = second\n", "core", "x") orelse return error.MissingValue);

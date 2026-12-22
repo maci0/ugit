@@ -1060,7 +1060,7 @@ fn parseReceivePackStatus(response: []const u8, expected_refs: []const []const u
     }
 }
 
-fn setBranchUpstream(repo: Repo, branch: []const u8, remote: []const u8, merge_ref: []const u8) !void {
+pub fn setBranchUpstream(repo: Repo, branch: []const u8, remote: []const u8, merge_ref: []const u8) !void {
     if (branch.len == 0 or std.mem.findAny(u8, branch, "\"\r\n]") != null) return error.InvalidRef;
     if (!validRemoteName(remote)) return error.InvalidRemote;
     if (!Repo.validRef(merge_ref) or std.mem.findAny(u8, merge_ref, "\r\n") != null) return error.InvalidRef;

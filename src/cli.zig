@@ -46,11 +46,24 @@ pub const Command = enum {
     cherry_pick,
     ls_remote,
     push,
+    version,
+};
+
+pub const ConfigOverride = struct {
+    key: []const u8,
+    value: []const u8,
 };
 
 pub const Invocation = struct {
     directory: []const u8,
     quote_path: bool = true,
+    literal_pathspecs: bool = false,
+    excludes_file: ?[]const u8 = null,
+    ignore_case: ?bool = null,
+    git_dir_env: ?[]const u8 = null,
+    index_file_env: ?[]const u8 = null,
+    config_overrides: [16]ConfigOverride = @splat(.{ .key = "", .value = "" }),
+    config_override_count: usize = 0,
     command: Command,
     args: []const []const u8,
 };
@@ -72,23 +85,61 @@ pub fn parse(argv: []const []const u8) ParseError!Invocation {
     var index: usize = 0;
     var directory: []const u8 = ".";
     var quote_path: bool = true;
+    var literal_pathspecs: bool = false;
+    var excludes_file: ?[]const u8 = null;
+    var ignore_case: ?bool = null;
+    var config_overrides: [16]ConfigOverride = @splat(.{ .key = "", .value = "" });
+    var config_override_count: usize = 0;
+
     while (index < argv.len) {
         const arg = argv[index];
         if (eq(arg, "-C")) {
             if (index + 1 >= argv.len) return error.InvalidArguments;
             directory = argv[index + 1];
             index += 2;
-        } else if (eq(arg, "--no-pager")) {
+        } else if (eq(arg, "--no-pager") or eq(arg, "--no-optional-locks")) {
+            index += 1;
+        } else if (eq(arg, "--literal-pathspecs")) {
+            literal_pathspecs = true;
             index += 1;
         } else if (eq(arg, "-c")) {
             if (index + 1 >= argv.len) return error.InvalidArguments;
             const setting = argv[index + 1];
-            if (eq(setting, "core.quotePath=false")) {
-                quote_path = false;
-            } else if (eq(setting, "core.quotePath=true")) {
-                quote_path = true;
+            const eq_pos = std.mem.findScalar(u8, setting, '=') orelse return error.InvalidArguments;
+            const key = setting[0..eq_pos];
+            const val = setting[eq_pos + 1 ..];
+            if (std.ascii.eqlIgnoreCase(key, "core.quotepath")) {
+                if (std.ascii.eqlIgnoreCase(val, "false") or eq(val, "0")) {
+                    quote_path = false;
+                } else if (std.ascii.eqlIgnoreCase(val, "true") or eq(val, "1")) {
+                    quote_path = true;
+                } else {
+                    return error.InvalidArguments;
+                }
+            } else if (std.ascii.eqlIgnoreCase(key, "core.fsmonitor") or
+                std.ascii.eqlIgnoreCase(key, "safe.bareRepository") or
+                std.ascii.eqlIgnoreCase(key, "diff.suppressBlankEmpty") or
+                std.ascii.eqlIgnoreCase(key, "maintenance.auto") or
+                std.ascii.eqlIgnoreCase(key, "gc.auto") or
+                std.ascii.eqlIgnoreCase(key, "fetch.writeCommitGraph"))
+            {
+                // Accepted no-op overrides used by Paseo.
+            } else if (std.ascii.eqlIgnoreCase(key, "core.excludesFile")) {
+                excludes_file = val;
+            } else if (std.ascii.eqlIgnoreCase(key, "core.ignoreCase")) {
+                if (std.ascii.eqlIgnoreCase(val, "true") or eq(val, "1")) {
+                    ignore_case = true;
+                } else if (std.ascii.eqlIgnoreCase(val, "false") or eq(val, "0")) {
+                    ignore_case = false;
+                } else {
+                    return error.InvalidArguments;
+                }
             } else {
                 return error.InvalidArguments;
+            }
+            if (config_override_count < config_overrides.len) {
+                config_overrides[config_override_count] = .{ .key = key, .value = val };
+                config_override_count += 1;
             }
             index += 2;
         } else {
@@ -97,6 +148,20 @@ pub fn parse(argv: []const []const u8) ParseError!Invocation {
     }
     if (index >= argv.len) return error.InvalidArguments;
     const name = argv[index];
+    if (eq(name, "--version")) {
+        if (index + 1 != argv.len) return error.InvalidArguments;
+        return .{
+            .directory = directory,
+            .quote_path = quote_path,
+            .literal_pathspecs = literal_pathspecs,
+            .excludes_file = excludes_file,
+            .ignore_case = ignore_case,
+            .config_overrides = config_overrides,
+            .config_override_count = config_override_count,
+            .command = .version,
+            .args = &.{},
+        };
+    }
     const command = inline for (@typeInfo(Command).@"enum".field_names) |field| {
         const spelling = comptime spellingOf(field);
         if (eq(name, &spelling)) break @field(Command, field);
@@ -106,6 +171,11 @@ pub fn parse(argv: []const []const u8) ParseError!Invocation {
     return .{
         .directory = directory,
         .quote_path = quote_path,
+        .literal_pathspecs = literal_pathspecs,
+        .excludes_file = excludes_file,
+        .ignore_case = ignore_case,
+        .config_overrides = config_overrides,
+        .config_override_count = config_override_count,
         .command = command,
         .args = args,
     };
@@ -221,6 +291,34 @@ fn validateLog(args: []const []const u8) ParseError!void {
 
 fn validateRevList(args: []const []const u8) ParseError!void {
     if (args.len == 2 and eq(args[0], "--tags") and eq(args[1], "--max-count=1")) return;
+    if (args.len == 3 and args[0][0] != '-' and eq(args[1], "--not") and eq(args[2], "--remotes")) return;
+    if (isOneOf("--parents", args)) {
+        var has_max = false;
+        var ops: usize = 0;
+        var after_eoo = false;
+        for (args) |arg| {
+            if (after_eoo) {
+                ops += 1;
+                continue;
+            }
+            if (eq(arg, "--end-of-options")) {
+                after_eoo = true;
+                continue;
+            }
+            if (eq(arg, "--parents")) continue;
+            if (std.mem.startsWith(u8, arg, "--max-count=") and isDecimalCount(arg["--max-count=".len..])) {
+                has_max = true;
+                continue;
+            }
+            if (arg[0] != '-') {
+                ops += 1;
+                continue;
+            }
+            return error.InvalidArguments;
+        }
+        if (!has_max or ops != 1) return error.InvalidArguments;
+        return;
+    }
     if (isOneOf("--left-right", args)) {
         if (!isOneOf("--count", args)) return error.InvalidArguments;
         if (try operands(args, &.{ "--count", "--left-right" }, &.{}) != 1) {
@@ -239,6 +337,16 @@ fn validateRevList(args: []const []const u8) ParseError!void {
 }
 
 fn validateBranch(args: []const []const u8) ParseError!void {
+    if (args.len == 1 and eq(args[0], "--show-current")) return;
+    if (args.len >= 2 and eq(args[0], "--set-upstream-to") and args[1][0] != '-') {
+        if (args.len == 2 or (args.len == 3 and args[2][0] != '-')) return;
+        return error.InvalidArguments;
+    }
+    if (args.len >= 1 and std.mem.startsWith(u8, args[0], "--set-upstream-to=") and args[0].len > "--set-upstream-to=".len) {
+        if (args.len == 1 or (args.len == 2 and args[1][0] != '-')) return;
+        return error.InvalidArguments;
+    }
+    if (args.len == 3 and eq(args[0], "--track") and args[1][0] != '-' and args[2][0] != '-') return;
     if (args.len > 0 and (eq(args[0], "-d") or eq(args[0], "-D"))) {
         var rest = args[1..];
         var saw_dash = false;
@@ -419,18 +527,35 @@ fn validateCheckout(args: []const []const u8) ParseError!void {
 }
 
 fn validateRevParse(args: []const []const u8) ParseError!void {
-    if (args.len == 1) {
-        if (args[0][0] != '-') return;
-        if (isOneOf(args[0], &.{
-            "--show-toplevel",
-            "--git-dir",
-            "--git-common-dir",
-            "--is-inside-work-tree",
-        })) return;
-        return error.InvalidArguments;
+    if (args.len == 0) return error.InvalidArguments;
+    if (args.len == 1 and args[0][0] != '-') return;
+    // Multi-flag or single-flag path/repo metadata queries.
+    {
+        var all_meta = true;
+        var i: usize = 0;
+        while (i < args.len) : (i += 1) {
+            const arg = args[i];
+            if (isOneOf(arg, &.{
+                "--show-toplevel",
+                "--git-dir",
+                "--absolute-git-dir",
+                "--git-common-dir",
+                "--is-inside-work-tree",
+                "--path-format=absolute",
+            })) continue;
+            if (eq(arg, "--git-path")) {
+                if (i + 1 >= args.len or args[i + 1][0] == '-') return error.InvalidArguments;
+                i += 1;
+                continue;
+            }
+            all_meta = false;
+            break;
+        }
+        if (all_meta) return;
     }
     if (args.len == 2) {
         if (eq(args[0], "--abbrev-ref") and eq(args[1], "HEAD")) return;
+        if (eq(args[0], "--symbolic-full-name") and args[1][0] != '-') return;
         if (eq(args[0], "--short") and args[1][0] != '-') return;
         if (std.mem.startsWith(u8, args[0], "--short=") and isDecimalCount(args[0]["--short=".len..]) and args[1][0] != '-') return;
     }
@@ -460,9 +585,7 @@ fn validateRevParse(args: []const []const u8) ParseError!void {
 }
 
 fn validateSymbolicRef(args: []const []const u8) ParseError!void {
-    if (args.len == 1 and args[0][0] != '-') return;
-    if (args.len == 2 and (eq(args[0], "-q") or eq(args[0], "--quiet")) and args[1][0] != '-') return;
-    return error.InvalidArguments;
+    if (try operands(args, &.{ "-q", "--quiet", "--short" }, &.{}) != 1) return error.InvalidArguments;
 }
 
 fn validateUpdateRef(args: []const []const u8) ParseError!void {
@@ -675,6 +798,28 @@ fn validatePush(args: []const []const u8) ParseError!void {
     _ = try operands(split.head, &.{ "--set-upstream", "-u", "--dry-run" }, &.{});
 }
 
+fn validateConfig(args: []const []const u8) ParseError!void {
+    if (args.len == 0) return error.InvalidArguments;
+    const split = splitDashDash(args);
+    if (isOneOf("--list", split.head) or isOneOf("-l", split.head)) {
+        if (split.tail != null) return error.InvalidArguments;
+        if (try operands(split.head, &.{ "--list", "-l", "--null", "-z", "--show-origin" }, &.{}) != 0) {
+            return error.InvalidArguments;
+        }
+        return;
+    }
+    if (isOneOf("--get", split.head) or isOneOf("--get-all", split.head) or isOneOf("--get-regexp", split.head) or isOneOf("--type=bool", split.head)) {
+        const head_ops = try operands(split.head, &.{ "--get", "--get-all", "--get-regexp", "--type=bool", "--null", "-z" }, &.{});
+        const tail_len: usize = if (split.tail) |tail| tail.len else 0;
+        if (head_ops + tail_len != 1) return error.InvalidArguments;
+        return;
+    }
+    // Write forms: config [--add] [--] <key> <value>
+    const head_ops = try operands(split.head, &.{"--add"}, &.{});
+    const tail_len: usize = if (split.tail) |tail| tail.len else 0;
+    if (head_ops + tail_len != 2) return error.InvalidArguments;
+}
+
 fn validate(command: Command, args: []const []const u8) ParseError!void {
     switch (command) {
         .status => {
@@ -694,6 +839,7 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
         },
         .rev_list => try validateRevList(args),
         .merge_base => {
+            if (args.len == 4 and eq(args[0], "--is-ancestor") and eq(args[1], "--") and args[2].len > 0 and args[3].len > 0) return;
             if (args.len == 3 and eq(args[0], "--is-ancestor") and args[1][0] != '-' and args[2][0] != '-') return;
             if (args.len == 2 and args[0][0] != '-' and args[1][0] != '-') return;
             return error.InvalidArguments;
@@ -712,7 +858,7 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
             if (args.len != 1 or !eq(args[0], "--full")) return error.InvalidArguments;
         },
         .cat_file => {
-            if (args.len == 1 and eq(args[0], "--batch-check=%(objecttype)")) return;
+            if (args.len == 1 and (eq(args[0], "--batch-check=%(objecttype)") or eq(args[0], "--batch-check=%(objectname)") or eq(args[0], "--batch"))) return;
             if (args.len != 2) return error.InvalidArguments;
             const is_exists = eq(args[0], "-e") and std.mem.endsWith(u8, args[1], "^{commit}");
             const is_type = eq(args[0], "-t") and args[1][0] != '-';
@@ -724,6 +870,7 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
             if (args.len == 0) return;
             if (args.len == 1 and (eq(args[0], "-v") or eq(args[0], "--verbose"))) return;
             if (args.len == 2 and eq(args[0], "get-url") and args[1][0] != '-') return;
+            if (args.len == 3 and eq(args[0], "get-url") and eq(args[1], "--push") and args[2][0] != '-') return;
             if (args.len != 3 or !eq(args[0], "set-url") or args[1][0] == '-') return error.InvalidArguments;
         },
         .pull => {
@@ -735,11 +882,9 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
         },
         .log => try validateLog(args),
         .for_each_ref => {
-            if (try operands(args, &.{}, &.{ "--count=", "--sort=", "--contains=", "--merged=", "--format=" }) > 1) return error.InvalidArguments;
+            _ = try operands(args, &.{}, &.{ "--count=", "--sort=", "--contains=", "--merged=", "--format=" });
         },
-        .config => {
-            if (args.len != 2 or !eq(args[0], "--get") or args[1][0] == '-') return error.InvalidArguments;
-        },
+        .config => try validateConfig(args),
         .diff => try validateDiff(args),
         .show => {
             const split = splitDashDash(args);
@@ -769,6 +914,10 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
             }
         },
         .show_ref => {
+            if (isOneOf("--verify", args)) {
+                if (try operands(args, &.{ "--verify", "--quiet", "-q" }, &.{}) != 1) return error.InvalidArguments;
+                return;
+            }
             if (try operands(args, &.{ "--heads", "--tags" }, &.{}) != 0) return error.InvalidArguments;
         },
         .tag => try validateTag(args),
@@ -778,6 +927,7 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
             }
         },
         .hash_object => {
+            if (args.len == 1 and eq(args[0], "--stdin-paths")) return;
             if (try operands(args, &.{"-w"}, &.{}) != 1) {
                 return error.InvalidArguments;
             }
@@ -786,9 +936,9 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
         .merge => try validateMerge(args),
         .symbolic_ref => try validateSymbolicRef(args),
         .check_ref_format => {
-            if (args.len != 2 or !eq(args[0], "--branch") or args[1].len == 0) {
-                return error.InvalidArguments;
-            }
+            if (args.len == 1 and args[0][0] != '-') return;
+            if (args.len == 2 and eq(args[0], "--branch") and args[1].len > 0) return;
+            return error.InvalidArguments;
         },
         .update_ref => try validateUpdateRef(args),
         .write_tree => {
@@ -809,6 +959,7 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
         },
         .ls_remote => try validateLsRemote(args),
         .push => try validatePush(args),
+        .version => if (args.len != 0) return error.InvalidArguments,
     }
 }
 
@@ -1082,13 +1233,14 @@ test "gauntlet plumbing commands and flags are validated" {
         &.{ "ls-files", "--others", "--exclude-standard", "-z" },
         &.{ "ls-files", "--others", "--exclude-standard", "-z", "--", "src" },
         &.{ "ls-files", "-z" },
+        &.{ "symbolic-ref", "--short", "HEAD" },
+        &.{ "check-ref-format", "refs/heads/main" },
     };
     for (valid) |args| _ = try parse(args);
 
     const invalid: []const []const []const u8 = &.{
         &.{"symbolic-ref"},
         &.{ "symbolic-ref", "-q" },
-        &.{ "symbolic-ref", "--short", "HEAD" },
         &.{ "symbolic-ref", "HEAD", "refs/heads/main" },
         &.{ "rev-parse", "--verify" },
         &.{ "rev-parse", "--verify", "-q" },
@@ -1100,7 +1252,6 @@ test "gauntlet plumbing commands and flags are validated" {
         &.{"check-ref-format"},
         &.{ "check-ref-format", "--branch" },
         &.{ "check-ref-format", "--branch", "a", "b" },
-        &.{ "check-ref-format", "refs/heads/main" },
         &.{"update-ref"},
         &.{ "update-ref", "--no-deref" },
         &.{ "update-ref", "refs/heads/main" },

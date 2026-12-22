@@ -186,7 +186,7 @@ fn less(_: void, a: Entry, b: Entry) bool {
 /// Caller releases `result.entries` with `free`. Accepts Git index versions 2/3.
 /// Also returns the index file's modification time in nanoseconds for racy-git checks.
 pub fn indexWithMeta(repo: Repo) !IndexData {
-    const file = repo.git.openFile(repo.io, "index", .{}) catch |err| switch (err) {
+    const file = repo.openIndex() catch |err| switch (err) {
         error.FileNotFound => return .{ .entries = try repo.allocator.alloc(Entry, 0), .mtime_ns = 0 },
         else => return err,
     };
@@ -282,7 +282,7 @@ pub fn index(repo: Repo) ![]Entry {
 /// Verifies the trailing 20-byte SHA-1 checksum of `.git/index`.
 /// Returns cleanly when `.git/index` does not exist.
 pub fn verifyIndexChecksum(repo: Repo) !void {
-    const file = repo.git.openFile(repo.io, "index", .{}) catch |err| switch (err) {
+    const file = repo.openIndex() catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
     };
@@ -304,7 +304,7 @@ pub fn verifyIndexChecksum(repo: Repo) !void {
 /// Skips full-file SHA-1 verification for read-only callers (matching Git's read_index).
 /// Caller releases with `BorrowedIndex.deinit(repo.allocator)`.
 pub fn indexBorrowed(repo: Repo) !BorrowedIndex {
-    const file = repo.git.openFile(repo.io, "index", .{}) catch |err| switch (err) {
+    const file = repo.openIndex() catch |err| switch (err) {
         error.FileNotFound => {
             const empty_entries = try repo.allocator.alloc(Entry, 0);
             errdefer repo.allocator.free(empty_entries);
@@ -456,7 +456,7 @@ pub fn streamLsFiles(
     quote_path: bool,
     writer: *std.Io.Writer,
 ) !void {
-    const file = repo.git.openFile(repo.io, "index", .{}) catch |err| switch (err) {
+    const file = repo.openIndex() catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
     };
@@ -1331,7 +1331,10 @@ pub fn writeIndex(repo: Repo, entries: []const Entry, lock: std.Io.File) !void {
     try writer.writeRaw(&digest);
     try writer.flush();
     try lock.sync(repo.io);
-    try repo.git.rename("index.lock", repo.git, "index", repo.io);
+    var lock_buf: [4096]u8 = undefined;
+    const lock_path = try repo.indexLockPath(&lock_buf);
+    const idx_dir = repo.indexBaseDir();
+    try idx_dir.rename(lock_path, idx_dir, repo.indexPath(), repo.io);
 }
 
 /// Replaces one file atomically; parent traversal never follows symlinks.

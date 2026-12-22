@@ -14,6 +14,7 @@ git: std.Io.Dir,
 common: std.Io.Dir,
 packs: *pack.Cache,
 cg: ?*commit_graph.Chain = null,
+index_file: ?[]const u8 = null,
 
 pub const max_file_bytes: usize = 64 * 1024 * 1024;
 pub const max_refs: usize = 100000;
@@ -24,9 +25,23 @@ pub const Object = struct {
 pub const Ref = struct { name: []const u8, oid: objects.Oid };
 
 pub fn open(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Repo {
+    return openWithEnv(allocator, io, path, null, null);
+}
+
+pub fn openWithEnv(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    git_dir_env: ?[]const u8,
+    index_file_env: ?[]const u8,
+) !Repo {
     const dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
     errdefer dir.close(io);
-    const git = dir.openDir(io, ".git", .{ .iterate = true }) catch |err| switch (err) {
+    const git = if (git_dir_env) |gd| blk: {
+        // misra-lint: allow deprecated_api std.fs.path.isAbsolute is current; this is not deprecated std.Io.Dir.path.
+        const base = if (std.fs.path.isAbsolute(gd)) std.Io.Dir.cwd() else dir;
+        break :blk try base.openDir(io, gd, .{ .iterate = true });
+    } else dir.openDir(io, ".git", .{ .iterate = true }) catch |err| switch (err) {
         error.NotDir => blk: {
             const pointer = try dir.readFileAlloc(io, ".git", allocator, .limited(4096));
             defer allocator.free(pointer);
@@ -60,7 +75,36 @@ pub fn open(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Repo {
         .common = common,
         .packs = packs,
         .cg = cg,
+        .index_file = index_file_env,
     };
+}
+
+pub fn openIndex(self: Repo) !std.Io.File {
+    if (self.index_file) |idx_path| {
+        // misra-lint: allow deprecated_api std.fs.path.isAbsolute is current; this is not deprecated std.Io.Dir.path.
+        const base = if (std.fs.path.isAbsolute(idx_path)) std.Io.Dir.cwd() else self.dir;
+        return base.openFile(self.io, idx_path, .{});
+    }
+    return self.git.openFile(self.io, "index", .{});
+}
+
+pub fn indexBaseDir(self: Repo) std.Io.Dir {
+    if (self.index_file) |idx_path| {
+        // misra-lint: allow deprecated_api std.fs.path.isAbsolute is current; this is not deprecated std.Io.Dir.path.
+        return if (std.fs.path.isAbsolute(idx_path)) std.Io.Dir.cwd() else self.dir;
+    }
+    return self.git;
+}
+
+pub fn indexPath(self: Repo) []const u8 {
+    return self.index_file orelse "index";
+}
+
+pub fn indexLockPath(self: Repo, buf: *[4096]u8) ![]const u8 {
+    if (self.index_file) |idx_path| {
+        return std.mem.print(buf, "{s}.lock", .{idx_path}) catch return error.InvalidPath;
+    }
+    return "index.lock";
 }
 
 pub fn close(self: Repo) void {
@@ -132,6 +176,43 @@ pub fn head(self: Repo) !?[]u8 {
     const name = std.mem.trim(u8, data[5..], "\r\n");
     if (!validRef(name) or !std.mem.startsWith(u8, name, "refs/heads/")) return error.InvalidRef;
     return try self.allocator.dupe(u8, name);
+}
+
+/// Resolves an exact ref name (`HEAD` or `refs/...`) without short-name expansion.
+pub fn resolveExactRef(self: Repo, ref_name: []const u8) !objects.Oid {
+    if (!std.mem.eql(u8, ref_name, "HEAD") and !(std.mem.startsWith(u8, ref_name, "refs/") and validRef(ref_name))) {
+        return error.InvalidRef;
+    }
+    var path_buf: [4096]u8 = @splat(0);
+    if (ref_name.len > path_buf.len) return error.InvalidRef;
+    @memcpy(path_buf[0..ref_name.len], ref_name);
+    var path: []const u8 = path_buf[0..ref_name.len];
+    for (0..8) |_| {
+        const data = self.read(path) catch |err| switch (err) {
+            error.FileNotFound => break,
+            else => return err,
+        };
+        defer self.allocator.free(data);
+        if (std.mem.startsWith(u8, data, "ref: ")) {
+            const target = std.mem.trim(u8, data[5..], "\r\n");
+            if (!validPath(target) or target.len > path_buf.len) return error.InvalidRef;
+            @memmove(path_buf[0..target.len], target);
+            path = path_buf[0..target.len];
+            continue;
+        }
+        return objects.parseOid(std.mem.trim(u8, data, "\r\n"));
+    }
+    if (try self.packs.packedRefs(self.allocator, self.io, self.common)) |data| {
+        var lines = std.mem.splitScalar(u8, data, '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0 or line[0] == '#' or line[0] == '^') continue;
+            if (line.len < 42 or line[40] != ' ') return error.InvalidRef;
+            if (std.mem.eql(u8, line[41..], path)) {
+                return objects.parseOid(line[0..40]);
+            }
+        }
+    }
+    return error.UnknownRef;
 }
 
 pub fn resolve(self: Repo, input: []const u8) !objects.Oid {
@@ -291,6 +372,108 @@ pub fn refs(self: Repo) ![]Ref {
             try by_name.ensureUnusedCapacity(self.allocator, 1);
             const owned = try self.allocator.dupe(u8, path);
             list.appendAssumeCapacity(.{ .name = owned, .oid = oid });
+            by_name.putAssumeCapacity(owned, list.items.len - 1);
+        }
+    }
+    return list.toOwnedSlice(self.allocator);
+}
+
+pub const RefDetail = struct {
+    name: []u8,
+    oid: objects.Oid,
+    symref: ?[]u8 = null,
+};
+
+pub fn freeRefDetails(self: Repo, items: []RefDetail) void {
+    for (items) |item| {
+        self.allocator.free(item.name);
+        if (item.symref) |s| self.allocator.free(s);
+    }
+    self.allocator.free(items);
+}
+
+/// Lists all refs including symbolic refs (such as `refs/remotes/origin/HEAD`).
+/// Caller frees the returned slice with `freeRefDetails`.
+pub fn refsWithSymrefs(self: Repo) ![]RefDetail {
+    var list: std.ArrayList(RefDetail) = .empty;
+    errdefer {
+        for (list.items) |item| {
+            self.allocator.free(item.name);
+            if (item.symref) |s| self.allocator.free(s);
+        }
+        list.deinit(self.allocator);
+    }
+    var by_name: std.StringHashMapUnmanaged(usize) = .empty;
+    defer by_name.deinit(self.allocator);
+    if (try self.packs.packedRefs(self.allocator, self.io, self.common)) |data| {
+        var lines = std.mem.splitScalar(u8, data, '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0 or line[0] == '#' or line[0] == '^') continue;
+            if (line.len < 42 or line[40] != ' ') return error.InvalidRef;
+            const ref_name = line[41..];
+            if (!validPath(ref_name)) return error.InvalidRef;
+            const oid = try objects.parseOid(line[0..40]);
+            if (by_name.get(ref_name)) |idx| {
+                list.items[idx].oid = oid;
+            } else {
+                if (list.items.len >= max_refs) return error.TooManyRefs;
+                try list.ensureUnusedCapacity(self.allocator, 1);
+                try by_name.ensureUnusedCapacity(self.allocator, 1);
+                const name = try self.allocator.dupe(u8, ref_name);
+                list.appendAssumeCapacity(.{ .name = name, .oid = oid, .symref = null });
+                by_name.putAssumeCapacity(name, list.items.len - 1);
+            }
+        }
+    }
+    const refs_dir = self.common.openDir(self.io, "refs", .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return list.toOwnedSlice(self.allocator),
+        else => return err,
+    };
+    defer refs_dir.close(self.io);
+    var walker = try refs_dir.walk(self.allocator);
+    defer finishWalk(&walker, self.io);
+    var visits: usize = 0;
+    var path_buf: [4096]u8 = undefined;
+    while (try walker.next(self.io)) |entry| {
+        visits += 1;
+        if (visits > max_refs) return error.TooManyRefs;
+        if (entry.kind != .file) continue;
+        const path = try std.mem.print(&path_buf, "refs/{s}", .{entry.path});
+        const bytes = try self.read(path);
+        defer self.allocator.free(bytes);
+        if (std.mem.startsWith(u8, bytes, "ref: ")) {
+            const target = std.mem.trim(u8, bytes[5..], " \t\r\n");
+            if (!validPath(target)) continue;
+            const resolved = self.resolveExactRef(target) catch continue;
+            if (by_name.get(path)) |idx| {
+                list.items[idx].oid = resolved;
+                if (list.items[idx].symref) |old_s| self.allocator.free(old_s);
+                list.items[idx].symref = try self.allocator.dupe(u8, target);
+            } else {
+                if (list.items.len >= max_refs) return error.TooManyRefs;
+                try list.ensureUnusedCapacity(self.allocator, 1);
+                try by_name.ensureUnusedCapacity(self.allocator, 1);
+                const owned = try self.allocator.dupe(u8, path);
+                errdefer self.allocator.free(owned);
+                const owned_target = try self.allocator.dupe(u8, target);
+                list.appendAssumeCapacity(.{ .name = owned, .oid = resolved, .symref = owned_target });
+                by_name.putAssumeCapacity(owned, list.items.len - 1);
+            }
+            continue;
+        }
+        const oid = try objects.parseOid(std.mem.trim(u8, bytes, "\r\n"));
+        if (by_name.get(path)) |idx| {
+            list.items[idx].oid = oid;
+            if (list.items[idx].symref) |old_s| {
+                self.allocator.free(old_s);
+                list.items[idx].symref = null;
+            }
+        } else {
+            if (list.items.len >= max_refs) return error.TooManyRefs;
+            try list.ensureUnusedCapacity(self.allocator, 1);
+            try by_name.ensureUnusedCapacity(self.allocator, 1);
+            const owned = try self.allocator.dupe(u8, path);
+            list.appendAssumeCapacity(.{ .name = owned, .oid = oid, .symref = null });
             by_name.putAssumeCapacity(owned, list.items.len - 1);
         }
     }

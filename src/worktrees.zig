@@ -343,6 +343,11 @@ fn isWorktreeDirty(repo: Repo, wt_path: []const u8) !bool {
 
 /// Writes `git worktree list --porcelain` output to `writer`.
 pub fn listPorcelain(repo: Repo, writer: *std.Io.Writer) !void {
+    return listPorcelainWithSep(repo, '\n', writer);
+}
+
+/// Writes `git worktree list --porcelain` (sep = '\n') or `--porcelain -z` (sep = 0) output.
+pub fn listPorcelainWithSep(repo: Repo, sep: u8, writer: *std.Io.Writer) !void {
     var main_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const main_path = try mainWorktreePath(repo, &main_buf);
 
@@ -350,14 +355,14 @@ pub fn listPorcelain(repo: Repo, writer: *std.Io.Writer) !void {
     const main_head = try readHeadState(repo, repo.common, &branch_buf);
     const zero_oid: objects.Oid = @splat(0);
 
-    try writer.print("worktree {s}\n", .{main_path});
-    try writer.print("HEAD {s}\n", .{objects.formatOid(main_head.oid orelse zero_oid)});
+    try writer.print("worktree {s}{c}", .{ main_path, sep });
+    try writer.print("HEAD {s}{c}", .{ objects.formatOid(main_head.oid orelse zero_oid), sep });
     if (main_head.branch) |b| {
-        try writer.print("branch {s}\n", .{b});
+        try writer.print("branch {s}{c}", .{ b, sep });
     } else {
-        try writer.writeAll("detached\n");
+        try writer.print("detached{c}", .{sep});
     }
-    try writer.writeByte('\n');
+    try writer.writeByte(sep);
 
     const worktrees_dir = repo.common.openDir(repo.io, "worktrees", .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return,
@@ -386,12 +391,12 @@ pub fn listPorcelain(repo: Repo, writer: *std.Io.Writer) !void {
 
         const wt_head = try readHeadState(repo, wt_meta, &branch_buf);
 
-        try writer.print("worktree {s}\n", .{wt_path});
-        try writer.print("HEAD {s}\n", .{objects.formatOid(wt_head.oid orelse zero_oid)});
+        try writer.print("worktree {s}{c}", .{ wt_path, sep });
+        try writer.print("HEAD {s}{c}", .{ objects.formatOid(wt_head.oid orelse zero_oid), sep });
         if (wt_head.branch) |b| {
-            try writer.print("branch {s}\n", .{b});
+            try writer.print("branch {s}{c}", .{ b, sep });
         } else {
-            try writer.writeAll("detached\n");
+            try writer.print("detached{c}", .{sep});
         }
 
         const locked_bytes: ?[]u8 = wt_meta.readFileAlloc(repo.io, "locked", repo.allocator, .limited(max_meta_file_bytes)) catch |err| switch (err) {
@@ -402,9 +407,9 @@ pub fn listPorcelain(repo: Repo, writer: *std.Io.Writer) !void {
             defer repo.allocator.free(bytes);
             const reason = std.mem.trimEnd(u8, bytes, "\r\n");
             if (reason.len > 0) {
-                try writer.print("locked {s}\n", .{reason});
+                try writer.print("locked {s}{c}", .{ reason, sep });
             } else {
-                try writer.writeAll("locked\n");
+                try writer.print("locked{c}", .{sep});
             }
         } else {
             const exists = if (std.Io.Dir.cwd().openDir(repo.io, wt_path, .{})) |d| blk: {
@@ -415,11 +420,57 @@ pub fn listPorcelain(repo: Repo, writer: *std.Io.Writer) !void {
                 else => return err,
             };
             if (!exists) {
-                try writer.writeAll("prunable gitdir file points to non-existent location\n");
+                try writer.print("prunable gitdir file points to non-existent location{c}", .{sep});
             }
         }
-        try writer.writeByte('\n');
+        try writer.writeByte(sep);
     }
+}
+
+/// Returns the worktree path where `ref_name` (e.g. `refs/heads/main`) is checked out, or null.
+/// Caller frees the returned slice.
+pub fn branchWorktreePath(repo: Repo, ref_name: []const u8) !?[]u8 {
+    var main_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const main_path = try mainWorktreePath(repo, &main_buf);
+
+    var branch_buf: [4096]u8 = undefined;
+    const main_head = try readHeadState(repo, repo.common, &branch_buf);
+    if (main_head.branch) |b| {
+        if (std.mem.eql(u8, b, ref_name)) {
+            return try repo.allocator.dupe(u8, main_path);
+        }
+    }
+
+    const worktrees_dir = repo.common.openDir(repo.io, "worktrees", .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer worktrees_dir.close(repo.io);
+
+    const ids = try collectWorktreeIds(repo.allocator, repo.io, worktrees_dir);
+    defer freeWorktreeIds(repo.allocator, ids);
+
+    for (ids) |id| {
+        const wt_meta = worktrees_dir.openDir(repo.io, id, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => continue,
+            else => return err,
+        };
+        defer wt_meta.close(repo.io);
+
+        const wt_head = try readHeadState(repo, wt_meta, &branch_buf);
+        if (wt_head.branch) |b| {
+            if (std.mem.eql(u8, b, ref_name)) {
+                const gitdir_raw = wt_meta.readFileAlloc(repo.io, "gitdir", repo.allocator, .limited(max_meta_file_bytes)) catch |err| switch (err) {
+                    error.FileNotFound => continue,
+                    else => return err,
+                };
+                defer repo.allocator.free(gitdir_raw);
+                const gitdir_trimmed = std.mem.trimEnd(u8, gitdir_raw, "\r\n");
+                return try repo.allocator.dupe(u8, stripGitSuffix(gitdir_trimmed));
+            }
+        }
+    }
+    return null;
 }
 
 /// Creates a new linked worktree at `path` checked out at `rev` (or `HEAD`).

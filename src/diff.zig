@@ -29,10 +29,14 @@ pub const Pathspecs = struct {
 
     /// Parses Git pathspec arguments without heap allocation; returned slices borrow `args`.
     pub fn parse(args: []const []const u8) !Pathspecs {
-        if (args.len > max_pathspecs) return error.TooManyPathspecs;
+        return parseWithLiteral(args, false);
+    }
+
+    pub fn parseWithLiteral(raw_args: []const []const u8, force_literal: bool) !Pathspecs {
+        if (raw_args.len > max_pathspecs) return error.TooManyPathspecs;
         var result: Pathspecs = .{};
-        for (args) |raw| {
-            const spec = try parseOnePathspec(raw);
+        for (raw_args) |raw| {
+            const spec = try parseOnePathspec(raw, force_literal);
             result.items[result.len] = spec;
             result.len += 1;
             if (!spec.exclude) result.has_positive = true;
@@ -89,13 +93,14 @@ pub const Pathspecs = struct {
     }
 };
 
-fn parseOnePathspec(raw: []const u8) !Pathspec {
+fn parseOnePathspec(raw: []const u8, force_literal: bool) !Pathspec {
     if (raw.len > max_path_len) return error.PathTooLong;
     var exclude = false;
     var icase = false;
+    var literal = force_literal;
     var rest = raw;
 
-    if (std.mem.startsWith(u8, rest, ":(")) {
+    if (!force_literal and std.mem.startsWith(u8, rest, ":(")) {
         const close = std.mem.findScalarPos(u8, rest, 2, ')') orelse return error.InvalidPathspec;
         const magic_list = rest[2..close];
         if (magic_list.len > 0) {
@@ -105,6 +110,8 @@ fn parseOnePathspec(raw: []const u8) !Pathspec {
                     exclude = true;
                 } else if (std.mem.eql(u8, kw, "icase")) {
                     icase = true;
+                } else if (std.mem.eql(u8, kw, "literal")) {
+                    literal = true;
                 } else if (std.mem.eql(u8, kw, "top")) {
                     // Already evaluated relative to repository root.
                 } else {
@@ -113,7 +120,7 @@ fn parseOnePathspec(raw: []const u8) !Pathspec {
             }
         }
         rest = rest[close + 1 ..];
-    } else if (std.mem.startsWith(u8, rest, ":!") or std.mem.startsWith(u8, rest, ":^")) {
+    } else if (!force_literal and (std.mem.startsWith(u8, rest, ":!") or std.mem.startsWith(u8, rest, ":^"))) {
         exclude = true;
         rest = rest[2..];
     }
@@ -132,10 +139,12 @@ fn parseOnePathspec(raw: []const u8) !Pathspec {
     }
 
     var has_glob = false;
-    for (rest) |c| {
-        if (c == '*' or c == '?' or c == '[') {
-            has_glob = true;
-            break;
+    if (!literal) {
+        for (rest) |c| {
+            if (c == '*' or c == '?' or c == '[') {
+                has_glob = true;
+                break;
+            }
         }
     }
 

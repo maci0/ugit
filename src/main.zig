@@ -4,10 +4,21 @@ const cli = @import("cli.zig");
 
 pub fn main(init: std.process.Init) !void {
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
-    const invocation = cli.parse(argv[1..]) catch |err| {
+    var invocation = cli.parse(argv[1..]) catch |err| {
         std.debug.print("ugit: {s}\n", .{@errorName(err)});
         std.process.exit(128);
     };
+    if (init.environ_map.get("GIT_DIR")) |gd| {
+        if (gd.len > 0) invocation.git_dir_env = gd;
+    }
+    if (init.environ_map.get("GIT_INDEX_FILE")) |idx| {
+        if (idx.len > 0) invocation.index_file_env = idx;
+    }
+    if (init.environ_map.get("GIT_LITERAL_PATHSPECS")) |lit| {
+        if (std.mem.eql(u8, lit, "1") or std.ascii.eqlIgnoreCase(lit, "true")) {
+            invocation.literal_pathspecs = true;
+        }
+    }
     var buffer: [32768]u8 = undefined;
     var writer = std.Io.File.stdout().writer(init.io, &buffer);
     const code = @import("commands.zig").run(init.gpa, init.io, invocation, &writer.interface) catch |err| {
