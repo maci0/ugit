@@ -49,6 +49,12 @@ pub const Command = enum {
     version,
     check_ignore,
     check_attr,
+    init,
+    rm,
+    mv,
+    update_index,
+    stash,
+    submodule,
 };
 
 pub const ConfigOverride = struct {
@@ -499,7 +505,7 @@ fn validateCheckout(args: []const []const u8) ParseError!void {
     var i: usize = 0;
     while (i < split.head.len) : (i += 1) {
         const arg = split.head[i];
-        if (eq(arg, "-q") or eq(arg, "--quiet") or eq(arg, "-f") or eq(arg, "--force")) continue;
+        if (eq(arg, "-q") or eq(arg, "--quiet") or eq(arg, "-f") or eq(arg, "--force") or eq(arg, "--track") or eq(arg, "--no-track")) continue;
         if (eq(arg, "--detach")) {
             has_detach = true;
             continue;
@@ -518,7 +524,7 @@ fn validateCheckout(args: []const []const u8) ParseError!void {
     }
     if (has_b and has_detach) return error.InvalidArguments;
     if (split.tail) |tail| {
-        if (tail.len == 1 and eq(tail[0], ".") and !has_b and !has_detach and head_operands == 0) return;
+        if (tail.len > 0 and !has_b and !has_detach and head_operands == 0) return;
         if (tail.len != 0) return error.InvalidArguments;
     }
     if (has_b) {
@@ -591,6 +597,20 @@ fn validateSymbolicRef(args: []const []const u8) ParseError!void {
 }
 
 fn validateUpdateRef(args: []const []const u8) ParseError!void {
+    if (isOneOf("--stdin", args)) {
+        var i: usize = 0;
+        while (i < args.len) : (i += 1) {
+            const arg = args[i];
+            if (eq(arg, "--stdin") or eq(arg, "-z") or eq(arg, "--no-deref")) continue;
+            if (eq(arg, "-m")) {
+                if (i + 1 >= args.len) return error.InvalidArguments;
+                i += 1;
+                continue;
+            }
+            return error.InvalidArguments;
+        }
+        return;
+    }
     var rest = args;
     if (rest.len > 0 and eq(rest[0], "--no-deref")) {
         rest = rest[1..];
@@ -621,11 +641,15 @@ fn validateFetch(args: []const []const u8) ParseError!void {
         "--quiet",
         "-q",
         "--no-tags",
+        "--dry-run",
+        "--porcelain",
+        "--no-recurse-submodules",
+        "--force",
+        "-f",
     }, &.{});
     const tail_len: usize = if (split.tail) |tail| tail.len else 0;
     const total = head_ops + tail_len;
     if (has_all and total != 0) return error.InvalidArguments;
-    if (total > 2) return error.InvalidArguments;
 }
 
 fn validateDiff(args: []const []const u8) ParseError!void {
@@ -724,7 +748,8 @@ fn validateRestore(args: []const []const u8) ParseError!void {
 fn validateWorktree(args: []const []const u8) ParseError!void {
     if (args.len == 0) return error.InvalidArguments;
     if (eq(args[0], "list")) {
-        if (args.len != 2 or !eq(args[1], "--porcelain")) return error.InvalidArguments;
+        if (try operands(args[1..], &.{ "--porcelain", "-z" }, &.{}) != 0) return error.InvalidArguments;
+        if (!isOneOf("--porcelain", args[1..])) return error.InvalidArguments;
         return;
     }
     if (eq(args[0], "add")) {
@@ -734,7 +759,7 @@ fn validateWorktree(args: []const []const u8) ParseError!void {
         var i: usize = 1;
         while (i < args.len) : (i += 1) {
             const arg = args[i];
-            if (eq(arg, "--quiet") or eq(arg, "-q")) continue;
+            if (eq(arg, "--quiet") or eq(arg, "-q") or eq(arg, "--no-track") or eq(arg, "--track")) continue;
             if (eq(arg, "--detach")) {
                 has_detach = true;
                 continue;
@@ -803,7 +828,7 @@ fn validateMerge(args: []const []const u8) ParseError!void {
 
 fn validateLsRemote(args: []const []const u8) ParseError!void {
     const split = splitDashDash(args);
-    const head_ops = try operands(split.head, &.{ "--heads", "--tags" }, &.{});
+    const head_ops = try operands(split.head, &.{ "--heads", "--tags", "--symref" }, &.{});
     const tail_len: usize = if (split.tail) |tail| tail.len else 0;
     if (head_ops + tail_len == 0) return error.InvalidArguments;
 }
@@ -878,12 +903,28 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
             return error.InvalidArguments;
         },
         .reset => {
+            const split = splitDashDash(args);
+            if (split.tail) |tail| {
+                if (tail.len > 0) {
+                    const ops = try operands(split.head, &.{ "-q", "--quiet" }, &.{});
+                    if (ops != 1) return error.InvalidArguments;
+                    return;
+                }
+            }
             const valid_two = args.len == 2 and eq(args[0], "--hard") and args[1][0] != '-';
             const valid_three = args.len == 3 and eq(args[0], "--hard") and args[1][0] != '-' and eq(args[2], "--");
             if (!valid_two and !valid_three) return error.InvalidArguments;
         },
         .checkout => try validateCheckout(args),
         .clean => {
+            const split = splitDashDash(args);
+            if (split.tail) |tail| {
+                if (tail.len > 0) {
+                    if (try operands(split.head, &.{ "-fd", "-d", "-f", "-q", "--quiet" }, &.{}) != 0) return error.InvalidArguments;
+                    if (!isOneOf("-fd", split.head) and !(isOneOf("-d", split.head) and isOneOf("-f", split.head))) return error.InvalidArguments;
+                    return;
+                }
+            }
             if (args.len == 1 and eq(args[0], "-fd")) return;
             if (args.len != 2 or !eq(args[0], "-d") or !eq(args[1], "-f")) return error.InvalidArguments;
         },
@@ -907,11 +948,30 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
             if (args.len != 3 or !eq(args[0], "set-url") or args[1][0] == '-') return error.InvalidArguments;
         },
         .pull => {
+            if (args.len == 0) return;
             const n = try operands(args, &.{ "--progress", "--rebase" }, &.{});
             if ((n != 0 and n != 2) or !isOneOf("--progress", args)) return error.InvalidArguments;
         },
         .clone => {
-            if (args.len != 5 or !eq(args[0], "--branch") or !eq(args[2], "--filter=blob:none")) return error.InvalidArguments;
+            const split = splitDashDash(args);
+            var head_ops: usize = 0;
+            var i: usize = 0;
+            while (i < split.head.len) : (i += 1) {
+                const arg = split.head[i];
+                if (eq(arg, "--no-checkout") or eq(arg, "--filter=blob:none") or eq(arg, "-q") or eq(arg, "--quiet")) continue;
+                if (eq(arg, "--branch") or eq(arg, "-b")) {
+                    if (i + 1 >= split.head.len or split.head[i + 1][0] == '-') return error.InvalidArguments;
+                    i += 1;
+                    continue;
+                }
+                if (arg[0] != '-') {
+                    head_ops += 1;
+                    continue;
+                }
+                return error.InvalidArguments;
+            }
+            const tail_len: usize = if (split.tail) |tail| tail.len else 0;
+            if (head_ops + tail_len != 2) return error.InvalidArguments;
         },
         .log => try validateLog(args),
         .for_each_ref => {
@@ -995,6 +1055,7 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
             if (args.len != 0) return error.InvalidArguments;
         },
         .read_tree => {
+            if (args.len == 1 and eq(args[0], "--empty")) return;
             if (try operands(args, &.{ "-u", "--reset" }, &.{}) != 1) return error.InvalidArguments;
         },
         .add => try validateAdd(args),
@@ -1018,6 +1079,58 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
             if (try operands(args, &.{ "--all", "-z", "--stdin" }, &.{}) != 0) return error.InvalidArguments;
             if (!isOneOf("--all", args) or !isOneOf("--stdin", args)) return error.InvalidArguments;
         },
+        .init => {
+            for (args) |arg| {
+                if (eq(arg, "-q") or eq(arg, "--quiet") or std.mem.startsWith(u8, arg, "--template=")) continue;
+                return error.InvalidArguments;
+            }
+        },
+        .rm => {
+            const split = splitDashDash(args);
+            const head_ops = try operands(split.head, &.{ "--cached", "-r", "-q", "--quiet", "--ignore-unmatch", "-f", "--force" }, &.{});
+            const tail_len: usize = if (split.tail) |tail| tail.len else 0;
+            if (head_ops + tail_len == 0) return error.InvalidArguments;
+        },
+        .mv => {
+            const split = splitDashDash(args);
+            const head_ops = try operands(split.head, &.{ "-f", "--force", "-k" }, &.{});
+            const tail_len: usize = if (split.tail) |tail| tail.len else 0;
+            if (head_ops + tail_len != 2) return error.InvalidArguments;
+        },
+        .update_index => {
+            if (try operands(args, &.{ "-z", "--index-info" }, &.{}) != 0) return error.InvalidArguments;
+            if (!isOneOf("--index-info", args)) return error.InvalidArguments;
+        },
+        .stash => {
+            if (args.len == 0) return error.InvalidArguments;
+            if (eq(args[0], "list")) {
+                if (try operands(args[1..], &.{}, &.{"--format="}) != 0) return error.InvalidArguments;
+                return;
+            }
+            if (eq(args[0], "push")) {
+                var i: usize = 1;
+                while (i < args.len) : (i += 1) {
+                    const arg = args[i];
+                    if (eq(arg, "--include-untracked") or eq(arg, "-u") or eq(arg, "-q") or eq(arg, "--quiet")) continue;
+                    if (eq(arg, "-m")) {
+                        if (i + 1 >= args.len) return error.InvalidArguments;
+                        i += 1;
+                        continue;
+                    }
+                    return error.InvalidArguments;
+                }
+                return;
+            }
+            if (eq(args[0], "pop")) {
+                if (try operands(args[1..], &.{ "-q", "--quiet" }, &.{}) > 1) return error.InvalidArguments;
+                return;
+            }
+            return error.InvalidArguments;
+        },
+        .submodule => {
+            if (args.len == 0 or !eq(args[0], "update")) return error.InvalidArguments;
+            if (try operands(args[1..], &.{ "--init", "--recursive", "-q", "--quiet" }, &.{}) != 0) return error.InvalidArguments;
+        },
     }
 }
 
@@ -1026,7 +1139,7 @@ test "accept caller commands and reject unrelated Git commands" {
     try std.testing.expectEqual(Command.fetch, parsed.command);
     try std.testing.expectEqualStrings("/repo", parsed.directory);
     try std.testing.expect(parsed.quote_path);
-    try std.testing.expectError(error.UnsupportedCommand, parse(&.{"init"}));
+    try std.testing.expectError(error.UnsupportedCommand, parse(&.{"archive"}));
     try std.testing.expectError(error.InvalidArguments, parse(&.{ "rebase", "main" }));
     try std.testing.expectError(error.InvalidArguments, parse(&.{ "tag", "-f", "v1" }));
     try std.testing.expectError(error.InvalidArguments, parse(&.{ "reset", "--soft", "HEAD" }));

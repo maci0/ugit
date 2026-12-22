@@ -707,6 +707,32 @@ pub fn lsRemote(
     patterns: []const []const u8,
     writer: *std.Io.Writer,
 ) !void {
+    return lsRemoteWithSymref(repo, target, heads_only, tags_only, false, patterns, writer);
+}
+
+fn findHeadSymref(bytes: []const u8) ?[]const u8 {
+    // Capabilities follow the first NUL byte in the advertisement payload.
+    const nul = std.mem.findScalar(u8, bytes, 0) orelse return null;
+    const end = std.mem.findScalarPos(u8, bytes, nul + 1, '\n') orelse bytes.len;
+    var caps = std.mem.tokenizeScalar(u8, bytes[nul + 1 .. end], ' ');
+    while (caps.next()) |cap| {
+        if (std.mem.startsWith(u8, cap, "symref=HEAD:")) {
+            const sym = cap["symref=HEAD:".len..];
+            if (sym.len > 0) return sym;
+        }
+    }
+    return null;
+}
+
+pub fn lsRemoteWithSymref(
+    repo: Repo,
+    target: []const u8,
+    heads_only: bool,
+    tags_only: bool,
+    show_symref: bool,
+    patterns: []const []const u8,
+    writer: *std.Io.Writer,
+) !void {
     const url = try resolveTargetUrl(repo, target);
     defer repo.allocator.free(url);
     const base = std.mem.trimEnd(u8, url, "/");
@@ -718,6 +744,13 @@ pub fn lsRemote(
     defer repo.allocator.free(bytes);
     const refs = try advertisement(repo.allocator, bytes);
     defer repo.allocator.free(refs);
+    if (show_symref) {
+        if (findHeadSymref(bytes)) |sym| {
+            if (matchesLsRemoteFilter("HEAD", heads_only, tags_only, patterns)) {
+                try writer.print("ref: {s}\tHEAD\n", .{sym});
+            }
+        }
+    }
     for (refs) |ref| {
         if (!matchesLsRemoteFilter(ref.name, heads_only, tags_only, patterns)) continue;
         try writer.print("{s}\t{s}\n", .{ objects.formatOid(ref.oid), ref.name });

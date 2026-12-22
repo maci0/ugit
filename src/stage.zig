@@ -279,7 +279,7 @@ fn expandTree(repo: Repo, tree_oid: objects.Oid) ![]worktree.Entry {
     return result.toOwnedSlice(repo.allocator);
 }
 
-fn writeIndexLocked(repo: Repo, entries: []const worktree.Entry) !void {
+pub fn writeIndexLocked(repo: Repo, entries: []const worktree.Entry) !void {
     var lock_buf: [4096]u8 = undefined;
     const lock_path = try repo.indexLockPath(&lock_buf);
     const idx_dir = repo.indexBaseDir();
