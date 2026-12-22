@@ -35,7 +35,7 @@ and `submodule`):
 
 | Command | Caller forms |
 | --- | --- |
-| `--version` | prints `git version 2.47.0 (ugit 0.3.0)` |
+| `--version` | prints `git version 2.47.0 (ugit 0.4.0)` |
 | `status` | `--porcelain[=v1\|v2] [-b\|--branch] [--ignored] [--short] [-z] [--ahead-behind\|--no-ahead-behind] [--untracked-files=normal\|all\|no] [--ignore-submodules=none] [-- <pathspecs...>]` |
 | `branch` | `[--list] [--no-color] [-a\|--all] [-r\|--remotes] [--format=%(refname:short)] [-- <pattern...>]`; `--show-current`; `--set-upstream-to=<upstream> [<branch>]`; `--track <branch> <start>`; `-d\|-D [--] <name...>`; `-m [--] [<old>] <new>` |
 | `config` | `--get <key>`; `--get-all <key>`; `--get-regexp <pattern>`; `--type=bool --get <key>`; `--list\|-l [--null\|-z] [--show-origin]`; `[--add] [--] <key> <value>` |

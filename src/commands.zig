@@ -523,7 +523,7 @@ fn statusWorkerRun(ctx: *StatusWorkContext, state: *StatusWorkerState) !void {
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation, output: *std.Io.Writer) !u8 {
     if (invocation.command == .version) {
-        try output.writeAll("git version 2.47.0 (ugit 0.3.0)\n");
+        try output.writeAll("git version 2.47.0 (ugit 0.4.0)\n");
         return 0;
     }
     if (invocation.command == .init) return initCommand(allocator, io, invocation);
