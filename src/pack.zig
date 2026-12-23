@@ -63,11 +63,14 @@ const IndexLayout = struct {
 
 const OpenedIndex = struct {
     index: ?[]u8,
+    idx_mmap: ?std.Io.File.MemoryMap = null,
     idx_file: ?std.Io.File,
     idx_len: u64,
     fanout: [256]u32,
     layout: IndexLayout,
 };
+
+const max_idx_mmap_bytes: u64 = if (@sizeOf(usize) >= 8) 64 * 1024 * 1024 else 0;
 
 const OpenedPack = struct {
     file: std.Io.File,
@@ -118,6 +121,7 @@ fn openIndex(
     dir: std.Io.Dir,
     name: []const u8,
     inline_threshold: u64,
+    allow_mmap: bool,
 ) !OpenedIndex {
     const idx_file = try dir.openFile(io, name, .{});
     const stat = idx_file.stat(io) catch |err| {
@@ -152,15 +156,50 @@ fn openIndex(
         if (got != len_usize) return error.InvalidIndex;
         return .{
             .index = buf,
+            .idx_mmap = null,
             .idx_file = null,
             .idx_len = idx_len,
             .fanout = fanout,
             .layout = layout,
         };
     }
+    if (allow_mmap and max_idx_mmap_bytes > 0 and idx_len <= max_idx_mmap_bytes) {
+        if (std.math.cast(usize, idx_len)) |len_usize| {
+            if (idx_file.createMemoryMap(io, .{
+                .len = len_usize,
+                .protection = .{ .read = true, .write = false },
+                .populate = false,
+            })) |mm| {
+                return finishMmapIndex(io, idx_file, mm, idx_len, fanout, layout);
+            } else |_| {}
+        }
+    }
     return .{
         .index = null,
+        .idx_mmap = null,
         .idx_file = idx_file,
+        .idx_len = idx_len,
+        .fanout = fanout,
+        .layout = layout,
+    };
+}
+
+fn finishMmapIndex(
+    io: std.Io,
+    file: std.Io.File,
+    mm: std.Io.File.MemoryMap,
+    idx_len: u64,
+    fanout: [256]u32,
+    layout: IndexLayout,
+) OpenedIndex {
+    if (@import("builtin").os.tag == .linux) {
+        _ = std.os.linux.madvise(mm.memory.ptr, mm.memory.len, std.os.linux.MADV.RANDOM);
+    }
+    file.close(io);
+    return .{
+        .index = null,
+        .idx_mmap = mm,
+        .idx_file = null,
         .idx_len = idx_len,
         .fanout = fanout,
         .layout = layout,
@@ -300,7 +339,7 @@ fn entryOffsetInEntry(
     entry: *const Cache.Entry,
     entry_index: usize,
 ) !u64 {
-    if (entry.index) |index| {
+    if (entry.indexSlice()) |index| {
         return entryOffsetFromSlice(index, entry.layout, entry_index);
     }
     const pos = try std.math.add(u64, entry.layout.offset_start, try std.math.mul(u64, entry_index, 4));
@@ -352,7 +391,7 @@ fn lookupOffsetInEntry(
     var low: usize = if (bucket == 0) 0 else entry.fanout[bucket - 1];
     var high: usize = entry.fanout[bucket];
     if (low > high or high > entry.layout.count) return error.InvalidIndex;
-    if (entry.index) |index| {
+    if (entry.indexSlice()) |index| {
         const names_start = std.math.cast(usize, entry.layout.names_start) orelse return error.Overflow;
         while (low < high) {
             const mid = low + (high - low) / 2;
@@ -478,7 +517,7 @@ fn findPrefixInEntry(
     const bucket_high: usize = entry.fanout[bucket];
     if (low > bucket_high or bucket_high > entry.layout.count) return error.InvalidIndex;
     var high: usize = bucket_high;
-    if (entry.index) |index| {
+    if (entry.indexSlice()) |index| {
         const names_start = std.math.cast(usize, entry.layout.names_start) orelse return error.Overflow;
         while (low < high) {
             const mid = low + (high - low) / 2;
@@ -560,6 +599,7 @@ fn objCacheSlot(pack_index: usize, offset: u64) usize {
 pub const Cache = struct {
     pub const Entry = struct {
         index: ?[]u8 = null,
+        idx_mmap: ?std.Io.File.MemoryMap = null,
         idx_file: ?std.Io.File = null,
         idx_len: u64 = 0,
         fanout: [256]u32,
@@ -569,6 +609,12 @@ pub const Cache = struct {
         window: ?[]u8 = null,
         window_start: u64 = 0,
         window_len: usize = 0,
+
+        fn indexSlice(self: *const Entry) ?[]const u8 {
+            if (self.index) |buf| return buf;
+            if (self.idx_mmap) |mm| return mm.memory;
+            return null;
+        }
     };
 
     entries: std.ArrayList(Entry),
@@ -618,9 +664,10 @@ pub const Cache = struct {
                 @min(inline_index_max_bytes, max_total_inline_index_bytes - inlined_bytes)
             else
                 0;
-            const opened_idx = try openIndex(allocator, io, dir, entry.name, remaining_inline);
+            var opened_idx = try openIndex(allocator, io, dir, entry.name, remaining_inline, true);
             errdefer {
                 if (opened_idx.index) |buf| allocator.free(buf);
+                if (opened_idx.idx_mmap) |*mm| mm.destroy(io);
                 if (opened_idx.idx_file) |f| f.close(io);
             }
             if (opened_idx.index) |buf| {
@@ -632,6 +679,7 @@ pub const Cache = struct {
             errdefer opened.file.close(io);
             try self.entries.append(allocator, .{
                 .index = opened_idx.index,
+                .idx_mmap = opened_idx.idx_mmap,
                 .idx_file = opened_idx.idx_file,
                 .idx_len = opened_idx.idx_len,
                 .fanout = opened_idx.fanout,
@@ -819,7 +867,7 @@ pub const Cache = struct {
     pub fn verifyAll(self: *Cache, allocator: std.mem.Allocator, io: std.Io, common: std.Io.Dir) !void {
         try self.ensureLoaded(allocator, io, common);
         for (self.entries.items) |entry| {
-            if (entry.index) |index| {
+            if (entry.indexSlice()) |index| {
                 try verifyIndexChecksum(index);
             } else {
                 const idx_file = entry.idx_file orelse return error.InvalidIndex;
@@ -880,9 +928,10 @@ pub const Cache = struct {
             allocator.free(scratch);
             self.compressed_scratch = null;
         }
-        for (self.entries.items) |entry| {
+        for (self.entries.items) |*entry| {
             if (entry.window) |win| allocator.free(win);
             entry.file.close(io);
+            if (entry.idx_mmap) |*mm| mm.destroy(io);
             if (entry.idx_file) |f| f.close(io);
             if (entry.index) |buf| allocator.free(buf);
         }
@@ -915,7 +964,7 @@ fn collectOidsFromEntry(
     const count = entry.layout.count;
     const items = try allocator.alloc(OffsetEntry, count);
     defer allocator.free(items);
-    if (entry.index) |index| {
+    if (entry.indexSlice()) |index| {
         const names_start = std.math.cast(usize, entry.layout.names_start) orelse return error.Overflow;
         for (0..count) |i| {
             const start = names_start + i * 20;
@@ -1459,7 +1508,7 @@ test "streamed seeked idx lookup, prefix search, collectOids, verifyAll, and 64-
     try tmp.dir.writeFile(io, .{ .sub_path = "dummy.pack", .data = "PACK" });
 
     // Force streamed seeked mode by passing inline_threshold = 0.
-    const opened_idx = try openIndex(allocator, io, tmp.dir, "test.idx", 0);
+    const opened_idx = try openIndex(allocator, io, tmp.dir, "test.idx", 0, false);
     defer {
         if (opened_idx.index) |buf| allocator.free(buf);
         if (opened_idx.idx_file) |f| f.close(io);
