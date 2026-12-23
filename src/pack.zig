@@ -604,8 +604,9 @@ pub const Cache = struct {
         idx_len: u64 = 0,
         fanout: [256]u32,
         layout: IndexLayout,
-        file: std.Io.File,
-        pack_len: u64,
+        pack_name: []u8 = &.{},
+        file: ?std.Io.File = null,
+        pack_len: u64 = 0,
         window: ?[]u8 = null,
         window_start: u64 = 0,
         window_len: usize = 0,
@@ -618,6 +619,7 @@ pub const Cache = struct {
     };
 
     entries: std.ArrayList(Entry),
+    pack_dir: ?std.Io.Dir,
     loaded: bool,
     last_hit_pack: usize,
     obj_cache: [obj_cache_slots]ObjSlot,
@@ -630,6 +632,7 @@ pub const Cache = struct {
 
     pub const init: Cache = .{
         .entries = .empty,
+        .pack_dir = null,
         .loaded = false,
         .last_hit_pack = 0,
         .obj_cache = @splat(.{}),
@@ -641,6 +644,15 @@ pub const Cache = struct {
         .packed_refs_loaded = false,
     };
 
+    fn ensurePackOpen(self: *Cache, io: std.Io, entry: *Entry) !void {
+        if (entry.file != null) return;
+        const dir = self.pack_dir orelse return error.InvalidPack;
+        if (entry.pack_name.len == 0) return error.InvalidPack;
+        const opened = try openValidatedPack(io, dir, entry.pack_name);
+        entry.file = opened.file;
+        entry.pack_len = opened.pack_len;
+    }
+
     fn ensureLoaded(self: *Cache, allocator: std.mem.Allocator, io: std.Io, common: std.Io.Dir) !void {
         if (self.loaded) return;
         errdefer self.invalidate(allocator, io);
@@ -651,7 +663,7 @@ pub const Cache = struct {
             },
             else => return err,
         };
-        defer dir.close(io);
+        self.pack_dir = dir;
         var iterator = dir.iterate();
         var visited: usize = 0;
         var inlined_bytes: u64 = 0;
@@ -673,10 +685,11 @@ pub const Cache = struct {
             if (opened_idx.index) |buf| {
                 inlined_bytes += buf.len;
             }
-            var name_buf: [256]u8 = undefined;
-            const pack_name = try std.mem.print(&name_buf, "{s}.pack", .{entry.name[0 .. entry.name.len - 4]});
-            const opened = try openValidatedPack(io, dir, pack_name);
-            errdefer opened.file.close(io);
+            const stem = entry.name[0 .. entry.name.len - 4];
+            const pack_name = try allocator.alloc(u8, try std.math.add(usize, stem.len, 5));
+            errdefer allocator.free(pack_name);
+            @memcpy(pack_name[0..stem.len], stem);
+            @memcpy(pack_name[stem.len..], ".pack");
             try self.entries.append(allocator, .{
                 .index = opened_idx.index,
                 .idx_mmap = opened_idx.idx_mmap,
@@ -684,8 +697,7 @@ pub const Cache = struct {
                 .idx_len = opened_idx.idx_len,
                 .fanout = opened_idx.fanout,
                 .layout = opened_idx.layout,
-                .file = opened.file,
-                .pack_len = opened.pack_len,
+                .pack_name = pack_name,
             });
         }
         const SortCtx = struct {
@@ -866,15 +878,17 @@ pub const Cache = struct {
 
     pub fn verifyAll(self: *Cache, allocator: std.mem.Allocator, io: std.Io, common: std.Io.Dir) !void {
         try self.ensureLoaded(allocator, io, common);
-        for (self.entries.items) |entry| {
+        for (self.entries.items) |*entry| {
             if (entry.indexSlice()) |index| {
                 try verifyIndexChecksum(index);
             } else {
                 const idx_file = entry.idx_file orelse return error.InvalidIndex;
                 try verifyIndexFileChecksum(io, idx_file, entry.idx_len);
             }
+            try self.ensurePackOpen(io, entry);
+            const file = entry.file orelse return error.InvalidPack;
             var read_buf: [16384]u8 = undefined;
-            var reader = entry.file.reader(io, &read_buf);
+            var reader = file.reader(io, &read_buf);
             try reader.seekTo(0);
             var sha = std.crypto.hash.Sha1.init(.{});
             var remaining: u64 = entry.pack_len - 20;
@@ -930,12 +944,17 @@ pub const Cache = struct {
         }
         for (self.entries.items) |*entry| {
             if (entry.window) |win| allocator.free(win);
-            entry.file.close(io);
+            if (entry.file) |f| f.close(io);
+            if (entry.pack_name.len > 0) allocator.free(entry.pack_name);
             if (entry.idx_mmap) |*mm| mm.destroy(io);
             if (entry.idx_file) |f| f.close(io);
             if (entry.index) |buf| allocator.free(buf);
         }
         self.entries.clearRetainingCapacity();
+        if (self.pack_dir) |d| {
+            d.close(io);
+            self.pack_dir = null;
+        }
         self.invalidatePackedRefs(allocator);
         self.loaded = false;
     }
@@ -1131,8 +1150,9 @@ fn readPackEntryFromFile(
     pack_end: u64,
     object_offset: u64,
 ) !DecodedEntry {
+    const file = entry.file orelse return error.InvalidPack;
     var read_buf: [8192]u8 = undefined;
-    var reader = entry.file.reader(io, &read_buf);
+    var reader = file.reader(io, &read_buf);
     try reader.seekTo(object_offset);
     var byte = reader.interface.takeByte() catch |err| switch (err) {
         error.EndOfStream => return error.TruncatedPack,
@@ -1211,6 +1231,7 @@ fn readPackEntryWindowed(
     pack_end: u64,
     object_offset: u64,
 ) !DecodedEntry {
+    const file = entry.file orelse return error.InvalidPack;
     const win = entry.window orelse blk: {
         const buf = try allocator.alloc(u8, packWindowBytes(entry.pack_len));
         entry.window = buf;
@@ -1224,7 +1245,7 @@ fn readPackEntryWindowed(
     if (needs_refill) {
         const lead_bytes: u64 = if (entry.pack_len > large_pack_threshold_bytes) 1024 else 4096;
         const start: u64 = if (object_offset > lead_bytes) object_offset - lead_bytes else 0;
-        const n = try entry.file.readPositionalAll(io, win, start);
+        const n = try file.readPositionalAll(io, win, start);
         entry.window_start = start;
         entry.window_len = n;
         win_end = start + n;
@@ -1263,7 +1284,7 @@ fn readPackEntryWindowed(
                 const read_len_u64 = @min(remaining, @as(u64, target_usize));
                 const read_len = std.math.cast(usize, read_len_u64) orelse return error.Overflow;
                 const scratch = try cache.ensureCompressedScratch(allocator, read_len);
-                const got = try entry.file.readPositionalAll(io, scratch[0..read_len], data_offset);
+                const got = try file.readPositionalAll(io, scratch[0..read_len], data_offset);
                 const scratch_truncated = data_offset + got < pack_end;
                 if (zlib.inflateExact(scratch[0..got], payload)) |_| {
                     return .{
@@ -1304,6 +1325,7 @@ fn decodeFromCachedPack(
         };
     }
     const entry = &cache.entries.items[pack_index];
+    try cache.ensurePackOpen(io, entry);
     if (entry.pack_len < 32 or entry.pack_len > max_local_pack_bytes) return error.InvalidPack;
     const pack_end: u64 = entry.pack_len - 20;
     var chain: [max_delta_depth][]u8 = undefined;
