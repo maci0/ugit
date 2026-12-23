@@ -469,7 +469,7 @@ fn decodeHuffmanBlock(
             } else if (length <= 8 and dist >= 8) {
                 output[pos..][0..8].* = output[pos - dist ..][0..8].*;
             } else {
-                @memcpy(output[pos..][0..length], output[pos - dist ..][0..length]);
+                copyBytes(output[pos..][0..length], output[pos - dist ..][0..length]);
             }
         } else if (dist == 1) {
             @memset(output[pos..][0..length], output[pos - 1]);
@@ -477,7 +477,7 @@ fn decodeHuffmanBlock(
             var copied: usize = 0;
             while (copied < length) {
                 const step_len = @min(dist, length - copied);
-                @memcpy(output[pos + copied ..][0..step_len], output[pos + copied - dist ..][0..step_len]);
+                copyBytes(output[pos + copied ..][0..step_len], output[pos + copied - dist ..][0..step_len]);
                 copied += step_len;
             }
         } else {
@@ -503,7 +503,6 @@ fn decodeHuffmanBlock(
             return;
         }
         if (sym > 285) return error.InvalidSymbol;
-
         const len_idx: usize = sym - 257;
         const extra_len_bits: u6 = len_extra[len_idx];
         if (extra_len_bits > 0) {
@@ -533,7 +532,7 @@ fn decodeHuffmanBlock(
             if (length <= 8 and output.len - pos >= 8 and dist >= 8) {
                 output[pos..][0..8].* = output[pos - dist ..][0..8].*;
             } else {
-                @memcpy(output[pos..][0..length], output[pos - dist ..][0..length]);
+                copyBytes(output[pos..][0..length], output[pos - dist ..][0..length]);
             }
         } else if (dist == 1) {
             @memset(output[pos..][0..length], output[pos - 1]);
@@ -541,7 +540,7 @@ fn decodeHuffmanBlock(
             var copied: usize = 0;
             while (copied < length) {
                 const step_len = @min(dist, length - copied);
-                @memcpy(output[pos + copied ..][0..step_len], output[pos + copied - dist ..][0..step_len]);
+                copyBytes(output[pos + copied ..][0..step_len], output[pos + copied - dist ..][0..step_len]);
                 copied += step_len;
             }
         } else {
@@ -553,6 +552,27 @@ fn decodeHuffmanBlock(
         pos += length;
     }
     return error.OutputTooLarge;
+}
+
+fn copyBytes(dst: []u8, src: []const u8) void {
+    std.debug.assert(dst.len == src.len);
+    var i: usize = 0;
+    const len = dst.len;
+    while (len - i >= 16) : (i += 16) {
+        const v: @Vector(16, u8) = src[i..][0..16].*;
+        dst[i..][0..16].* = v;
+    }
+    if (len - i >= 8) {
+        dst[i..][0..8].* = src[i..][0..8].*;
+        i += 8;
+    }
+    if (len - i >= 4) {
+        dst[i..][0..4].* = src[i..][0..4].*;
+        i += 4;
+    }
+    while (i < len) : (i += 1) {
+        dst[i] = src[i];
+    }
 }
 
 fn decodeDynamicBlock(br: *BitReader, output: []u8, out_pos: *usize) InflateError!void {
@@ -682,7 +702,7 @@ pub fn inflateExact(input: []const u8, output: []u8) InflateError!usize {
                 br.pos += 4;
                 if (br.input.len - br.pos < len) return error.TruncatedInput;
                 if (len > output.len - out_pos) return error.OutputTooLarge;
-                @memcpy(output[out_pos..][0..len], br.input[br.pos..][0..len]);
+                copyBytes(output[out_pos..][0..len], br.input[br.pos..][0..len]);
                 br.pos += len;
                 out_pos += len;
             },

@@ -85,6 +85,36 @@ const Cursor = struct {
     }
 };
 
+/// Copies `src` into `dst` (equal lengths, non-overlapping) using 16-byte SIMD vectors so
+/// `-Osmall` (`ReleaseSmall`) does not fall back to `compiler_rt`'s byte-at-a-time `memcpy`.
+pub fn copyBytes(dst: []u8, src: []const u8) void {
+    std.debug.assert(dst.len == src.len);
+    var i: usize = 0;
+    const len = dst.len;
+    while (len - i >= 16) : (i += 16) {
+        const v: @Vector(16, u8) = src[i..][0..16].*;
+        dst[i..][0..16].* = v;
+    }
+    if (len - i >= 8) {
+        dst[i..][0..8].* = src[i..][0..8].*;
+        i += 8;
+    }
+    if (len - i >= 4) {
+        dst[i..][0..4].* = src[i..][0..4].*;
+        i += 4;
+    }
+    while (i < len) : (i += 1) {
+        dst[i] = src[i];
+    }
+}
+
+/// Allocates a copy of `src` using `copyBytes`. Caller owns the returned slice.
+pub fn dupeBytes(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
+    const out = try allocator.alloc(u8, src.len);
+    copyBytes(out, src);
+    return out;
+}
+
 /// Returns owned bytes, freed by the caller with allocator.
 pub fn applyDelta(allocator: std.mem.Allocator, base: []const u8, delta: []const u8) ![]u8 {
     if (base.len > max_object_bytes or delta.len > max_object_bytes) return error.ObjectTooLarge;
@@ -114,13 +144,13 @@ pub fn applyDelta(allocator: std.mem.Allocator, base: []const u8, delta: []const
             const count = std.math.cast(usize, length) orelse return error.Overflow;
             if (start > base.len or count > base.len - start) return error.InvalidDelta;
             if (count > result.len - written) return error.InvalidDelta;
-            @memcpy(result[written..][0..count], base[start..][0..count]);
+            copyBytes(result[written..][0..count], base[start..][0..count]);
             written += count;
         } else {
             if (opcode == 0) return error.InvalidDelta;
             const count: usize = opcode;
             if (count > delta.len - cursor.index or count > result.len - written) return error.InvalidDelta;
-            @memcpy(result[written..][0..count], delta[cursor.index..][0..count]);
+            copyBytes(result[written..][0..count], delta[cursor.index..][0..count]);
             written += count;
             cursor.index += count;
         }

@@ -755,7 +755,7 @@ pub const Cache = struct {
         }
         const existing_after: usize = if (slot.valid) slot.data.len else 0;
         if (data.len > max_obj_cache_bytes - (self.cached_bytes - existing_after)) return;
-        const copy = allocator.dupe(u8, data) catch |err| switch (err) {
+        const copy = objects.dupeBytes(allocator, data) catch |err| switch (err) {
             error.OutOfMemory => return,
         };
         if (slot.valid) {
@@ -1314,7 +1314,7 @@ fn decodeFromCachedPack(
     expected_oid: objects.Oid,
 ) !FoundObject {
     if (cache.lookupObjCache(pack_index, initial)) |slot| {
-        const copy = try allocator.dupe(u8, slot.data);
+        const copy = try objects.dupeBytes(allocator, slot.data);
         const verified = if (slot.verified_oid) |v| std.mem.eql(u8, &v, &expected_oid) else false;
         return .{
             .kind = slot.kind,
