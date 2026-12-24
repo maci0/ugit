@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 420" width="1040" height="420" role="img" aria-label="ugit Cumulative CPU Instruction Reduction and Mega-Repo Optimization Trajectory">
+<defs>
+  <linearGradient id="bg3" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0%" stop-color="#0d1117"/>
+    <stop offset="100%" stop-color="#111827"/>
+  </linearGradient>
+  <linearGradient id="irGrad" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#8957e5"/>
+    <stop offset="100%" stop-color="#d2a8ff"/>
+  </linearGradient>
+  <linearGradient id="winGrad" x1="0" y1="1" x2="0" y2="0">
+    <stop offset="0%" stop-color="#1f6feb" stop-opacity="0.25"/>
+    <stop offset="100%" stop-color="#56d364" stop-opacity="0.95"/>
+  </linearGradient>
+</defs>
+<rect width="1040" height="420" rx="14" fill="url(#bg3)" stroke="#30363d" stroke-width="1.2"/>
+<text x="32" y="42" fill="#f0f6fc" font-family="ui-sans-serif,system-ui,sans-serif" font-size="20" font-weight="700">28 Rounds of Evidence-Backed Optimization (Baseline → v0.5.0)</text>
+<text x="32" y="64" fill="#8b949e" font-family="ui-sans-serif,system-ui,sans-serif" font-size="13">Left: Callgrind simulated Ir speedup on fixture_repo (ReleaseSafe) · Right: Key mega-repo latency drops (ReleaseSmall)</text>
+
+<!-- Left panel card -->
+<rect x="28" y="84" width="484" height="294" rx="10" fill="#161b22" stroke="#30363d"/>
+<text x="46" y="110" fill="#d2a8ff" font-family="ui-sans-serif,system-ui,sans-serif" font-size="13" font-weight="700">CALLGRIND Ir REDUCTION (LOG SCALE)</text>
+
+<text x="46" y="144" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="11.5" font-weight="600">describe --tags --dirty</text>
+<text x="494" y="144" text-anchor="end" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">59.0B → 3.39M (-99.99%)</text>
+<rect x="46" y="151" width="308.5" height="14" rx="3" fill="url(#irGrad)"/>
+<text x="362.5" y="162" fill="#d2a8ff" font-family="ui-monospace,monospace" font-size="11.5" font-weight="700">17,392×</text>
+<text x="46" y="192" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="11.5" font-weight="600">for-each-ref refs/tags</text>
+<text x="494" y="192" text-anchor="end" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">24.2B → 1.73M (-99.99%)</text>
+<rect x="46" y="199" width="301.7" height="14" rx="3" fill="url(#irGrad)"/>
+<text x="355.7" y="210" fill="#d2a8ff" font-family="ui-monospace,monospace" font-size="11.5" font-weight="700">14,025×</text>
+<text x="46" y="240" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="11.5" font-weight="600">fsck --full</text>
+<text x="494" y="240" text-anchor="end" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">19.1B → 33.6M (-99.82%)</text>
+<rect x="46" y="247" width="200.4" height="14" rx="3" fill="url(#irGrad)"/>
+<text x="254.4" y="258" fill="#d2a8ff" font-family="ui-monospace,monospace" font-size="11.5" font-weight="700">568.0×</text>
+<text x="46" y="288" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="11.5" font-weight="600">log HEAD~50..HEAD</text>
+<text x="494" y="288" text-anchor="end" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">745M → 2.08M (-99.72%)</text>
+<rect x="46" y="295" width="185.8" height="14" rx="3" fill="url(#irGrad)"/>
+<text x="239.8" y="306" fill="#d2a8ff" font-family="ui-monospace,monospace" font-size="11.5" font-weight="700">358.0×</text>
+<text x="46" y="336" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="11.5" font-weight="600">status --porcelain -b</text>
+<text x="494" y="336" text-anchor="end" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">73.8M → 712K (-99.03%)</text>
+<rect x="46" y="343" width="146.6" height="14" rx="3" fill="url(#irGrad)"/>
+<text x="200.6" y="354" fill="#d2a8ff" font-family="ui-monospace,monospace" font-size="11.5" font-weight="700">103.6×</text>
+<rect x="528" y="84" width="484" height="294" rx="10" fill="#161b22" stroke="#30363d"/>
+<text x="546" y="110" fill="#56d364" font-family="ui-sans-serif,system-ui,sans-serif" font-size="13" font-weight="700">MEGA-REPO LATENCY BREAKTHROUGHS (R20 → R28)</text>
+<text x="546" y="144" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="11.5" font-weight="600">Chromium diff --name-only</text>
+<text x="994" y="144" text-anchor="end" fill="#8b949e" font-family="ui-sans-serif,system-ui,sans-serif" font-size="10.5">R24: bounded .idx + MRU pack</text>
+<rect x="546" y="151" width="270.0" height="7" rx="2" fill="#30363d"/>
+<rect x="546" y="160" width="22.1" height="8" rx="2" fill="#56d364"/>
+<text x="824.0" y="163" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">54.6→4.5ms (12.2×)</text>
+<text x="546" y="192" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="11.5" font-weight="600">Linux for-each-ref refs/tags</text>
+<text x="994" y="192" text-anchor="end" fill="#8b949e" font-family="ui-sans-serif,system-ui,sans-serif" font-size="10.5">R20: peeled packed-refs ^oid</text>
+<rect x="546" y="199" width="270.0" height="7" rx="2" fill="#30363d"/>
+<rect x="546" y="208" width="21.5" height="8" rx="2" fill="#56d364"/>
+<text x="824.0" y="211" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">44.2→3.5ms (12.6×)</text>
+<text x="546" y="240" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="11.5" font-weight="600">Nixpkgs ls-tree -r HEAD</text>
+<text x="994" y="240" text-anchor="end" fill="#8b949e" font-family="ui-sans-serif,system-ui,sans-serif" font-size="10.5">R24+26: 2-level work-steal</text>
+<rect x="546" y="247" width="270.0" height="7" rx="2" fill="#30363d"/>
+<rect x="546" y="256" width="86.0" height="8" rx="2" fill="#56d364"/>
+<text x="824.0" y="259" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">257.1→81.9ms (3.1×)</text>
+<text x="546" y="288" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="11.5" font-weight="600">OpenJDK ls-tree -r HEAD</text>
+<text x="994" y="288" text-anchor="end" fill="#8b949e" font-family="ui-sans-serif,system-ui,sans-serif" font-size="10.5">R27: lazy .pack file open</text>
+<rect x="546" y="295" width="270.0" height="7" rx="2" fill="#30363d"/>
+<rect x="546" y="304" width="173.8" height="8" rx="2" fill="#56d364"/>
+<text x="824.0" y="307" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">81.7→52.6ms (1.6×)</text>
+<text x="546" y="336" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="11.5" font-weight="600">LLVM log -n 50 --raw -z</text>
+<text x="994" y="336" text-anchor="end" fill="#8b949e" font-family="ui-sans-serif,system-ui,sans-serif" font-size="10.5">R28: 16B SIMD copyBytes</text>
+<rect x="546" y="343" width="270.0" height="7" rx="2" fill="#30363d"/>
+<rect x="546" y="352" width="233.5" height="8" rx="2" fill="#56d364"/>
+<text x="824.0" y="355" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">68.0→58.8ms (1.2×)</text>
+<text x="32" y="406" fill="#6e7681" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11">All charts generated directly from saved benchmark JSONs and Callgrind runs. Zero external runtime dependencies.</text>
+</svg>

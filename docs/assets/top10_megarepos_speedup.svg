@@ -1,0 +1,182 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 670" width="1040" height="670" role="img" aria-label="ugit vs System Git across Top 10 Largest Active Git Monorepos">
+<defs>
+  <linearGradient id="bg1" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0%" stop-color="#0d1117"/>
+    <stop offset="100%" stop-color="#111827"/>
+  </linearGradient>
+  <linearGradient id="barStatus" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#2ea043"/>
+    <stop offset="100%" stop-color="#56d364"/>
+  </linearGradient>
+  <linearGradient id="barRev" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#1f6feb"/>
+    <stop offset="100%" stop-color="#58a6ff"/>
+  </linearGradient>
+  <linearGradient id="barTree" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#9e6a03"/>
+    <stop offset="100%" stop-color="#e3b341"/>
+  </linearGradient>
+</defs>
+<rect width="1040" height="670" rx="14" fill="url(#bg1)" stroke="#30363d" stroke-width="1.2"/>
+<text x="32" y="42" fill="#f0f6fc" font-family="ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="21" font-weight="700">ugit vs System Git — Top 10 Largest Active Open-Source Monorepos</text>
+<text x="32" y="66" fill="#8b949e" font-family="ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="13">7,297,295 combined commits · 2,241,008 tracked files · 454 packs (9.38 GB) · Static pure-Zig ReleaseSmall (0 libc)</text>
+
+<!-- KPI pills -->
+<rect x="752" y="20" width="124" height="46" rx="8" fill="#162920" stroke="#2ea043" stroke-width="1"/>
+<text x="814" y="41" text-anchor="middle" fill="#56d364" font-family="ui-sans-serif,system-ui,sans-serif" font-size="16" font-weight="700">248 / 249</text>
+<text x="814" y="57" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif,system-ui,sans-serif" font-size="10">WALL WINS (99.6%)</text>
+
+<rect x="886" y="20" width="124" height="46" rx="8" fill="#13233a" stroke="#388bfd" stroke-width="1"/>
+<text x="948" y="41" text-anchor="middle" fill="#58a6ff" font-family="ui-sans-serif,system-ui,sans-serif" font-size="16" font-weight="700">up to -98.7%</text>
+<text x="948" y="57" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif,system-ui,sans-serif" font-size="10">PEAK RSS VS GIT</text>
+
+<!-- Legend -->
+<rect x="32" y="84" width="12" height="10" rx="2" fill="url(#barStatus)"/>
+<text x="50" y="93" fill="#c9d1d9" font-family="ui-sans-serif,system-ui,sans-serif" font-size="12">status --porcelain -b</text>
+<rect x="200" y="84" width="12" height="10" rx="2" fill="url(#barRev)"/>
+<text x="218" y="93" fill="#c9d1d9" font-family="ui-sans-serif,system-ui,sans-serif" font-size="12">rev-list --max-count=500</text>
+<rect x="392" y="84" width="12" height="10" rx="2" fill="url(#barTree)"/>
+<text x="410" y="93" fill="#c9d1d9" font-family="ui-sans-serif,system-ui,sans-serif" font-size="12">ls-tree -r --name-only</text>
+<text x="640" y="93" fill="#8b949e" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11">Horizontal axis: Wall-time speedup vs git (log scale, higher is faster)</text>
+
+<line x1="277.5" y1="108" x2="277.5" y2="624" stroke="#484f58" stroke-width="1"/>
+<text x="277.5" y="642" text-anchor="middle" fill="#8b949e" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11">1×</text>
+<line x1="409.3" y1="108" x2="409.3" y2="624" stroke="#21262d" stroke-width="1" stroke-dasharray="3,4"/>
+<text x="409.3" y="642" text-anchor="middle" fill="#8b949e" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11">2×</text>
+<line x1="541.2" y1="108" x2="541.2" y2="624" stroke="#21262d" stroke-width="1" stroke-dasharray="3,4"/>
+<text x="541.2" y="642" text-anchor="middle" fill="#8b949e" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11">4×</text>
+<line x1="673.1" y1="108" x2="673.1" y2="624" stroke="#21262d" stroke-width="1" stroke-dasharray="3,4"/>
+<text x="673.1" y="642" text-anchor="middle" fill="#8b949e" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11">8×</text>
+<line x1="750.3" y1="108" x2="750.3" y2="624" stroke="#21262d" stroke-width="1" stroke-dasharray="3,4"/>
+<text x="750.3" y="642" text-anchor="middle" fill="#8b949e" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11">12×</text>
+<line x1="805.0" y1="108" x2="805.0" y2="624" stroke="#21262d" stroke-width="1" stroke-dasharray="3,4"/>
+<text x="805.0" y="642" text-anchor="middle" fill="#8b949e" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11">16×</text>
+<text x="860" y="104" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11" font-weight="600">SWEEP</text>
+<text x="955" y="104" text-anchor="middle" fill="#8b949e" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11" font-weight="600">BEST RSS Δ</text>
+<rect x="20" y="114" width="1000" height="49" rx="6" fill="#161b22" opacity="0.7"/>
+<text x="32" y="135" fill="#f0f6fc" font-family="ui-sans-serif,system-ui,sans-serif" font-size="13" font-weight="600">chromium/chromium</text>
+<text x="32" y="152" fill="#8b949e" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11">1.90M commits · 527K files</text>
+<rect x="235" y="121" width="471.2" height="10" rx="3" fill="url(#barStatus)"/>
+<text x="712.2" y="130" fill="#56d364" font-family="ui-monospace,SFMono-Regular,monospace" font-size="10.5" font-weight="600">9.52×</text>
+<rect x="235" y="134" width="450.3" height="10" rx="3" fill="url(#barRev)"/>
+<text x="691.3" y="143" fill="#58a6ff" font-family="ui-monospace,SFMono-Regular,monospace" font-size="10.5" font-weight="600">8.53×</text>
+<rect x="235" y="147" width="87.9" height="10" rx="3" fill="url(#barTree)"/>
+<text x="328.9" y="156" fill="#e3b341" font-family="ui-monospace,SFMono-Regular,monospace" font-size="10.5" font-weight="600">1.27×</text>
+<rect x="828" y="126" width="64" height="24" rx="12" fill="#162920" stroke="#2ea043" stroke-width="1"/>
+<text x="860" y="142" text-anchor="middle" fill="#56d364" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700">24/24</text>
+<rect x="910" y="126" width="90" height="24" rx="12" fill="#13233a" stroke="#388bfd" stroke-width="1"/>
+<text x="955" y="142" text-anchor="middle" fill="#58a6ff" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700">-97.2%</text>
+<text x="32" y="186" fill="#f0f6fc" font-family="ui-sans-serif,system-ui,sans-serif" font-size="13" font-weight="600">WebKit/WebKit</text>
+<text x="32" y="203" fill="#8b949e" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11">331K commits · 490K files</text>
+<rect x="235" y="172" width="457.1" height="10" rx="3" fill="url(#barStatus)"/>
+<text x="698.1" y="181" fill="#56d364" font-family="ui-monospace,SFMono-Regular,monospace" font-size="10.5" font-weight="600">8.84×</text>
+<rect x="235" y="185" width="352.4" height="10" rx="3" fill="url(#barRev)"/>
+<text x="593.4" y="194" fill="#58a6ff" font-family="ui-monospace,SFMono-Regular,monospace" font-size="10.5" font-weight="600">5.10×</text>
+<rect x="235" y="198" width="118.8" height="10" rx="3" fill="url(#barTree)"/>
+<text x="359.8" y="207" fill="#e3b341" font-family="ui-monospace,SFMono-Regular,monospace" font-size="10.5" font-weight="600">1.49×</text>
+<rect x="828" y="177" width="64" height="24" rx="12" fill="#162920" stroke="#2ea043" stroke-width="1"/>
+<text x="860" y="193" text-anchor="middle" fill="#56d364" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700">25/25</text>
+<rect x="910" y="177" width="90" height="24" rx="12" fill="#13233a" stroke="#388bfd" stroke-width="1"/>
+<text x="955" y="193" text-anchor="middle" fill="#58a6ff" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700">-92.8%</text>
+<rect x="20" y="216" width="1000" height="49" rx="6" fill="#161b22" opacity="0.7"/>
+<text x="32" y="237" fill="#f0f6fc" font-family="ui-sans-serif,system-ui,sans-serif" font-size="13" font-weight="600">torvalds/linux</text>
+<text x="32" y="254" fill="#8b949e" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11">1.51M commits · 97K files</text>
+<rect x="235" y="223" width="122.4" height="10" rx="3" fill="url(#barStatus)"/>
+<text x="363.4" y="232" fill="#56d364" font-family="ui-monospace,SFMono-Regular,monospace" font-size="10.5" font-weight="600">1.52×</text>
+<rect x="235" y="236" width="438.1" height="10" rx="3" fill="url(#barRev)"/>
+<text x="679.1" y="245" fill="#58a6ff" font-family="ui-monospace,SFMono-Regular,monospace" font-size="10.5" font-weight="600">8.00×</text>
+<rect x="235" y="249" width="103.6" height="10" rx="3" fill="url(#barTree)"/>
+<text x="344.6" y="258" fill="#e3b341" font-family="ui-monospace,SFMono-Regular,monospace" font-size="10.5" font-weight="600">1.38×</text>
+<rect x="828" y="228" width="64" height="24" rx="12" fill="#162920" stroke="#2ea043" stroke-width="1"/>
+<text x="860" y="244" text-anchor="middle" fill="#56d364" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700">25/25</text>
+<rect x="910" y="228" width="90" height="24" rx="12" fill="#13233a" stroke="#388bfd" stroke-width="1"/>
+<text x="955" y="244" text-anchor="middle" fill="#58a6ff" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700">-98.7%</text>
+<text x="32" y="288" fill="#f0f6fc" font-family="ui-sans-serif,system-ui,sans-serif" font-size="13" font-weight="600">mozilla/firefox</text>
+<text x="32" y="305" fill="#8b949e" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11">1.03M commits · 498K files</text>
+<rect x="235" y="274" width="471.7" height="10" rx="3" fill="url(#barStatus)"/>
+<text x="712.7" y="283" fill="#56d364" font-family="ui-monospace,SFMono-Regular,monospace" font-size="10.5" font-weight="600">9.54×</text>
+<rect x="235" y="287" width="369.6" height="10" rx="3" fill="url(#barRev)"/>
+<text x="610.6" y="296" fill="#58a6ff" font-family="ui-monospace,SFMono-Regular,monospace" font-size="10.5" font-weight="600">5.58×</text>
+<rect x="235" y="300" width="77.9" height="10" rx="3" fill="url(#barTree)"/>
+<text x="318.9" y="309" fill="#e3b341" font-family="ui-monospace,SFMono-Regular,monospace" font-size="10.5" font-weight="600">1.21×</text>
+<rect x="828" y="279" width="64" height="24" rx="12" fill="#162920" stroke="#2ea043" stroke-width="1"/>
+<text x="860" y="295" text-anchor="middle" fill="#56d364" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700">25/25</text>
+<rect x="910" y="279" width="90" height="24" rx="12" fill="#13233a" stroke="#388bfd" stroke-width="1"/>
+<text x="955" y="295" text-anchor="middle" fill="#58a6ff" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700">-96.4%</text>
+<rect x="20" y="318" width="1000" height="49" rx="6" fill="#161b22" opacity="0.7"/>
+<text x="32" y="339" fill="#f0f6fc" font-family="ui-sans-serif,system-ui,sans-serif" font-size="13" font-weight="600">llvm/llvm-project</text>
+<text x="32" y="356" fill="#8b949e" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11">616K commits · 196K files</text>
+<rect x="235" y="325" width="123.6" height="10" rx="3" fill="url(#barStatus)"/>
+<text x="364.6" y="334" fill="#56d364" font-family="ui-monospace,SFMono-Regular,monospace" font-size="10.5" font-weight="600">1.53×</text>
+<rect x="235" y="338" width="398.1" height="10" rx="3" fill="url(#barRev)"/>
+<text x="639.1" y="347" fill="#58a6ff" font-family="ui-monospace,SFMono-Regular,monospace" font-size="10.5" font-weight="600">6.48×</text>
+<rect x="235" y="351" width="56.6" height="10" rx="3" fill="url(#barTree)"/>
+<text x="297.6" y="360" fill="#e3b341" font-family="ui-monospace,SFMono-Regular,monospace" font-size="10.5" font-weight="600">1.08×</text>
+<rect x="828" y="330" width="64" height="24" rx="12" fill="#162920" stroke="#2ea043" stroke-width="1"/>
+<text x="860" y="346" text-anchor="middle" fill="#56d364" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700">25/25</text>
+<rect x="910" y="330" width="90" height="24" rx="12" fill="#13233a" stroke="#388bfd" stroke-width="1"/>
+<text x="955" y="346" text-anchor="middle" fill="#58a6ff" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700">-96.2%</text>
+<text x="32" y="390" fill="#f0f6fc" font-family="ui-sans-serif,system-ui,sans-serif" font-size="13" font-weight="600">gcc-mirror/gcc</text>
+<text x="32" y="407" fill="#8b949e" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11">236K commits · 167K files</text>
+<rect x="235" y="376" width="524.2" height="10" rx="3" fill="url(#barStatus)"/>
+<text x="765.2" y="385" fill="#56d364" font-family="ui-monospace,SFMono-Regular,monospace" font-size="10.5" font-weight="600">12.58×</text>
+<rect x="235" y="389" width="312.8" height="10" rx="3" fill="url(#barRev)"/>
+<text x="553.8" y="398" fill="#58a6ff" font-family="ui-monospace,SFMono-Regular,monospace" font-size="10.5" font-weight="600">4.14×</text>
+<rect x="235" y="402" width="54.8" height="10" rx="3" fill="url(#barTree)"/>
+<text x="295.8" y="411" fill="#e3b341" font-family="ui-monospace,SFMono-Regular,monospace" font-size="10.5" font-weight="600">1.07×</text>
+<rect x="828" y="381" width="64" height="24" rx="12" fill="#162920" stroke="#2ea043" stroke-width="1"/>
+<text x="860" y="397" text-anchor="middle" fill="#56d364" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700">25/25</text>
+<rect x="910" y="381" width="90" height="24" rx="12" fill="#13233a" stroke="#388bfd" stroke-width="1"/>
+<text x="955" y="397" text-anchor="middle" fill="#58a6ff" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700">-89.7%</text>
+<rect x="20" y="420" width="1000" height="49" rx="6" fill="#161b22" opacity="0.7"/>
+<text x="32" y="441" fill="#f0f6fc" font-family="ui-sans-serif,system-ui,sans-serif" font-size="13" font-weight="600">NixOS/nixpkgs</text>
+<text x="32" y="458" fill="#8b949e" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11">1.15M commits · 56K files</text>
+<rect x="235" y="427" width="79.7" height="10" rx="3" fill="url(#barStatus)"/>
+<text x="320.7" y="436" fill="#56d364" font-family="ui-monospace,SFMono-Regular,monospace" font-size="10.5" font-weight="600">1.22×</text>
+<rect x="235" y="440" width="427.1" height="10" rx="3" fill="url(#barRev)"/>
+<text x="668.1" y="449" fill="#58a6ff" font-family="ui-monospace,SFMono-Regular,monospace" font-size="10.5" font-weight="600">7.55×</text>
+<rect x="235" y="453" width="128.6" height="10" rx="3" fill="url(#barTree)"/>
+<text x="369.6" y="462" fill="#e3b341" font-family="ui-monospace,SFMono-Regular,monospace" font-size="10.5" font-weight="600">1.57×</text>
+<rect x="828" y="432" width="64" height="24" rx="12" fill="#162920" stroke="#2ea043" stroke-width="1"/>
+<text x="860" y="448" text-anchor="middle" fill="#56d364" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700">25/25</text>
+<rect x="910" y="432" width="90" height="24" rx="12" fill="#13233a" stroke="#388bfd" stroke-width="1"/>
+<text x="955" y="448" text-anchor="middle" fill="#58a6ff" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700">-96.8%</text>
+<text x="32" y="492" fill="#f0f6fc" font-family="ui-sans-serif,system-ui,sans-serif" font-size="13" font-weight="600">freebsd/src</text>
+<text x="32" y="509" fill="#8b949e" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11">318K commits · 115K files</text>
+<rect x="235" y="478" width="514.3" height="10" rx="3" fill="url(#barStatus)"/>
+<text x="755.3" y="487" fill="#56d364" font-family="ui-monospace,SFMono-Regular,monospace" font-size="10.5" font-weight="600">11.94×</text>
+<rect x="235" y="491" width="330.4" height="10" rx="3" fill="url(#barRev)"/>
+<text x="571.4" y="500" fill="#58a6ff" font-family="ui-monospace,SFMono-Regular,monospace" font-size="10.5" font-weight="600">4.54×</text>
+<rect x="235" y="504" width="109.7" height="10" rx="3" fill="url(#barTree)"/>
+<text x="350.7" y="513" fill="#e3b341" font-family="ui-monospace,SFMono-Regular,monospace" font-size="10.5" font-weight="600">1.42×</text>
+<rect x="828" y="483" width="64" height="24" rx="12" fill="#162920" stroke="#2ea043" stroke-width="1"/>
+<text x="860" y="499" text-anchor="middle" fill="#56d364" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700">25/25</text>
+<rect x="910" y="483" width="90" height="24" rx="12" fill="#13233a" stroke="#388bfd" stroke-width="1"/>
+<text x="955" y="499" text-anchor="middle" fill="#58a6ff" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700">-90.8%</text>
+<rect x="20" y="522" width="1000" height="49" rx="6" fill="#161b22" opacity="0.7"/>
+<text x="32" y="543" fill="#f0f6fc" font-family="ui-sans-serif,system-ui,sans-serif" font-size="13" font-weight="600">pytorch/pytorch</text>
+<text x="32" y="560" fill="#8b949e" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11">117K commits · 22K files</text>
+<rect x="235" y="529" width="492.3" height="10" rx="3" fill="url(#barStatus)"/>
+<text x="733.3" y="538" fill="#56d364" font-family="ui-monospace,SFMono-Regular,monospace" font-size="10.5" font-weight="600">10.64×</text>
+<rect x="235" y="542" width="319.9" height="10" rx="3" fill="url(#barRev)"/>
+<text x="560.9" y="551" fill="#58a6ff" font-family="ui-monospace,SFMono-Regular,monospace" font-size="10.5" font-weight="600">4.30×</text>
+<rect x="235" y="555" width="59.9" height="10" rx="3" fill="url(#barTree)"/>
+<text x="300.9" y="564" fill="#e3b341" font-family="ui-monospace,SFMono-Regular,monospace" font-size="10.5" font-weight="600">1.10×</text>
+<rect x="828" y="534" width="64" height="24" rx="12" fill="#162920" stroke="#2ea043" stroke-width="1"/>
+<text x="860" y="550" text-anchor="middle" fill="#56d364" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700">25/25</text>
+<rect x="910" y="534" width="90" height="24" rx="12" fill="#13233a" stroke="#388bfd" stroke-width="1"/>
+<text x="955" y="550" text-anchor="middle" fill="#58a6ff" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700">-79.2%</text>
+<text x="32" y="594" fill="#f0f6fc" font-family="ui-sans-serif,system-ui,sans-serif" font-size="13" font-weight="600">openjdk/jdk</text>
+<text x="32" y="611" fill="#8b949e" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11">91K commits · 72K files</text>
+<rect x="235" y="580" width="485.9" height="10" rx="3" fill="url(#barStatus)"/>
+<text x="726.9" y="589" fill="#56d364" font-family="ui-monospace,SFMono-Regular,monospace" font-size="10.5" font-weight="600">10.28×</text>
+<rect x="235" y="593" width="296.0" height="10" rx="3" fill="url(#barRev)"/>
+<text x="537.0" y="602" fill="#58a6ff" font-family="ui-monospace,SFMono-Regular,monospace" font-size="10.5" font-weight="600">3.79×</text>
+<rect x="235" y="606" width="99.0" height="10" rx="3" fill="url(#barTree)"/>
+<text x="340.0" y="615" fill="#e3b341" font-family="ui-monospace,SFMono-Regular,monospace" font-size="10.5" font-weight="600">1.35×</text>
+<rect x="828" y="585" width="64" height="24" rx="12" fill="#162920" stroke="#2ea043" stroke-width="1"/>
+<text x="860" y="601" text-anchor="middle" fill="#56d364" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700">25/25</text>
+<rect x="910" y="585" width="90" height="24" rx="12" fill="#13233a" stroke="#388bfd" stroke-width="1"/>
+<text x="955" y="601" text-anchor="middle" fill="#58a6ff" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5" font-weight="700">-78.2%</text>
+<text x="32" y="656" fill="#6e7681" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11">Measured natively via standalone C wait4 harness (3 alternating runs, warm page cache, Linux x86-64, 2 vCPU). llvm 25/25 sweep completed in Round 28 (3c0156b).</text>
+</svg>

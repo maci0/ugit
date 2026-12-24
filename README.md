@@ -5,18 +5,17 @@
 GPL-3.0-only. See [LICENSE](LICENSE); the bundled Zig standard-library notice
 is in [ZIG_LICENSE](ZIG_LICENSE).
 
-A small Git updater client written entirely in Zig 0.17.1. It implements the
-command forms used by the pinned Moonraker and Phobos update paths. Runtime
-repository access, pack/delta handling, smart HTTP(S), TLS, and working-tree
-changes use Zig and its standard library. No Git process, libgit2, libc, curl,
-or other runtime helper is used.
+A fast, static **subset of Git** (50 command families) written entirely in Zig
+0.17.1. Runtime repository access, pack/delta handling, `commit-graph` walks,
+smart HTTP(S), TLS, and working-tree changes use Zig and its standard library.
+No Git subprocess, libgit2, libc, curl, or other runtime helper is used.
 
-The command contract and input limits are in [docs/CONTRACT.md](docs/CONTRACT.md).
-Your coding standard is recorded in [AGENTS.md](AGENTS.md); verification and the
-manual safety review are in [docs/MISRA-REVIEW.md](docs/MISRA-REVIEW.md).
-Measured build sizes and test results are in [docs/VERIFICATION.md](docs/VERIFICATION.md),
-and side-by-side benchmarks against system Git across the Top 10 largest active
-open-source monorepos are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+- **Supported & omitted Git features (with rationale):** [docs/FEATURES.md](docs/FEATURES.md)
+- **Side-by-side benchmarks vs system Git (Top 10 monorepos):** [docs/BENCHMARKS.md](docs/BENCHMARKS.md)
+- **Command contract & input bounds:** [docs/CONTRACT.md](docs/CONTRACT.md)
+- **Coding standard & safety review:** [AGENTS.md](AGENTS.md), [docs/MISRA-REVIEW.md](docs/MISRA-REVIEW.md), [docs/VERIFICATION.md](docs/VERIFICATION.md)
+
+![ugit vs System Git across Top 10 Largest Active Git Monorepos](docs/assets/top10_megarepos_speedup.svg)
 
 ## Quickstart
 

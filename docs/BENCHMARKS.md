@@ -4,7 +4,9 @@ All measurements compare static pure-Zig `ugit` (`ReleaseSmall`, zero libc, Zig 
 
 ---
 
-## 1. Ten Largest Active Open-Source Git Monorepos — Round 27 (`248/249` Wall Wins, `99.6%`)
+## 1. Ten Largest Active Open-Source Git Monorepos — Round 27–28 (`248/249` Wall Wins, `99.6%`)
+
+![ugit vs System Git across Top 10 Largest Active Git Monorepos](assets/top10_megarepos_speedup.svg)
 
 Combined scale: **7,297,295 commits**, **2,241,008 tracked files**, **454 packs (9.38 GB)** across 10 production repositories (`chromium/chromium`, `WebKit/WebKit`, `mozilla-firefox/firefox`, `gcc-mirror/gcc`, `freebsd/freebsd-src`, `pytorch/pytorch`, `openjdk/jdk` cloned via `--filter=tree:0 --single-branch --no-tags --no-checkout` + `read-tree HEAD` + `commit-graph write --reachable` + prefetched `HEAD~50..HEAD` trees and `HEAD~1..HEAD` blobs; `NixOS/nixpkgs` via `--filter=tree:0 --single-branch` + full checkout; `torvalds/linux` and `llvm/llvm-project` via `--filter=blob:none` + full checkout).
 
@@ -44,6 +46,8 @@ Combined scale: **7,297,295 commits**, **2,241,008 tracked files**, **454 packs 
 ---
 
 ## 2. Full-History Linux Kernel (`torvalds/linux.git`) — Round 27 (`25/25` Wall Wins)
+
+![Full-History Linux Kernel ugit vs git Wall Speedup and Peak RSS Reduction](assets/linux_kernel_vs_git.svg)
 
 Repository scale: **1,510,518 commits**, **97,402 tracked files**, **957 tags**, **2.39 GB** of packs (including a **1.8 GB** `.pack` with a **236 MB** `.idx`).
 
@@ -89,6 +93,8 @@ Repository scale: **1,510,518 commits**, **97,402 tracked files**, **957 tags**,
 ---
 
 ## 3. Packed Repository (`fixture_repo`: 200 commits, 150 files, 39 tags)
+
+![28 Rounds of Optimization: Callgrind Ir Reduction and Mega-Repo Latency Breakthroughs](assets/optimization_trajectory.svg)
 
 ### Cumulative Callgrind `Ir` Reduction (Original Baseline → Round 22, `ReleaseSafe`)
 
