@@ -20,5 +20,6 @@ test {
     _ = @import("src/stage.zig");
     _ = @import("src/worktrees.zig");
     _ = @import("src/merge.zig");
+    _ = @import("src/update.zig");
     _ = @import("src/commands.zig");
 }

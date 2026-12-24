@@ -55,6 +55,8 @@ pub const Command = enum {
     update_index,
     stash,
     submodule,
+    update,
+    upgrade,
 };
 
 pub const ConfigOverride = struct {
@@ -70,6 +72,7 @@ pub const Invocation = struct {
     ignore_case: ?bool = null,
     git_dir_env: ?[]const u8 = null,
     index_file_env: ?[]const u8 = null,
+    github_token_env: ?[]const u8 = null,
     config_overrides: [16]ConfigOverride = @splat(.{ .key = "", .value = "" }),
     config_override_count: usize = 0,
     command: Command,
@@ -1138,6 +1141,11 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
         .submodule => {
             if (args.len == 0 or !eq(args[0], "update")) return error.InvalidArguments;
             if (try operands(args[1..], &.{ "--init", "--recursive", "-q", "--quiet" }, &.{}) != 0) return error.InvalidArguments;
+        },
+        .update, .upgrade => {
+            if (try operands(args, &.{ "-c", "--check", "-f", "--force", "-h", "--help", "-V", "--version" }, &.{}) != 0) {
+                return error.InvalidArguments;
+            }
         },
     }
 }

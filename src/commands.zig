@@ -14,6 +14,7 @@ const diff = @import("diff.zig");
 const stage = @import("stage.zig");
 const worktrees = @import("worktrees.zig");
 const merge = @import("merge.zig");
+const update = @import("update.zig");
 
 const max_fsck_links: usize = 2000000;
 const max_commit_message_bytes: usize = 1024 * 1024;
@@ -523,15 +524,18 @@ fn statusWorkerRun(ctx: *StatusWorkContext, state: *StatusWorkerState) !void {
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation, output: *std.Io.Writer) !u8 {
     if (invocation.command == .version) {
-        try output.writeAll("git version 2.47.0 (ugit 0.5.0)\n");
+        try output.writeAll("git version 2.47.0 (ugit " ++ update.current_version ++ ")\n");
         return 0;
+    }
+    if (invocation.command == .update or invocation.command == .upgrade) {
+        return update.run(allocator, io, invocation.args, invocation.github_token_env, output);
     }
     if (invocation.command == .init) return initCommand(allocator, io, invocation);
     if (invocation.command == .clone) return clone(allocator, io, invocation);
     const repo = try Repo.openWithEnv(allocator, io, invocation.directory, invocation.git_dir_env, invocation.index_file_env);
     defer repo.close();
     switch (invocation.command) {
-        .version, .init => unreachable,
+        .version, .update, .upgrade, .init => unreachable,
         .rev_parse => return try revParseCommand(repo, invocation.args, output),
         .remote => {
             const config = try repo.read("config");

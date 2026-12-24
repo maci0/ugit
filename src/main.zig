@@ -19,6 +19,9 @@ pub fn main(init: std.process.Init) !void {
             invocation.literal_pathspecs = true;
         }
     }
+    if (init.environ_map.get("GITHUB_TOKEN")) |tok| {
+        if (tok.len > 0) invocation.github_token_env = tok;
+    }
     var buffer: [32768]u8 = undefined;
     var writer = std.Io.File.stdout().writer(init.io, &buffer);
     const code = @import("commands.zig").run(init.gpa, init.io, invocation, &writer.interface) catch |err| {
@@ -36,5 +39,6 @@ test {
     _ = @import("cli.zig");
     _ = @import("objects.zig");
     _ = @import("Repo.zig");
+    _ = @import("update.zig");
     _ = @import("commands.zig");
 }

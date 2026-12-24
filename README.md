@@ -27,6 +27,13 @@ curl -fsSL https://raw.githubusercontent.com/maci0/ugit/main/install.sh | sh
 
 Optional overrides: `UGIT_INSTALL_DIR` (default `~/.local/bin`) and `UGIT_VERSION` (default latest release, e.g. `v0.5.0`).
 
+To self-update an existing installation (verifies `.sha256` and atomically replaces the binary):
+
+```sh
+ugit update          # or: ugit upgrade
+ugit update --check  # report latest release without installing
+```
+
 ## Build
 
 ```sh
