@@ -18,6 +18,32 @@ Measured build sizes and test results are in [docs/VERIFICATION.md](docs/VERIFIC
 and side-by-side benchmarks against system Git across the Top 10 largest active
 open-source monorepos are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
+## Quickstart
+
+Install the latest verified static binary (`x86_64` or `armv7l`) into `~/.local/bin/ugit`:
+
+```sh
+set -e
+case "$(uname -m)" in
+  x86_64) target="x86_64-linux-musl" ;;
+  armv7l) target="armv7-cortex-a7-linux-musleabihf" ;;
+  *) echo "Unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+esac
+tag="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/maci0/ugit/releases/latest | sed 's|.*/||')"
+archive="ugit-${tag}-${target}.tar.gz"
+base="https://github.com/maci0/ugit/releases/download/${tag}"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+curl -fsSL -o "${tmp}/${archive}" "${base}/${archive}"
+curl -fsSL -o "${tmp}/${archive}.sha256" "${base}/${archive}.sha256"
+(cd "$tmp" && sha256sum -c "${archive}.sha256")
+mkdir -p "${HOME}/.local/bin"
+tar -xzf "${tmp}/${archive}" -C "${HOME}/.local/bin" --strip-components=1 bin/ugit
+"${HOME}/.local/bin/ugit" --version
+```
+
+Make sure `~/.local/bin` is on your `PATH` (e.g. `export PATH="$HOME/.local/bin:$PATH"`).
+
 ## Build
 
 ```sh
