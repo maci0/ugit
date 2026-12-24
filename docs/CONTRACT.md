@@ -35,7 +35,7 @@ and `submodule`):
 
 | Command | Caller forms |
 | --- | --- |
-| `--version` | prints `git version 2.47.0 (ugit 0.4.0)` |
+| `--version` | prints `git version 2.47.0 (ugit 0.5.0)` |
 | `status` | `--porcelain[=v1\|v2] [-b\|--branch] [--ignored] [--short] [-z] [--ahead-behind\|--no-ahead-behind] [--untracked-files=normal\|all\|no] [--ignore-submodules=none] [-- <pathspecs...>]` |
 | `branch` | `[--list] [--no-color] [-a\|--all] [-r\|--remotes] [--format=%(refname:short)] [-- <pattern...>]`; `--show-current`; `--set-upstream-to=<upstream> [<branch>]`; `--track <branch> <start>`; `-d\|-D [--] <name...>`; `-m [--] [<old>] <new>` |
 | `config` | `--get <key>`; `--get-all <key>`; `--get-regexp <pattern>`; `--type=bool --get <key>`; `--list\|-l [--null\|-z] [--show-origin]`; `[--add] [--] <key> <value>` |
@@ -140,11 +140,11 @@ safe against a hostile process concurrently rewriting the same repository.
 | Commit message (`-m` / `-F`) | 1 MiB |
 | `cat-file --batch-check` stdin | 100,000 lines, 4096 bytes per line |
 | Inflated object | 16 MiB |
-| Local pack / index file (streamed) | 16 GiB, 32,000,000 objects (seeked `.idx` above 2 MiB) |
+| Local pack / index file (streamed) | 16 GiB, 32,000,000 objects (inline `.idx` <= 64 KiB up to 256 KiB total, `MADV_RANDOM` mmap <= 64 MiB on 64-bit, 2 MiB paged seek above) |
 | Network transfer pack / metadata file | 64 MiB, 1,000,000 objects |
 | Ref advertisement | 8 MiB |
 | Refs | 100,000 |
-| Worktree / index paths | 500,000 |
+| Worktree / index paths | 2,000,000 (256 MiB index file) |
 | Commits | 4,000,000 |
 | Delta depth | 64 |
 | Aggregate inflated delta chain | 64 MiB |

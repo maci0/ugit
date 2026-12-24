@@ -14,7 +14,9 @@ or other runtime helper is used.
 The command contract and input limits are in [docs/CONTRACT.md](docs/CONTRACT.md).
 Your coding standard is recorded in [AGENTS.md](AGENTS.md); verification and the
 manual safety review are in [docs/MISRA-REVIEW.md](docs/MISRA-REVIEW.md).
-Measured build sizes and test results are in [docs/VERIFICATION.md](docs/VERIFICATION.md).
+Measured build sizes and test results are in [docs/VERIFICATION.md](docs/VERIFICATION.md),
+and side-by-side benchmarks against system Git across the Top 10 largest active
+open-source monorepos are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Build
 
