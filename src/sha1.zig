@@ -2,8 +2,34 @@
 //! Pure-Zig unrolled FIPS 180-4 SHA-1 implementation for Git object and pack checksums.
 const std = @import("std");
 
+const builtin = @import("builtin");
+
 pub const digest_length: usize = 20;
 pub const block_length: usize = 64;
+
+inline fn readIntFast(comptime T: type, bytes: *const [@sizeOf(T)]u8, comptime endian: std.builtin.Endian) T {
+    const vec: @Vector(@sizeOf(T), u8) = bytes.*;
+    const v: T = @bitCast(vec);
+    return if (builtin.cpu.arch.endian() == endian) v else @byteSwap(v);
+}
+
+inline fn writeIntFast(comptime T: type, bytes: *[@sizeOf(T)]u8, value: T, comptime endian: std.builtin.Endian) void {
+    const v: T = if (builtin.cpu.arch.endian() == endian) value else @byteSwap(value);
+    const vec: @Vector(@sizeOf(T), u8) = @bitCast(v);
+    bytes.* = vec;
+}
+
+fn copySmall(dst: []u8, src: []const u8) void {
+    std.debug.assert(dst.len == src.len);
+    var i: usize = 0;
+    const len = dst.len;
+    while (len - i >= 8) : (i += 8) {
+        dst[i..][0..8].* = src[i..][0..8].*;
+    }
+    while (i < len) : (i += 1) {
+        dst[i] = src[i];
+    }
+}
 
 pub const Sha1 = struct {
     state: [5]u32,
@@ -34,11 +60,11 @@ pub const Sha1 = struct {
         if (self.buf_len > 0) {
             const need = block_length - self.buf_len;
             if (input.len < need) {
-                @memcpy(self.buf[self.buf_len..][0..input.len], input);
+                copySmall(self.buf[self.buf_len..][0..input.len], input);
                 self.buf_len += input.len;
                 return;
             }
-            @memcpy(self.buf[self.buf_len..][0..need], input[0..need]);
+            copySmall(self.buf[self.buf_len..][0..need], input[0..need]);
             self.compress(&self.buf);
             self.buf_len = 0;
             pos = need;
@@ -50,7 +76,7 @@ pub const Sha1 = struct {
 
         const rem = input.len - pos;
         if (rem > 0) {
-            @memcpy(self.buf[0..rem], input[pos..]);
+            copySmall(self.buf[0..rem], input[pos..]);
             self.buf_len = rem;
         }
     }
@@ -66,12 +92,12 @@ pub const Sha1 = struct {
             self.buf_len = 0;
         }
         @memset(self.buf[self.buf_len..56], 0);
-        std.mem.writeInt(u64, self.buf[56..64], bit_len, .big);
+        writeIntFast(u64, self.buf[56..64], bit_len, .big);
         self.compress(&self.buf);
 
         var out: [digest_length]u8 = @splat(0);
         inline for (0..5) |i| {
-            std.mem.writeInt(u32, out[i * 4 ..][0..4], self.state[i], .big);
+            writeIntFast(u32, out[i * 4 ..][0..4], self.state[i], .big);
         }
         return out;
     }
@@ -85,7 +111,7 @@ pub const Sha1 = struct {
     fn compress(self: *Sha1, block: *const [block_length]u8) void {
         var w: [16]u32 = @splat(0);
         inline for (0..16) |i| {
-            w[i] = std.mem.readInt(u32, block[i * 4 ..][0..4], .big);
+            w[i] = readIntFast(u32, block[i * 4 ..][0..4], .big);
         }
 
         var a = self.state[0];

@@ -1,8 +1,29 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Bounded Git pack v2/v3 reader with fanout-indexed lookup and cached pack handles.
 const std = @import("std");
+const builtin = @import("builtin");
 const objects = @import("objects.zig");
+const sha1 = @import("sha1.zig");
 const zlib = @import("zlib.zig");
+
+inline fn readIntFast(comptime T: type, bytes: *const [@sizeOf(T)]u8, comptime endian: std.builtin.Endian) T {
+    const vec: @Vector(@sizeOf(T), u8) = bytes.*;
+    const v: T = @bitCast(vec);
+    return if (builtin.cpu.arch.endian() == endian) v else @byteSwap(v);
+}
+
+inline fn orderOid(a: *const [20]u8, b: *const [20]u8) std.math.Order {
+    const a0 = readIntFast(u64, a[0..8], .big);
+    const b0 = readIntFast(u64, b[0..8], .big);
+    if (a0 != b0) return if (a0 < b0) .lt else .gt;
+    const a1 = readIntFast(u64, a[8..16], .big);
+    const b1 = readIntFast(u64, b[8..16], .big);
+    if (a1 != b1) return if (a1 < b1) .lt else .gt;
+    const a2 = readIntFast(u32, a[16..20], .big);
+    const b2 = readIntFast(u32, b[16..20], .big);
+    if (a2 != b2) return if (a2 < b2) .lt else .gt;
+    return .eq;
+}
 
 pub const max_pack_bytes: usize = 64 * 1024 * 1024;
 pub const max_pack_objects: usize = 1000000;
@@ -16,9 +37,11 @@ const max_delta_depth: usize = 64;
 const obj_cache_slots: usize = 1024;
 const max_obj_cache_bytes: usize = 2 * 1024 * 1024;
 const max_cached_obj_bytes: usize = 256 * 1024;
-const large_pack_threshold_bytes: u64 = 16 * 1024 * 1024;
-const small_pack_window_bytes: usize = 64 * 1024;
+const large_pack_threshold_bytes: u64 = 32 * 1024 * 1024;
+const small_pack_window_bytes: usize = 32 * 1024;
 const large_pack_window_bytes: usize = 8 * 1024;
+const pack_win_slots: usize = 16;
+const pack_win_nearby_bytes: u64 = 64 * 1024;
 const idx_page_size: usize = 4096;
 const idx_page_slots: usize = 512;
 const idx_page_cache_bytes: usize = idx_page_size * idx_page_slots;
@@ -46,6 +69,15 @@ const IdxPageTag = struct {
     pack_index: usize = 0,
     page_offset: u64 = 0,
     page_len: usize = 0,
+};
+
+const PackWindow = struct {
+    buf: ?[]u8 = null,
+    valid: bool = false,
+    pack_index: usize = 0,
+    start: u64 = 0,
+    len: usize = 0,
+    last_used: u64 = 0,
 };
 
 const DecodedEntry = struct {
@@ -79,7 +111,7 @@ const OpenedPack = struct {
 
 fn readBe(bytes: []const u8, offset: usize) !u32 {
     if (offset > bytes.len or bytes.len - offset < 4) return error.TruncatedPack;
-    return std.mem.readInt(u32, bytes[offset..][0..4], .big);
+    return readIntFast(u32, bytes[offset..][0..4], .big);
 }
 
 fn parseIndexHeader(header: *const [1032]u8, idx_len: u64, fanout_out: ?*[256]u32) !IndexLayout {
@@ -232,8 +264,7 @@ fn openValidatedPack(io: std.Io, dir: std.Io.Dir, name: []const u8) !OpenedPack 
 
 pub fn verifyIndexChecksum(index: []const u8) !void {
     _ = try parseIndexLayout(index);
-    var digest: objects.Oid = undefined;
-    std.crypto.hash.Sha1.hash(index[0 .. index.len - 20], &digest, .{});
+    const digest = sha1.Sha1.hash(index[0 .. index.len - 20]);
     if (!std.mem.eql(u8, &digest, index[index.len - 20 ..])) return error.InvalidIndexChecksum;
 }
 
@@ -242,7 +273,7 @@ fn verifyIndexFileChecksum(io: std.Io, file: std.Io.File, idx_len: u64) !void {
     var read_buf: [16384]u8 = undefined;
     var reader = file.reader(io, &read_buf);
     try reader.seekTo(0);
-    var sha = std.crypto.hash.Sha1.init(.{});
+    var sha = sha1.Sha1.init();
     var remaining: u64 = idx_len - 20;
     while (remaining > 0) {
         var chunk: [16384]u8 = undefined;
@@ -272,7 +303,7 @@ fn entryOffsetFromSlice(index: []const u8, layout: IndexLayout, entry_index: usi
     const large_pos_u64 = try std.math.add(u64, layout.offsets_end, try std.math.mul(u64, large_index, 8));
     if (large_pos_u64 > index.len - 40 or index.len - 40 - large_pos_u64 < 8) return error.InvalidIndex;
     const large_pos = std.math.cast(usize, large_pos_u64) orelse return error.Overflow;
-    return std.mem.readInt(u64, index[large_pos..][0..8], .big);
+    return readIntFast(u64, index[large_pos..][0..8], .big);
 }
 
 fn idxPageSlot(pack_index: usize, page_offset: u64) usize {
@@ -325,7 +356,7 @@ fn readIdxCached(
         if (in_page >= tag.page_len) return error.InvalidIndex;
         const avail = tag.page_len - in_page;
         const take = @min(out_buf.len - done, avail);
-        @memcpy(out_buf[done..][0..take], page_slice[in_page..][0..take]);
+        objects.copyBytes(out_buf[done..][0..take], page_slice[in_page..][0..take]);
         done += take;
         cur_off += take;
     }
@@ -346,14 +377,14 @@ fn entryOffsetInEntry(
     if (pos > entry.idx_len - 40 or entry.idx_len - 40 - pos < 4) return error.InvalidIndex;
     var raw4: [4]u8 = undefined;
     try readIdxCached(cache, allocator, io, pack_index, entry, pos, &raw4);
-    const value = std.mem.readInt(u32, &raw4, .big);
+    const value = readIntFast(u32, &raw4, .big);
     if ((value & 0x80000000) == 0) return value;
     const large_index: u64 = value & 0x7fffffff;
     const large_pos = try std.math.add(u64, entry.layout.offsets_end, try std.math.mul(u64, large_index, 8));
     if (large_pos > entry.idx_len - 40 or entry.idx_len - 40 - large_pos < 8) return error.InvalidIndex;
     var raw8: [8]u8 = undefined;
     try readIdxCached(cache, allocator, io, pack_index, entry, large_pos, &raw8);
-    return std.mem.readInt(u64, &raw8, .big);
+    return readIntFast(u64, &raw8, .big);
 }
 
 pub fn lookupOffset(index: []const u8, oid: objects.Oid) !?u64 {
@@ -366,7 +397,7 @@ pub fn lookupOffset(index: []const u8, oid: objects.Oid) !?u64 {
     while (low < high) {
         const mid = low + (high - low) / 2;
         const position = names_start + mid * 20;
-        switch (std.mem.order(u8, index[position..][0..20], &oid)) {
+        switch (orderOid(index[position..][0..20], &oid)) {
             .lt => low = mid + 1,
             .gt => high = mid,
             .eq => return try entryOffsetFromSlice(index, layout, mid),
@@ -393,10 +424,45 @@ fn lookupOffsetInEntry(
     if (low > high or high > entry.layout.count) return error.InvalidIndex;
     if (entry.indexSlice()) |index| {
         const names_start = std.math.cast(usize, entry.layout.names_start) orelse return error.Overflow;
+        if (high - low > 16) {
+            const span: u64 = high - low;
+            const key: u64 = readIntFast(u32, oid[1..5], .big);
+            const prod = try std.math.mul(u64, span, key);
+            const rel_est = std.math.cast(usize, prod >> 32) orelse 0;
+            const est = @min(low + rel_est, high - 1);
+            const est_pos = names_start + est * 20;
+            switch (orderOid(index[est_pos..][0..20], &oid)) {
+                .eq => return try entryOffsetFromSlice(index, entry.layout, est),
+                .lt => {
+                    low = est + 1;
+                    if (high - low > 32) {
+                        const near = @min(low + 64, high - 1);
+                        const near_pos = names_start + near * 20;
+                        switch (orderOid(index[near_pos..][0..20], &oid)) {
+                            .eq => return try entryOffsetFromSlice(index, entry.layout, near),
+                            .gt => high = near,
+                            .lt => low = near + 1,
+                        }
+                    }
+                },
+                .gt => {
+                    high = est;
+                    if (high - low > 32) {
+                        const near = if (high - low > 64) high - 64 else low;
+                        const near_pos = names_start + near * 20;
+                        switch (orderOid(index[near_pos..][0..20], &oid)) {
+                            .eq => return try entryOffsetFromSlice(index, entry.layout, near),
+                            .lt => low = near + 1,
+                            .gt => high = near,
+                        }
+                    }
+                },
+            }
+        }
         while (low < high) {
             const mid = low + (high - low) / 2;
             const position = names_start + mid * 20;
-            switch (std.mem.order(u8, index[position..][0..20], &oid)) {
+            switch (orderOid(index[position..][0..20], &oid)) {
                 .lt => low = mid + 1,
                 .gt => high = mid,
                 .eq => return try entryOffsetFromSlice(index, entry.layout, mid),
@@ -406,7 +472,7 @@ fn lookupOffsetInEntry(
     }
     if (high - low > 16) {
         const span: u64 = high - low;
-        const key: u64 = std.mem.readInt(u32, oid[1..5], .big);
+        const key: u64 = readIntFast(u32, oid[1..5], .big);
         const prod = try std.math.mul(u64, span, key);
         const rel_est = std.math.cast(usize, prod >> 32) orelse 0;
         const est = @min(low + rel_est, high - 1);
@@ -414,7 +480,7 @@ fn lookupOffsetInEntry(
         var cand: objects.Oid = undefined;
         try readIdxCached(cache, allocator, io, pack_index, entry, est_pos, &cand);
         const page_off: u64 = est_pos & ~@as(u64, idx_page_size - 1);
-        switch (std.mem.order(u8, &cand, &oid)) {
+        switch (orderOid(&cand, &oid)) {
             .eq => return try entryOffsetInEntry(cache, allocator, io, pack_index, entry, est),
             .lt => {
                 low = est + 1;
@@ -428,7 +494,7 @@ fn lookupOffsetInEntry(
                             const last_pos = try std.math.add(u64, entry.layout.names_start, try std.math.mul(u64, last_in_page, 20));
                             var page_cand: objects.Oid = undefined;
                             try readIdxCached(cache, allocator, io, pack_index, entry, last_pos, &page_cand);
-                            switch (std.mem.order(u8, &page_cand, &oid)) {
+                            switch (orderOid(&page_cand, &oid)) {
                                 .eq => return try entryOffsetInEntry(cache, allocator, io, pack_index, entry, last_in_page),
                                 .gt => {
                                     high = last_in_page;
@@ -443,7 +509,7 @@ fn lookupOffsetInEntry(
                         const near_pos = try std.math.add(u64, entry.layout.names_start, try std.math.mul(u64, near_hi, 20));
                         var near_cand: objects.Oid = undefined;
                         try readIdxCached(cache, allocator, io, pack_index, entry, near_pos, &near_cand);
-                        switch (std.mem.order(u8, &near_cand, &oid)) {
+                        switch (orderOid(&near_cand, &oid)) {
                             .eq => return try entryOffsetInEntry(cache, allocator, io, pack_index, entry, near_hi),
                             .gt => high = near_hi,
                             .lt => low = near_hi + 1,
@@ -464,7 +530,7 @@ fn lookupOffsetInEntry(
                         const first_pos = try std.math.add(u64, entry.layout.names_start, try std.math.mul(u64, first_in_page, 20));
                         var page_cand: objects.Oid = undefined;
                         try readIdxCached(cache, allocator, io, pack_index, entry, first_pos, &page_cand);
-                        switch (std.mem.order(u8, &page_cand, &oid)) {
+                        switch (orderOid(&page_cand, &oid)) {
                             .eq => return try entryOffsetInEntry(cache, allocator, io, pack_index, entry, first_in_page),
                             .lt => {
                                 low = first_in_page + 1;
@@ -478,7 +544,7 @@ fn lookupOffsetInEntry(
                         const near_pos = try std.math.add(u64, entry.layout.names_start, try std.math.mul(u64, near_lo, 20));
                         var near_cand: objects.Oid = undefined;
                         try readIdxCached(cache, allocator, io, pack_index, entry, near_pos, &near_cand);
-                        switch (std.mem.order(u8, &near_cand, &oid)) {
+                        switch (orderOid(&near_cand, &oid)) {
                             .eq => return try entryOffsetInEntry(cache, allocator, io, pack_index, entry, near_lo),
                             .lt => low = near_lo + 1,
                             .gt => high = near_lo,
@@ -493,7 +559,7 @@ fn lookupOffsetInEntry(
         const pos = try std.math.add(u64, entry.layout.names_start, try std.math.mul(u64, mid, 20));
         var cand: objects.Oid = undefined;
         try readIdxCached(cache, allocator, io, pack_index, entry, pos, &cand);
-        switch (std.mem.order(u8, &cand, &oid)) {
+        switch (orderOid(&cand, &oid)) {
             .lt => low = mid + 1,
             .gt => high = mid,
             .eq => return try entryOffsetInEntry(cache, allocator, io, pack_index, entry, mid),
@@ -522,7 +588,7 @@ fn findPrefixInEntry(
         while (low < high) {
             const mid = low + (high - low) / 2;
             const position = names_start + mid * 20;
-            if (std.mem.order(u8, index[position..][0..20], &min_oid) == .lt) {
+            if (orderOid(index[position..][0..20], &min_oid) == .lt) {
                 low = mid + 1;
             } else {
                 high = mid;
@@ -546,7 +612,7 @@ fn findPrefixInEntry(
         const pos = try std.math.add(u64, entry.layout.names_start, try std.math.mul(u64, mid, 20));
         var cand: objects.Oid = undefined;
         try readIdxCached(cache, allocator, io, pack_index, entry, pos, &cand);
-        if (std.mem.order(u8, &cand, &min_oid) == .lt) {
+        if (orderOid(&cand, &min_oid) == .lt) {
             low = mid + 1;
         } else {
             high = mid;
@@ -607,9 +673,8 @@ pub const Cache = struct {
         pack_name: []u8 = &.{},
         file: ?std.Io.File = null,
         pack_len: u64 = 0,
-        window: ?[]u8 = null,
-        window_start: u64 = 0,
-        window_len: usize = 0,
+        last_read_off: u64 = 0,
+        has_last_read: bool = false,
 
         fn indexSlice(self: *const Entry) ?[]const u8 {
             if (self.index) |buf| return buf;
@@ -626,6 +691,9 @@ pub const Cache = struct {
     cached_bytes: usize,
     idx_pages: ?[]u8,
     idx_page_tags: [idx_page_slots]IdxPageTag,
+    pack_wins: [pack_win_slots]PackWindow,
+    pack_win_clock: u64,
+    last_win_slot: usize,
     compressed_scratch: ?[]u8,
     packed_refs: ?[]u8,
     packed_refs_loaded: bool,
@@ -639,6 +707,9 @@ pub const Cache = struct {
         .cached_bytes = 0,
         .idx_pages = null,
         .idx_page_tags = @splat(.{}),
+        .pack_wins = @splat(.{}),
+        .pack_win_clock = 0,
+        .last_win_slot = 0,
         .compressed_scratch = null,
         .packed_refs = null,
         .packed_refs_loaded = false,
@@ -890,7 +961,7 @@ pub const Cache = struct {
             var read_buf: [16384]u8 = undefined;
             var reader = file.reader(io, &read_buf);
             try reader.seekTo(0);
-            var sha = std.crypto.hash.Sha1.init(.{});
+            var sha = sha1.Sha1.init();
             var remaining: u64 = entry.pack_len - 20;
             while (remaining > 0) {
                 var chunk: [16384]u8 = undefined;
@@ -938,12 +1009,17 @@ pub const Cache = struct {
             self.idx_pages = null;
         }
         self.idx_page_tags = @splat(.{});
+        for (&self.pack_wins) |*win| {
+            if (win.buf) |buf| allocator.free(buf);
+            win.* = .{};
+        }
+        self.pack_win_clock = 0;
+        self.last_win_slot = 0;
         if (self.compressed_scratch) |scratch| {
             allocator.free(scratch);
             self.compressed_scratch = null;
         }
         for (self.entries.items) |*entry| {
-            if (entry.window) |win| allocator.free(win);
             if (entry.file) |f| f.close(io);
             if (entry.pack_name.len > 0) allocator.free(entry.pack_name);
             if (entry.idx_mmap) |*mm| mm.destroy(io);
@@ -1006,7 +1082,7 @@ fn collectOidsFromEntry(
             const off_got = try idx_file.readPositionalAll(io, off_buf[0 .. batch * 4], off_pos);
             if (off_got != batch * 4) return error.InvalidIndex;
             for (0..batch) |j| {
-                const raw = std.mem.readInt(u32, off_buf[j * 4 ..][0..4], .big);
+                const raw = readIntFast(u32, off_buf[j * 4 ..][0..4], .big);
                 const offset: u64 = if ((raw & 0x80000000) == 0)
                     raw
                 else blk: {
@@ -1015,7 +1091,7 @@ fn collectOidsFromEntry(
                     if (large_pos > entry.idx_len - 40 or entry.idx_len - 40 - large_pos < 8) return error.InvalidIndex;
                     var raw8: [8]u8 = undefined;
                     if (try idx_file.readPositionalAll(io, &raw8, large_pos) != 8) return error.InvalidIndex;
-                    break :blk std.mem.readInt(u64, &raw8, .big);
+                    break :blk readIntFast(u64, &raw8, .big);
                 };
                 items[i + j] = .{
                     .offset = offset,
@@ -1222,6 +1298,108 @@ fn packWindowBytes(pack_len: u64) usize {
         small_pack_window_bytes;
 }
 
+fn absDiffU64(a: u64, b: u64) u64 {
+    return if (a >= b) a - b else b - a;
+}
+
+fn selectPackWindow(
+    cache: *Cache,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    file: std.Io.File,
+    pack_index: usize,
+    entry: *Cache.Entry,
+    pack_end: u64,
+    object_offset: u64,
+) !*PackWindow {
+    cache.pack_win_clock +%= 1;
+    const now = cache.pack_win_clock;
+
+    // Fast path: check most recently used slot first.
+    if (cache.last_win_slot < pack_win_slots) {
+        const last = &cache.pack_wins[cache.last_win_slot];
+        if (last.valid and last.pack_index == pack_index) {
+            const last_end = last.start + last.len;
+            if (object_offset >= last.start and object_offset < last_end and
+                (last_end >= pack_end or last_end - object_offset >= 512))
+            {
+                last.last_used = now;
+                return last;
+            }
+        }
+    }
+
+    var tail_idx: ?usize = null;
+    var nearby_existing = false;
+    var victim_idx: usize = 0;
+    var victim_used: u64 = std.math.maxInt(u64);
+    var found_empty = false;
+
+    for (&cache.pack_wins, 0..) |*slot, i| {
+        if (!slot.valid) {
+            if (!found_empty) {
+                victim_idx = i;
+                found_empty = true;
+            }
+            continue;
+        }
+        if (slot.pack_index == pack_index) {
+            const s_end = slot.start + slot.len;
+            if (object_offset >= slot.start and object_offset < s_end) {
+                if (s_end >= pack_end or s_end - object_offset >= 512) {
+                    slot.last_used = now;
+                    cache.last_win_slot = i;
+                    return slot;
+                }
+                tail_idx = i;
+                nearby_existing = true;
+            } else if (object_offset + pack_win_nearby_bytes >= slot.start and
+                object_offset <= s_end + pack_win_nearby_bytes)
+            {
+                nearby_existing = true;
+            }
+        }
+        if (!found_empty and slot.last_used < victim_used) {
+            victim_used = slot.last_used;
+            victim_idx = i;
+        }
+    }
+
+    const is_nearby = nearby_existing or
+        (entry.has_last_read and absDiffU64(object_offset, entry.last_read_off) <= pack_win_nearby_bytes);
+    const read_len: usize = if (entry.pack_len <= large_pack_threshold_bytes or is_nearby)
+        small_pack_window_bytes
+    else
+        large_pack_window_bytes;
+
+    const slot_idx = tail_idx orelse victim_idx;
+    const slot = &cache.pack_wins[slot_idx];
+    const buf = if (slot.buf) |existing| blk: {
+        if (existing.len >= read_len) break :blk existing;
+        const grown = try allocator.alloc(u8, read_len);
+        allocator.free(existing);
+        slot.buf = grown;
+        break :blk grown;
+    } else blk: {
+        const alloc_buf = try allocator.alloc(u8, read_len);
+        slot.buf = alloc_buf;
+        break :blk alloc_buf;
+    };
+
+    const lead_bytes: u64 = if (read_len >= small_pack_window_bytes) 4096 else 1024;
+    const start: u64 = if (object_offset > lead_bytes) object_offset - lead_bytes else 0;
+    const n = try file.readPositionalAll(io, buf[0..read_len], start);
+    slot.valid = true;
+    slot.pack_index = pack_index;
+    slot.start = start;
+    slot.len = n;
+    slot.last_used = now;
+    entry.last_read_off = object_offset;
+    entry.has_last_read = true;
+    cache.last_win_slot = slot_idx;
+    return slot;
+}
+
 fn readPackEntryWindowed(
     cache: *Cache,
     allocator: std.mem.Allocator,
@@ -1232,26 +1410,11 @@ fn readPackEntryWindowed(
     object_offset: u64,
 ) !DecodedEntry {
     const file = entry.file orelse return error.InvalidPack;
-    const win = entry.window orelse blk: {
-        const buf = try allocator.alloc(u8, packWindowBytes(entry.pack_len));
-        entry.window = buf;
-        break :blk buf;
-    };
-    var win_end: u64 = entry.window_start + entry.window_len;
-    const needs_refill = entry.window_len == 0 or
-        object_offset < entry.window_start or
-        object_offset >= win_end or
-        (win_end < pack_end and win_end - object_offset < 512);
-    if (needs_refill) {
-        const lead_bytes: u64 = if (entry.pack_len > large_pack_threshold_bytes) 1024 else 4096;
-        const start: u64 = if (object_offset > lead_bytes) object_offset - lead_bytes else 0;
-        const n = try file.readPositionalAll(io, win, start);
-        entry.window_start = start;
-        entry.window_len = n;
-        win_end = start + n;
-    }
-    if (object_offset >= entry.window_start and object_offset < win_end) {
-        const rel = std.math.cast(usize, object_offset - entry.window_start) orelse return error.Overflow;
+    const slot = try selectPackWindow(cache, allocator, io, file, pack_index, entry, pack_end, object_offset);
+    const win = slot.buf orelse return error.InvalidPack;
+    const win_end: u64 = slot.start + slot.len;
+    if (object_offset >= slot.start and object_offset < win_end) {
+        const rel = std.math.cast(usize, object_offset - slot.start) orelse return error.Overflow;
         const clamped_end = @min(win_end, pack_end);
         const avail = std.math.cast(usize, clamped_end - object_offset) orelse return error.Overflow;
         const truncated_is_window_end = clamped_end < pack_end;
