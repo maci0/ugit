@@ -10,6 +10,12 @@ const pack = @import("pack.zig");
 pub const max_entries: usize = 2_000_000;
 pub const max_index_bytes: usize = 256 * 1024 * 1024;
 
+inline fn readIntFast(comptime T: type, bytes: *const [@sizeOf(T)]u8, comptime endian: std.builtin.Endian) T {
+    const vec: @Vector(@sizeOf(T), u8) = bytes.*;
+    const v: T = @bitCast(vec);
+    return if (@import("builtin").cpu.arch.endian() == endian) v else @byteSwap(v);
+}
+
 pub const Entry = struct {
     path: []const u8,
     oid: objects.Oid,
@@ -35,12 +41,18 @@ pub const IndexData = struct {
 pub const BorrowedIndex = struct {
     entries: []Entry,
     backing: []u8,
+    mmap: ?std.Io.File.MemoryMap = null,
+    io: ?std.Io = null,
     mtime_ns: i96,
     root_tree_oid: ?objects.Oid = null,
 
     pub fn deinit(self: BorrowedIndex, allocator: std.mem.Allocator) void {
-        allocator.free(self.entries);
-        allocator.free(self.backing);
+        if (self.entries.len > 0) allocator.free(self.entries);
+        if (self.mmap) |mm_val| {
+            var mm = mm_val;
+            if (self.io) |io| mm.destroy(io);
+        }
+        if (self.backing.len > 0) allocator.free(self.backing);
     }
 };
 
@@ -60,19 +72,22 @@ pub fn free(repo: Repo, entries: []Entry) void {
     repo.allocator.free(entries);
 }
 
-fn validSegment(seg: []const u8) bool {
-    if (seg.len == 0) return false;
-    if (seg[0] == '.') {
-        if (seg.len == 1) return false;
-        if (seg.len == 2 and seg[1] == '.') return false;
-        if (seg.len == 4 and
-            (seg[1] | 0x20) == 'g' and
-            (seg[2] | 0x20) == 'i' and
-            (seg[3] | 0x20) == 't')
-        {
-            return false;
-        }
+fn validDotSegment(seg: []const u8) bool {
+    if (seg.len == 1) return false;
+    if (seg.len == 2 and seg[1] == '.') return false;
+    if (seg.len == 4 and
+        (seg[1] | 0x20) == 'g' and
+        (seg[2] | 0x20) == 'i' and
+        (seg[3] | 0x20) == 't')
+    {
+        return false;
     }
+    return true;
+}
+
+inline fn validSegment(seg: []const u8) bool {
+    if (seg.len == 0) return false;
+    if (seg[0] == '.') return validDotSegment(seg);
     return true;
 }
 
@@ -318,17 +333,39 @@ pub fn indexBorrowed(repo: Repo) !BorrowedIndex {
     const stat = try file.stat(repo.io);
     if (stat.size > max_index_bytes) return error.InvalidIndex;
     const file_len = std.math.cast(usize, stat.size) orelse return error.InvalidIndex;
-    const backing = try repo.allocator.alloc(u8, file_len);
-    errdefer repo.allocator.free(backing);
-    if (file_len > 0) {
-        const got = try file.readPositionalAll(repo.io, backing, 0);
-        if (got != file_len) return error.InvalidIndex;
+
+    var mm_opt: ?std.Io.File.MemoryMap = null;
+    if (@sizeOf(usize) >= 8 and file_len >= 65536) {
+        if (file.createMemoryMap(repo.io, .{
+            .len = file_len,
+            .protection = .{ .read = true, .write = false },
+            .populate = false,
+        })) |mm| {
+            if (@import("builtin").os.tag == .linux) {
+                _ = std.os.linux.madvise(mm.memory.ptr, mm.memory.len, std.os.linux.MADV.SEQUENTIAL);
+            }
+            mm_opt = mm;
+        } else |_| {}
     }
+    errdefer if (mm_opt) |*mm| mm.destroy(repo.io);
+
+    const alloc_backing: []u8 = if (mm_opt == null) blk: {
+        const buf = try repo.allocator.alloc(u8, file_len);
+        errdefer repo.allocator.free(buf);
+        if (file_len > 0) {
+            const got = try file.readPositionalAll(repo.io, buf, 0);
+            if (got != file_len) return error.InvalidIndex;
+        }
+        break :blk buf;
+    } else &.{};
+    errdefer if (alloc_backing.len > 0) repo.allocator.free(alloc_backing);
+
+    const backing: []const u8 = if (mm_opt) |mm| mm.memory else alloc_backing;
 
     if (backing.len < 32 or !std.mem.eql(u8, backing[0..4], "DIRC")) return error.InvalidIndex;
-    const version = std.mem.readInt(u32, backing[4..8], .big);
+    const version = readIntFast(u32, backing[4..8], .big);
     if (version != 2 and version != 3) return error.UnsupportedIndexVersion;
-    const count = std.mem.readInt(u32, backing[8..12], .big);
+    const count = readIntFast(u32, backing[8..12], .big);
     if (count > max_entries) return error.TooManyFiles;
 
     var entries = try std.ArrayList(Entry).initCapacity(repo.allocator, count);
@@ -340,7 +377,7 @@ pub fn indexBorrowed(repo: Repo) !BorrowedIndex {
     for (0..count) |_| {
         if (offset > body_end or body_end - offset < 63) return error.InvalidIndex;
         const header = backing[offset..][0..62];
-        const flags = std.mem.readInt(u16, header[60..62], .big);
+        const flags = readIntFast(u16, header[60..62], .big);
         const stage: u2 = @truncate((flags >> 12) & 3);
         if (stage != 0) has_conflict_stage = true;
         const extra: usize = if ((flags & 0x4000) != 0) 2 else 0;
@@ -358,16 +395,16 @@ pub fn indexBorrowed(repo: Repo) !BorrowedIndex {
         const name = backing[name_start..][0..length];
         if (!validPath(name)) return error.UnsafeTreePath;
 
-        const ctime_sec = std.mem.readInt(u32, header[0..4], .big);
-        const ctime_nsec = std.mem.readInt(u32, header[4..8], .big);
-        const mtime_sec = std.mem.readInt(u32, header[8..12], .big);
-        const mtime_nsec = std.mem.readInt(u32, header[12..16], .big);
-        const dev = std.mem.readInt(u32, header[16..20], .big);
-        const ino = std.mem.readInt(u32, header[20..24], .big);
-        const mode = std.mem.readInt(u32, header[24..28], .big);
-        const uid = std.mem.readInt(u32, header[28..32], .big);
-        const gid = std.mem.readInt(u32, header[32..36], .big);
-        const file_size = std.mem.readInt(u32, header[36..40], .big);
+        const ctime_sec = readIntFast(u32, header[0..4], .big);
+        const ctime_nsec = readIntFast(u32, header[4..8], .big);
+        const mtime_sec = readIntFast(u32, header[8..12], .big);
+        const mtime_nsec = readIntFast(u32, header[12..16], .big);
+        const dev = readIntFast(u32, header[16..20], .big);
+        const ino = readIntFast(u32, header[20..24], .big);
+        const mode = readIntFast(u32, header[24..28], .big);
+        const uid = readIntFast(u32, header[28..32], .big);
+        const gid = readIntFast(u32, header[32..36], .big);
+        const file_size = readIntFast(u32, header[36..40], .big);
         const has_stat = (mtime_sec != 0 or file_size != 0 or ino != 0);
 
         entries.appendAssumeCapacity(.{
@@ -396,7 +433,7 @@ pub fn indexBorrowed(repo: Repo) !BorrowedIndex {
         var ext_count: usize = 0;
         while (ext_count < max_index_extensions and body_end - offset >= 8) : (ext_count += 1) {
             const ext_sig = backing[offset..][0..4];
-            const ext_len = std.math.cast(usize, std.mem.readInt(u32, backing[offset + 4 ..][0..4], .big)) orelse break;
+            const ext_len = std.math.cast(usize, readIntFast(u32, backing[offset + 4 ..][0..4], .big)) orelse break;
             const data_start = offset + 8;
             if (ext_len > body_end - data_start) break;
             if (std.mem.eql(u8, ext_sig, "TREE")) {
@@ -408,7 +445,9 @@ pub fn indexBorrowed(repo: Repo) !BorrowedIndex {
     }
     return .{
         .entries = try entries.toOwnedSlice(repo.allocator),
-        .backing = backing,
+        .backing = alloc_backing,
+        .mmap = mm_opt,
+        .io = if (mm_opt != null) repo.io else null,
         .mtime_ns = stat.mtime.nanoseconds,
         .root_tree_oid = root_tree_oid,
     };
@@ -428,8 +467,52 @@ fn parseRootCacheTree(ext_data: []const u8, expected_entries: usize) ?objects.Oi
     return ext_data[nl + 1 ..][0..20].*;
 }
 
-fn writeIndexPath(out: *std.Io.Writer, path: []const u8, quote_path: bool) !void {
-    if (!pathNeedsQuote(path, quote_path, false)) return out.writeAll(path);
+fn validateAndCheckQuote(path: []const u8, quote_path: bool) !bool {
+    if (path.len == 0 or path.len > 4096 or path[0] == '/') return error.UnsafeTreePath;
+    const v_zero: @Vector(16, u8) = @splat(0);
+    const v_bslash: @Vector(16, u8) = @splat('\\');
+    const v_slash: @Vector(16, u8) = @splat('/');
+    const v_32: @Vector(16, u8) = @splat(32);
+    const v_127: @Vector(16, u8) = @splat(127);
+    const v_quote: @Vector(16, u8) = @splat('"');
+    var seg_start: usize = 0;
+    var needs_quote = false;
+    var i: usize = 0;
+    while (i + 16 <= path.len) {
+        const chunk: @Vector(16, u8) = path[i..][0..16].*;
+        const bad: u16 = @bitCast((chunk == v_zero) | (chunk == v_bslash));
+        if (bad != 0) return error.UnsafeTreePath;
+        var slashes: u16 = @bitCast(chunk == v_slash);
+        while (slashes != 0) {
+            const bit = @ctz(slashes);
+            const slash_pos = i + @as(usize, bit);
+            if (!validSegment(path[seg_start..slash_pos])) return error.UnsafeTreePath;
+            seg_start = slash_pos + 1;
+            slashes &= slashes - 1;
+        }
+        if (!needs_quote) {
+            const hi_mask = if (quote_path) (chunk >= v_127) else (chunk == v_127);
+            const q = (chunk < v_32) | hi_mask | (chunk == v_quote);
+            if (@reduce(.Or, q)) needs_quote = true;
+        }
+        i += 16;
+    }
+    const lut = if (quote_path) &quote_lut_ascii else &quote_lut_utf8;
+    var qmask: u8 = 0;
+    while (i < path.len) : (i += 1) {
+        const b = path[i];
+        if (b == 0 or b == '\\') return error.UnsafeTreePath;
+        if (b == '/') {
+            if (!validSegment(path[seg_start..i])) return error.UnsafeTreePath;
+            seg_start = i + 1;
+        }
+        qmask |= lut[b];
+    }
+    if (!validSegment(path[seg_start..])) return error.UnsafeTreePath;
+    return needs_quote or (qmask != 0);
+}
+
+fn writeQuotedBody(out: *std.Io.Writer, path: []const u8, quote_path: bool) !void {
     try out.writeByte('"');
     for (path) |byte| switch (byte) {
         '\\' => try out.writeAll("\\\\"),
@@ -449,7 +532,99 @@ fn writeIndexPath(out: *std.Io.Writer, path: []const u8, quote_path: bool) !void
     try out.writeByte('"');
 }
 
-/// Streams tracked paths directly from `.git/index` without allocating an `[]Entry` slice.
+const IndexStream = struct {
+    file: std.Io.File,
+    io: std.Io,
+    buf: []u8,
+    start: usize,
+    end: usize,
+    file_pos: usize,
+    body_end: usize,
+
+    inline fn ensure(self: *IndexStream, min_bytes: usize) !usize {
+        const avail = self.end - self.start;
+        if (avail >= min_bytes) return avail;
+        return self.refill(min_bytes);
+    }
+
+    fn refill(self: *IndexStream, min_bytes: usize) !usize {
+        const rem = self.end - self.start;
+        if (rem > 0 and self.start > 0) {
+            @memmove(self.buf[0..rem], self.buf[self.start..self.end]);
+        }
+        self.start = 0;
+        self.end = rem;
+        var zero_reads: usize = 0;
+        while (self.end < min_bytes and self.file_pos < self.body_end) {
+            const max_read = @min(self.buf.len - self.end, self.body_end - self.file_pos);
+            if (max_read == 0) break;
+            const n = self.file.readStreaming(self.io, &.{self.buf[self.end .. self.end + max_read]}) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => return err,
+            };
+            if (n == 0) {
+                zero_reads += 1;
+                if (zero_reads >= 16) return error.InvalidIndex;
+                continue;
+            }
+            zero_reads = 0;
+            self.end += n;
+            self.file_pos += n;
+        }
+        return self.end - self.start;
+    }
+};
+
+pub const FastOut = struct {
+    writer: *std.Io.Writer,
+    buf: [65536]u8 = undefined,
+    len: usize = 0,
+
+    pub inline fn ensureSpace(self: *FastOut, needed: usize) !bool {
+        if (needed <= self.buf.len - self.len) return true;
+        return self.ensureSpaceSlow(needed);
+    }
+
+    fn ensureSpaceSlow(self: *FastOut, needed: usize) !bool {
+        try self.flush();
+        return needed <= self.buf.len;
+    }
+
+    pub inline fn writeAll(self: *FastOut, data: []const u8) !void {
+        if (data.len <= self.buf.len - self.len) {
+            objects.copyBytes(self.buf[self.len..][0..data.len], data);
+            self.len += data.len;
+            return;
+        }
+        return self.writeAllSlow(data);
+    }
+
+    fn writeAllSlow(self: *FastOut, data: []const u8) !void {
+        try self.flush();
+        if (data.len <= self.buf.len) {
+            objects.copyBytes(self.buf[0..data.len], data);
+            self.len = data.len;
+            return;
+        }
+        try self.writer.writeAll(data);
+    }
+
+    pub fn writeByte(self: *FastOut, byte: u8) !void {
+        if (self.len == self.buf.len) try self.flush();
+        self.buf[self.len] = byte;
+        self.len += 1;
+    }
+
+    pub fn flush(self: *FastOut) !void {
+        if (self.len > 0) {
+            try self.writer.writeAll(self.buf[0..self.len]);
+            self.len = 0;
+        }
+    }
+};
+
+/// Streams tracked paths directly from `.git/index` through a bounded 128 KiB buffer
+/// without allocating an `[]Entry` slice or loading the full index into memory.
 pub fn streamLsFiles(
     repo: Repo,
     pathspecs: *const diff.Pathspecs,
@@ -465,53 +640,83 @@ pub fn streamLsFiles(
     const stat = try file.stat(repo.io);
     if (stat.size > max_index_bytes) return error.InvalidIndex;
     const file_len = std.math.cast(usize, stat.size) orelse return error.InvalidIndex;
-    const bytes = try repo.allocator.alloc(u8, file_len);
-    defer repo.allocator.free(bytes);
-    if (file_len > 0) {
-        const got = try file.readPositionalAll(repo.io, bytes, 0);
-        if (got != file_len) return error.InvalidIndex;
-    }
+    if (file_len < 32) return error.InvalidIndex;
+    const body_end = file_len - 20;
 
-    if (bytes.len < 32 or !std.mem.eql(u8, bytes[0..4], "DIRC")) return error.InvalidIndex;
-    const version = std.mem.readInt(u32, bytes[4..8], .big);
+    const stream_buf_cap: usize = @min(body_end, 128 * 1024);
+    const buf = try repo.allocator.alloc(u8, stream_buf_cap);
+    defer repo.allocator.free(buf);
+
+    var stream: IndexStream = .{
+        .file = file,
+        .io = repo.io,
+        .buf = buf,
+        .start = 0,
+        .end = 0,
+        .file_pos = 0,
+        .body_end = body_end,
+    };
+
+    if (try stream.ensure(12) < 12) return error.InvalidIndex;
+    if (!std.mem.eql(u8, stream.buf[stream.start..][0..4], "DIRC")) return error.InvalidIndex;
+    const version = readIntFast(u32, stream.buf[stream.start + 4 ..][0..4], .big);
     if (version != 2 and version != 3) return error.UnsupportedIndexVersion;
-    const count = std.mem.readInt(u32, bytes[8..12], .big);
+    const count = readIntFast(u32, stream.buf[stream.start + 8 ..][0..4], .big);
     if (count > max_entries) return error.TooManyFiles;
+    stream.start += 12;
 
-    const body_end = bytes.len - 20;
-    var offset: usize = 12;
+    var out: FastOut = .{ .writer = writer };
     for (0..count) |_| {
-        if (offset > body_end or body_end - offset < 63) return error.InvalidIndex;
-        const header = bytes[offset..][0..62];
-        const flags = std.mem.readInt(u16, header[60..62], .big);
+        if (try stream.ensure(63) < 63) return error.InvalidIndex;
+        const flags = readIntFast(u16, stream.buf[stream.start + 60 ..][0..2], .big);
         const extra: usize = if ((flags & 0x4000) != 0) 2 else 0;
-        const name_start = offset + 62 + extra;
-        if (name_start >= body_end) return error.InvalidIndex;
-
         const flag_len: usize = flags & 0x0fff;
-        const remaining = body_end - name_start;
-        const length = if (flag_len < 0x0fff) blk: {
-            if (flag_len >= remaining or bytes[name_start + flag_len] != 0) return error.InvalidIndex;
-            break :blk flag_len;
-        } else std.mem.findScalar(u8, bytes[name_start..body_end], 0) orelse return error.InvalidIndex;
 
-        if (length > 4096) return error.UnsafeTreePath;
-        const name = bytes[name_start..][0..length];
-        if (!validPath(name)) return error.UnsafeTreePath;
-
-        const entry_size = 62 + extra + length + 1;
-        offset += (entry_size + 7) & ~@as(usize, 7);
-
-        if (pathspecs.len > 0 and !try pathspecs.matches(name)) continue;
-        if (nul_terminated) {
-            try writer.writeAll(name);
-            try writer.writeByte(0);
+        var name_start: usize = 0;
+        var length: usize = 0;
+        if (flag_len < 0x0fff) {
+            const entry_size = 62 + extra + flag_len + 1;
+            const padded_size = (entry_size + 7) & ~@as(usize, 7);
+            if (try stream.ensure(padded_size) < padded_size) return error.InvalidIndex;
+            name_start = stream.start + 62 + extra;
+            if (stream.buf[name_start + flag_len] != 0) return error.InvalidIndex;
+            length = flag_len;
+            stream.start += padded_size;
         } else {
-            try writeIndexPath(writer, name, quote_path);
-            try writer.writeByte('\n');
+            const max_needed = 62 + extra + 4097 + 8;
+            const avail = try stream.ensure(max_needed);
+            if (avail < 62 + extra + 1) return error.InvalidIndex;
+            name_start = stream.start + 62 + extra;
+            const search_end = stream.start + avail;
+            const nul_rel = std.mem.findScalar(u8, stream.buf[name_start..search_end], 0) orelse return error.InvalidIndex;
+            if (nul_rel > 4096) return error.UnsafeTreePath;
+            const entry_size = 62 + extra + nul_rel + 1;
+            const padded_size = (entry_size + 7) & ~@as(usize, 7);
+            if (avail < padded_size) return error.InvalidIndex;
+            length = nul_rel;
+            stream.start += padded_size;
+        }
+
+        const name = stream.buf[name_start..][0..length];
+        if (nul_terminated) {
+            if (!validPath(name)) return error.UnsafeTreePath;
+            if (pathspecs.len > 0 and !try pathspecs.matches(name)) continue;
+            // Trailing byte in stream.buf is already verified to be 0.
+            try out.writeAll(stream.buf[name_start .. name_start + length + 1]);
+        } else {
+            const needs_quote = try validateAndCheckQuote(name, quote_path);
+            if (pathspecs.len > 0 and !try pathspecs.matches(name)) continue;
+            if (!needs_quote) {
+                stream.buf[name_start + length] = '\n';
+                try out.writeAll(stream.buf[name_start .. name_start + length + 1]);
+            } else {
+                try out.flush();
+                try writeQuotedBody(writer, name, quote_path);
+                try writer.writeByte('\n');
+            }
         }
     }
-    if (offset > body_end) return error.InvalidIndex;
+    try out.flush();
 }
 
 /// Bounded-stack streaming tree iterator yielding leaf entries in canonical Git tree order
@@ -650,31 +855,26 @@ const quote_lut_utf8: [256]u8 = blk: {
     break :blk t;
 };
 
-fn pathNeedsQuote(path: []const u8, quote_path: bool, quote_space: bool) bool {
-    if (!quote_space) {
-        const v_32: @Vector(16, u8) = @splat(32);
-        const v_127: @Vector(16, u8) = @splat(127);
-        const v_bslash: @Vector(16, u8) = @splat('\\');
-        const v_quote: @Vector(16, u8) = @splat('"');
-        var i: usize = 0;
-        while (i + 16 <= path.len) : (i += 16) {
-            const v: @Vector(16, u8) = path[i..][0..16].*;
-            const hi_mask = if (quote_path) (v >= v_127) else (v == v_127);
-            const bad = (v < v_32) | hi_mask | (v == v_bslash) | (v == v_quote);
-            if (@reduce(.Or, bad)) return true;
-        }
-        const lut = if (quote_path) &quote_lut_ascii else &quote_lut_utf8;
-        var mask: u8 = 0;
-        while (i < path.len) : (i += 1) {
-            mask |= lut[path[i]];
-        }
-        return mask != 0;
+pub fn pathNeedsQuote(path: []const u8, quote_path: bool, quote_space: bool) bool {
+    const v_32: @Vector(16, u8) = @splat(32);
+    const v_127: @Vector(16, u8) = @splat(127);
+    const v_bslash: @Vector(16, u8) = @splat('\\');
+    const v_quote: @Vector(16, u8) = @splat('"');
+    var i: usize = 0;
+    while (i + 16 <= path.len) : (i += 16) {
+        const v: @Vector(16, u8) = path[i..][0..16].*;
+        const lo_mask = if (quote_space) (v <= v_32) else (v < v_32);
+        const hi_mask = if (quote_path) (v >= v_127) else (v == v_127);
+        const bad = lo_mask | hi_mask | (v == v_bslash) | (v == v_quote);
+        if (@reduce(.Or, bad)) return true;
     }
     const lut = if (quote_path) &quote_lut_ascii else &quote_lut_utf8;
-    for (path) |byte| {
-        if (lut[byte] != 0 or byte == 32) return true;
+    var mask: u8 = 0;
+    while (i < path.len) : (i += 1) {
+        const b = path[i];
+        mask |= lut[b] | @as(u8, @intFromBool(quote_space and b == 32));
     }
-    return false;
+    return mask != 0;
 }
 
 fn writeQuotedPath(out: *std.Io.Writer, path: []const u8, quote_path: bool, quote_space: bool) !void {
@@ -802,8 +1002,9 @@ fn streamLsTreeSubtree(
 
     var path_buf: [4097]u8 = @splat(0);
     if (prefix.len > 4096) return error.UnsafeTreePath;
-    if (prefix.len > 0) @memcpy(path_buf[0..prefix.len], prefix);
+    if (prefix.len > 0) objects.copyBytes(path_buf[0..prefix.len], prefix);
     const term: u8 = if (nul_terminated) 0 else '\n';
+    var out: FastOut = .{ .writer = writer };
 
     while (depth > 0) {
         const top = &frames[depth - 1];
@@ -829,7 +1030,7 @@ fn streamLsTreeSubtree(
         const full_len = try std.math.add(usize, top.prefix_len, name_part);
         if (full_len > 4096) return error.UnsafeTreePath;
         if (extra_slash == 1) path_buf[top.prefix_len] = '/';
-        @memcpy(path_buf[top.prefix_len + extra_slash ..][0..name.len], name);
+        objects.copyBytes(path_buf[top.prefix_len + extra_slash ..][0..name.len], name);
         const full_path = path_buf[0..full_len];
         const entry_needs_quote = if (nul_terminated)
             false
@@ -855,11 +1056,13 @@ fn streamLsTreeSubtree(
 
         if (name_only and !entry_needs_quote) {
             path_buf[full_len] = term;
-            try writer.writeAll(path_buf[0 .. full_len + 1]);
+            try out.writeAll(path_buf[0 .. full_len + 1]);
         } else {
+            try out.flush();
             try writeLsTreeEntry(writer, mode, oid, full_path, entry_needs_quote, name_only, quote_path, nul_terminated);
         }
     }
+    try out.flush();
 }
 
 fn formatTwoPartPath(buf: *[4096]u8, parent_name: []const u8, name: []const u8) ![]const u8 {

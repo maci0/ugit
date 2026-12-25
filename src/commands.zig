@@ -20,14 +20,40 @@ const max_fsck_links: usize = 2000000;
 const max_commit_message_bytes: usize = 1024 * 1024;
 const max_batch_check_lines: usize = 100_000;
 
+fn orderFast(a: []const u8, b: []const u8) std.math.Order {
+    const n = @min(a.len, b.len);
+    var i: usize = 0;
+    while (i + 16 <= n) : (i += 16) {
+        const va: @Vector(16, u8) = a[i..][0..16].*;
+        const vb: @Vector(16, u8) = b[i..][0..16].*;
+        const diff_mask: u16 = ~@as(u16, @bitCast(va == vb));
+        if (diff_mask != 0) {
+            const idx = i + @as(usize, @ctz(diff_mask));
+            return std.math.order(a[idx], b[idx]);
+        }
+    }
+    while (i < n) : (i += 1) {
+        if (a[i] != b[i]) return std.math.order(a[i], b[i]);
+    }
+    return std.math.order(a.len, b.len);
+}
+
+inline fn oidEql(a: objects.Oid, b: objects.Oid) bool {
+    const va: @Vector(16, u8) = a[0..16].*;
+    const vb: @Vector(16, u8) = b[0..16].*;
+    const ta: @Vector(4, u8) = a[16..20].*;
+    const tb: @Vector(4, u8) = b[16..20].*;
+    return @reduce(.And, va == vb) and @reduce(.And, ta == tb);
+}
+
 fn entryLess(_: void, a: worktree.Entry, b: worktree.Entry) bool {
-    return std.mem.order(u8, a.path, b.path) == .lt;
+    return orderFast(a.path, b.path) == .lt;
 }
 
 fn ensureSorted(entries: []worktree.Entry) void {
     if (entries.len < 2) return;
     for (1..entries.len) |i| {
-        if (std.mem.order(u8, entries[i - 1].path, entries[i].path) == .gt) {
+        if (orderFast(entries[i - 1].path, entries[i].path) == .gt) {
             std.mem.sort(worktree.Entry, entries, {}, entryLess);
             return;
         }
@@ -40,19 +66,19 @@ const SuffixKey = struct {
 };
 
 fn comparePathToEntry(key: []const u8, entry: worktree.Entry) std.math.Order {
-    return std.mem.order(u8, key, entry.path);
+    return orderFast(key, entry.path);
 }
 
 fn compareSuffixToEntry(key: SuffixKey, entry: worktree.Entry) std.math.Order {
     if (entry.path.len < key.offset) return .gt;
-    return std.mem.order(u8, key.name, entry.path[key.offset..]);
+    return orderFast(key.name, entry.path[key.offset..]);
 }
 
 fn compareDirPrefixSuffix(key: SuffixKey, entry: worktree.Entry) std.math.Order {
     if (entry.path.len < key.offset) return .gt;
     const suffix = entry.path[key.offset..];
     const min_len = @min(key.name.len, suffix.len);
-    const prefix_ord = std.mem.order(u8, key.name[0..min_len], suffix[0..min_len]);
+    const prefix_ord = orderFast(key.name[0..min_len], suffix[0..min_len]);
     if (prefix_ord != .eq) return prefix_ord;
     if (suffix.len <= key.name.len) return .gt;
     const next_byte = suffix[key.name.len];
@@ -65,7 +91,7 @@ fn compareDirEndSuffix(key: SuffixKey, entry: worktree.Entry) std.math.Order {
     if (entry.path.len < key.offset) return .gt;
     const suffix = entry.path[key.offset..];
     const min_len = @min(key.name.len, suffix.len);
-    const prefix_ord = std.mem.order(u8, key.name[0..min_len], suffix[0..min_len]);
+    const prefix_ord = orderFast(key.name[0..min_len], suffix[0..min_len]);
     if (prefix_ord != .eq) return prefix_ord;
     if (suffix.len <= key.name.len) return .gt;
     const next_byte = suffix[key.name.len];
@@ -138,7 +164,7 @@ fn modeFromStat(stat: std.Io.File.Stat) ?u32 {
 fn statFastInDir(io: std.Io, dir: std.Io.Dir, name: []const u8) !?FastStat {
     if (@import("builtin").os.tag == .linux and name.len < 256) {
         var name_buf: [256]u8 = undefined;
-        @memcpy(name_buf[0..name.len], name);
+        objects.copyBytes(name_buf[0..name.len], name);
         name_buf[name.len] = 0;
         const name_z: [*:0]const u8 = name_buf[0..name.len :0];
         var stx: std.os.linux.Statx = undefined;
@@ -346,7 +372,7 @@ fn walkStatusSubtree(
     visited: *usize,
 ) !void {
     if (prefix.len > path_buf.len) return error.UnsafeTreePath;
-    @memcpy(path_buf[0..prefix.len], prefix);
+    objects.copyBytes(path_buf[0..prefix.len], prefix);
     var depth: usize = 1;
     defer {
         while (depth > 1) {
@@ -381,7 +407,7 @@ fn walkStatusSubtree(
         if (extra_slash == 1) {
             path_buf[frame.prefix_len] = '/';
         }
-        @memcpy(path_buf[name_offset..full_len], dir_entry.name);
+        objects.copyBytes(path_buf[name_offset..full_len], dir_entry.name);
         const full_path = path_buf[0..full_len];
 
         var cached_stat: ?FastStat = null;
@@ -699,7 +725,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                 error.FileNotFound => worktree.BorrowedIndex{ .backing = &.{}, .entries = &.{}, .mtime_ns = 0, .root_tree_oid = null },
                 else => return err,
             };
-            defer if (idx.backing.len > 0) idx.deinit(repo.allocator);
+            defer idx.deinit(repo.allocator);
             const entries = idx.entries;
             ensureSorted(entries);
             const maybe_head_oid: ?objects.Oid = repo.resolve("HEAD") catch |err| switch (err) {
@@ -942,6 +968,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                 try expandUntrackedDirs(allocator, io, root_dir, &matcher, &pathspecs, &untracked);
             }
 
+            var fast_out: worktree.FastOut = .{ .writer = output };
             const zero_oid: objects.Oid = @splat(0);
             if (head_matches_index) {
                 for (entries, 0..) |entry, ei| {
@@ -949,7 +976,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                     const marker = wt_status[ei];
                     if (marker != ' ') {
                         try emitStatusEntry(
-                            output,
+                            &fast_out,
                             porcelain_v2,
                             nul_terminated,
                             invocation.quote_path,
@@ -971,7 +998,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                 var ei: usize = 0;
                 while (ei < entries.len or head_cur != null) {
                     const cmp: std.math.Order = if (head_cur) |he|
-                        (if (ei == entries.len) .gt else std.mem.order(u8, entries[ei].path, he.path))
+                        (if (ei == entries.len) .gt else orderFast(entries[ei].path, he.path))
                     else
                         .lt;
 
@@ -982,7 +1009,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                             ei += 1;
                             if (pathspecs.len > 0 and !try pathspecs.matches(entry.path)) continue;
                             try emitStatusEntry(
-                                output,
+                                &fast_out,
                                 porcelain_v2,
                                 nul_terminated,
                                 invocation.quote_path,
@@ -1000,7 +1027,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                             const head_entry = head_cur orelse break;
                             if (pathspecs.len == 0 or try pathspecs.matches(head_entry.path)) {
                                 try emitStatusEntry(
-                                    output,
+                                    &fast_out,
                                     porcelain_v2,
                                     nul_terminated,
                                     invocation.quote_path,
@@ -1022,10 +1049,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                             const head_entry = head_cur orelse break;
                             ei += 1;
                             if (pathspecs.len == 0 or try pathspecs.matches(entry.path)) {
-                                const stage_marker: u8 = if (std.mem.eql(u8, &entry.oid, &head_entry.oid) and entry.mode == head_entry.mode) ' ' else 'M';
+                                const stage_marker: u8 = if (oidEql(entry.oid, head_entry.oid) and entry.mode == head_entry.mode) ' ' else 'M';
                                 if (marker != ' ' or stage_marker != ' ') {
                                     try emitStatusEntry(
-                                        output,
+                                        &fast_out,
                                         porcelain_v2,
                                         nul_terminated,
                                         invocation.quote_path,
@@ -1050,7 +1077,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                     if (pathspecs.len > 0 and !try pathspecs.matches(entry.path)) continue;
                     const marker = wt_status[ei];
                     try emitStatusEntry(
-                        output,
+                        &fast_out,
                         porcelain_v2,
                         nul_terminated,
                         invocation.quote_path,
@@ -1065,6 +1092,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                     );
                 }
             }
+            try fast_out.flush();
 
             const Order = struct {
                 fn less(_: void, a: []const u8, b: []const u8) bool {
@@ -1876,8 +1904,51 @@ fn branchStatusV2(
     }
 }
 
+const status_hex_digits = "0123456789abcdef";
+
+fn writeMode6(dst: *[6]u8, mode: u32) void {
+    switch (mode) {
+        0o100644 => dst.* = "100644".*,
+        0o100755 => dst.* = "100755".*,
+        0o120000 => dst.* = "120000".*,
+        0o000000 => dst.* = "000000".*,
+        0o160000 => dst.* = "160000".*,
+        0o040000 => dst.* = "040000".*,
+        else => {
+            var v = mode;
+            var i: usize = 6;
+            while (i > 0) {
+                i -= 1;
+                dst[i] = '0' + @as(u8, @truncate(v & 7));
+                v >>= 3;
+            }
+        },
+    }
+}
+
+fn writeOidHex(dst: *[40]u8, oid: objects.Oid) void {
+    const v: @Vector(16, u8) = oid[0..16].*;
+    const hi: @Vector(16, u8) = v >> @as(@Vector(16, u3), @splat(4));
+    const lo: @Vector(16, u8) = v & @as(@Vector(16, u8), @splat(0x0f));
+    const nine: @Vector(16, u8) = @splat(9);
+    const zero_ch: @Vector(16, u8) = @splat('0');
+    const alpha_adj: @Vector(16, u8) = @splat('a' - '0' - 10);
+    const z: @Vector(16, u8) = @splat(0);
+    const hi_hex = hi + zero_ch + @select(u8, hi > nine, alpha_adj, z);
+    const lo_hex = lo + zero_ch + @select(u8, lo > nine, alpha_adj, z);
+    const out_lo = @shuffle(u8, hi_hex, lo_hex, [16]i32{ 0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7, -8 });
+    const out_hi = @shuffle(u8, hi_hex, lo_hex, [16]i32{ 8, -9, 9, -10, 10, -11, 11, -12, 12, -13, 13, -14, 14, -15, 15, -16 });
+    dst[0..16].* = out_lo;
+    dst[16..32].* = out_hi;
+    inline for (16..20) |i| {
+        const b = oid[i];
+        dst[i * 2] = status_hex_digits[b >> 4];
+        dst[i * 2 + 1] = status_hex_digits[b & 0x0f];
+    }
+}
+
 fn emitStatusEntry(
-    out: *std.Io.Writer,
+    out: *worktree.FastOut,
     porcelain_v2: bool,
     nul_terminated: bool,
     quote_path: bool,
@@ -1890,27 +1961,84 @@ fn emitStatusEntry(
     oid_index: objects.Oid,
     path: []const u8,
 ) !void {
-    if (porcelain_v2) {
-        const x: u8 = if (x_raw == ' ') '.' else x_raw;
-        const y: u8 = if (y_raw == ' ') '.' else y_raw;
-        try out.print("1 {c}{c} N... {o:0>6} {o:0>6} {o:0>6} {s} {s} ", .{
-            x,
-            y,
-            m_head,
-            m_index,
-            m_worktree,
-            objects.formatOid(oid_head),
-            objects.formatOid(oid_index),
-        });
-    } else {
-        try out.print("{c}{c} ", .{ x_raw, y_raw });
+    const prefix_len: usize = if (porcelain_v2) 113 else 3;
+    const unquoted = nul_terminated or !worktree.pathNeedsQuote(path, quote_path, true);
+    const total_needed: usize = if (unquoted) prefix_len + path.len + 1 else prefix_len;
+    if (try out.ensureSpace(total_needed)) {
+        const dst = out.buf[out.len..];
+        if (porcelain_v2) {
+            dst[0] = '1';
+            dst[1] = ' ';
+            dst[2] = if (x_raw == ' ') '.' else x_raw;
+            dst[3] = if (y_raw == ' ') '.' else y_raw;
+            dst[4..10].* = " N... ".*;
+            writeMode6(dst[10..16], m_head);
+            dst[16] = ' ';
+            writeMode6(dst[17..23], m_index);
+            dst[23] = ' ';
+            writeMode6(dst[24..30], m_worktree);
+            dst[30] = ' ';
+            writeOidHex(dst[31..71], oid_head);
+            dst[71] = ' ';
+            if (oidEql(oid_head, oid_index)) {
+                objects.copyBytes(dst[72..112], dst[31..71]);
+            } else {
+                writeOidHex(dst[72..112], oid_index);
+            }
+            dst[112] = ' ';
+        } else {
+            dst[0] = x_raw;
+            dst[1] = y_raw;
+            dst[2] = ' ';
+        }
+        if (unquoted) {
+            objects.copyBytes(dst[prefix_len..][0..path.len], path);
+            dst[prefix_len + path.len] = if (nul_terminated) 0 else '\n';
+            out.len += total_needed;
+            return;
+        }
+        out.len += prefix_len;
+        try out.flush();
+        try writePath(out.writer, path, quote_path);
+        try out.writer.writeByte('\n');
+        return;
     }
-    if (nul_terminated) {
-        try out.writeAll(path);
-        try out.writeByte(0);
+
+    // Fallback for extraordinarily long paths (> 32 KiB).
+    var prefix_buf: [113]u8 = @splat(0);
+    if (porcelain_v2) {
+        prefix_buf[0] = '1';
+        prefix_buf[1] = ' ';
+        prefix_buf[2] = if (x_raw == ' ') '.' else x_raw;
+        prefix_buf[3] = if (y_raw == ' ') '.' else y_raw;
+        prefix_buf[4..10].* = " N... ".*;
+        writeMode6(prefix_buf[10..16], m_head);
+        prefix_buf[16] = ' ';
+        writeMode6(prefix_buf[17..23], m_index);
+        prefix_buf[23] = ' ';
+        writeMode6(prefix_buf[24..30], m_worktree);
+        prefix_buf[30] = ' ';
+        writeOidHex(prefix_buf[31..71], oid_head);
+        prefix_buf[71] = ' ';
+        if (oidEql(oid_head, oid_index)) {
+            objects.copyBytes(prefix_buf[72..112], prefix_buf[31..71]);
+        } else {
+            writeOidHex(prefix_buf[72..112], oid_index);
+        }
+        prefix_buf[112] = ' ';
     } else {
-        try writePath(out, path, quote_path);
-        try out.writeByte('\n');
+        prefix_buf[0] = x_raw;
+        prefix_buf[1] = y_raw;
+        prefix_buf[2] = ' ';
+    }
+    try out.flush();
+    try out.writer.writeAll(prefix_buf[0..prefix_len]);
+    if (nul_terminated) {
+        try out.writer.writeAll(path);
+        try out.writer.writeByte(0);
+    } else {
+        try writePath(out.writer, path, quote_path);
+        try out.writer.writeByte('\n');
     }
 }
 
@@ -2103,16 +2231,7 @@ fn writePath(out: *std.Io.Writer, path: []const u8, quote_path: bool) !void {
 }
 
 fn writePathOpts(out: *std.Io.Writer, path: []const u8, quote_path: bool, quote_space: bool) !void {
-    var quoted = false;
-    for (path) |byte| {
-        const high_byte = quote_path and byte >= 128;
-        const space_quote = quote_space and byte == 32;
-        if (byte < 32 or space_quote or byte == 127 or high_byte or byte == '\\' or byte == '"') {
-            quoted = true;
-            break;
-        }
-    }
-    if (!quoted) return out.writeAll(path);
+    if (!worktree.pathNeedsQuote(path, quote_path, quote_space)) return out.writeAll(path);
     try out.writeByte('"');
     for (path) |byte| switch (byte) {
         '\\' => try out.writeAll("\\\\"),
@@ -2578,7 +2697,7 @@ fn lsFilesCommand(repo: Repo, invocation: cli.Invocation, output: *std.Io.Writer
         error.FileNotFound => worktree.BorrowedIndex{ .backing = &.{}, .entries = &.{}, .mtime_ns = 0, .root_tree_oid = null },
         else => return err,
     };
-    defer if (idx.backing.len > 0) idx.deinit(repo.allocator);
+    defer idx.deinit(repo.allocator);
     ensureSorted(idx.entries);
 
     var matcher = try ignore.Matcher.initWithExcludes(repo, exclude_from);
@@ -4531,7 +4650,7 @@ fn cleanCommand(repo: Repo, args: []const []const u8) !void {
                 error.FileNotFound => worktree.BorrowedIndex{ .backing = &.{}, .entries = &.{}, .mtime_ns = 0, .root_tree_oid = null },
                 else => return err,
             };
-            defer if (idx.backing.len > 0) idx.deinit(repo.allocator);
+            defer idx.deinit(repo.allocator);
             ensureSorted(idx.entries);
 
             var matcher = try ignore.Matcher.init(repo);
