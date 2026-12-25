@@ -42,11 +42,19 @@ const dist_extra = [30]u4{
     9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
 };
 
+const invalid_lut_entry: u16 = 0x1ff0;
+
+inline fn readIntFast(comptime T: type, bytes: *const [@sizeOf(T)]u8, comptime endian: std.builtin.Endian) T {
+    const vec: @Vector(@sizeOf(T), u8) = bytes.*;
+    const v: T = @bitCast(vec);
+    return if (@import("builtin").cpu.arch.endian() == endian) v else @byteSwap(v);
+}
+
 const BitReader = struct {
     input: []const u8,
     pos: usize,
     bits: u64,
-    nbits: u6,
+    nbits: u8,
 
     fn init(input: []const u8, start_pos: usize) BitReader {
         return .{
@@ -59,14 +67,14 @@ const BitReader = struct {
 
     inline fn refill(self: *BitReader) void {
         if (self.nbits < 56 and self.input.len - self.pos >= 8) {
-            const word = std.mem.readInt(u64, self.input[self.pos..][0..8], .little);
-            self.bits |= word << self.nbits;
+            const word = readIntFast(u64, self.input[self.pos..][0..8], .little);
+            self.bits |= word << @as(u6, @truncate(self.nbits));
             self.pos += (63 - @as(usize, self.nbits)) >> 3;
             self.nbits |= 56;
             return;
         }
         while (self.nbits <= 55 and self.pos < self.input.len) {
-            self.bits |= @as(u64, self.input[self.pos]) << self.nbits;
+            self.bits |= @as(u64, self.input[self.pos]) << @as(u6, @truncate(self.nbits));
             self.nbits += 8;
             self.pos += 1;
         }
@@ -74,8 +82,8 @@ const BitReader = struct {
 
     /// Caller guarantees `self.input.len - self.pos >= 8` and `self.nbits < 56`.
     inline fn refillFast(self: *BitReader) void {
-        const word = std.mem.readInt(u64, self.input[self.pos..][0..8], .little);
-        self.bits |= word << self.nbits;
+        const word = readIntFast(u64, self.input[self.pos..][0..8], .little);
+        self.bits |= word << @as(u6, @truncate(self.nbits));
         self.pos += (63 - @as(usize, self.nbits)) >> 3;
         self.nbits |= 56;
     }
@@ -110,6 +118,10 @@ fn DirectTable(comptime table_bits: u4) type {
         const Self = @This();
         lut: [table_size]u16,
 
+        inline fn peekPrimary(self: *const Self, bits: u64) u16 {
+            return self.lut[@as(usize, @truncate(bits & table_mask))];
+        }
+
         inline fn decode(self: *const Self, br: *BitReader) InflateError!u16 {
             const entry = self.lut[@as(usize, @truncate(br.bits & table_mask))];
             const code_len: u6 = @truncate(entry & 0x0f);
@@ -132,12 +144,22 @@ fn DirectTable(comptime table_bits: u4) type {
             br.nbits -= code_len;
             return entry >> 4;
         }
+
+        /// Finishes decoding a non-literal primary entry (`entry >= 0x1000`). Caller guarantees `br.nbits >= 15`.
+        inline fn decodeFastSlowEntry(self: *const Self, br: *BitReader, entry: u16) InflateError!u16 {
+            _ = self;
+            const code_len: u6 = @truncate(entry & 0x0f);
+            if (code_len == 0) return error.InvalidSymbol;
+            br.bits >>= code_len;
+            br.nbits -= code_len;
+            return entry >> 4;
+        }
     };
 }
 
 /// Two-level Huffman lookup table: primary table of 2^primary_bits entries plus secondary overflow table.
 /// Entry encoding (u16):
-/// - Direct hit (bit 15 == 0): bits 0..3 = code_len (1..primary_bits, or 0 = invalid), bits 4..12 = symbol.
+/// - Direct hit (bit 15 == 0): bits 0..3 = code_len (1..primary_bits, or 0 = invalid with sym=511), bits 4..12 = symbol.
 /// - Subtable pointer (bit 15 == 1): bits 0..3 = sub_bits (1..6), bits 4..14 = sub_offset in secondary.
 fn TwoLevelTable(comptime primary_bits: u4, comptime secondary_cap: usize) type {
     const primary_size: usize = @as(usize, 1) << primary_bits;
@@ -147,6 +169,10 @@ fn TwoLevelTable(comptime primary_bits: u4, comptime secondary_cap: usize) type 
         const Self = @This();
         primary: [primary_size]u16,
         secondary: [secondary_cap]u16,
+
+        inline fn peekPrimary(self: *const Self, bits: u64) u16 {
+            return self.primary[@as(usize, @truncate(bits & primary_mask))];
+        }
 
         inline fn decode(self: *const Self, br: *BitReader) InflateError!u16 {
             const entry = self.primary[@as(usize, @truncate(br.bits & primary_mask))];
@@ -184,6 +210,31 @@ fn TwoLevelTable(comptime primary_bits: u4, comptime secondary_cap: usize) type 
         /// Caller guarantees `br.nbits >= 15`.
         inline fn decodeFast(self: *const Self, br: *BitReader) InflateError!u16 {
             const entry = self.primary[@as(usize, @truncate(br.bits & primary_mask))];
+            if ((entry & 0x8000) == 0) {
+                const code_len: u6 = @truncate(entry & 0x0f);
+                if (code_len == 0) return error.InvalidSymbol;
+                br.bits >>= code_len;
+                br.nbits -= code_len;
+                return entry >> 4;
+            }
+            br.bits >>= primary_bits;
+            br.nbits -= primary_bits;
+            const sub_bits: u6 = @truncate(entry & 0x0f);
+            const sub_off: usize = (entry >> 4) & 0x7ff;
+            const sub_mask: u64 = (@as(u64, 1) << sub_bits) - 1;
+            const sub_idx = sub_off + @as(usize, @truncate(br.bits & sub_mask));
+            if (sub_idx >= secondary_cap) return error.InvalidHuffmanTree;
+            const sub_entry = self.secondary[sub_idx];
+            const sub_len: u6 = @truncate(sub_entry & 0x0f);
+            if (sub_len == 0) return error.InvalidSymbol;
+            br.bits >>= sub_len;
+            br.nbits -= sub_len;
+            return sub_entry >> 4;
+        }
+
+        /// Finishes decoding a non-literal or subtable primary entry (`entry >= 0x1000`).
+        /// Caller guarantees `br.nbits >= 15`.
+        inline fn decodeFastSlowEntry(self: *const Self, br: *BitReader, entry: u16) InflateError!u16 {
             if ((entry & 0x8000) == 0) {
                 const code_len: u6 = @truncate(entry & 0x0f);
                 if (code_len == 0) return error.InvalidSymbol;
@@ -285,7 +336,7 @@ fn buildTwoLevelTable(
     }
     if (max_len == 0) {
         if (allow_empty) {
-            out.primary = @splat(0);
+            out.primary = @splat(invalid_lut_entry);
             return;
         }
         return error.InvalidHuffmanTree;
@@ -301,7 +352,7 @@ fn buildTwoLevelTable(
         if (!(allow_single and max_len == 1 and bl_count[1] == 1)) {
             return error.InvalidHuffmanTree;
         }
-        out.primary = @splat(0);
+        out.primary = @splat(invalid_lut_entry);
     }
 
     var next_code: [max_code_bits + 1]u16 = @splat(0);
@@ -411,7 +462,7 @@ const fixed_dst_table: FixedDstTable = blk: {
     break :blk table;
 };
 
-fn decodeHuffmanBlock(
+noinline fn decodeHuffmanBlock(
     comptime LitTable: type,
     comptime DstTable: type,
     br: *BitReader,
@@ -424,72 +475,96 @@ fn decodeHuffmanBlock(
     defer br.* = local_br;
     var pos = out_pos.*;
     if (pos > output.len) return error.OutputTooLarge;
-    const max_remaining = output.len - pos;
-    var step: usize = 0;
 
     // Fast path: >= 8 input bytes available and >= 258 output bytes remaining, so a single
     // 64-bit refill guarantees >= 56 bits (enough for lit + extra_len + dist + extra_dist <= 48 bits)
-    // and no match or 16-byte speculative copy can overrun output.
-    while (step <= max_remaining and local_br.input.len - local_br.pos >= 8 and output.len - pos >= 258) : (step += 1) {
-        if (local_br.nbits < 15) local_br.refillFast();
-        const sym = try lit_table.decodeFast(&local_br);
-        if (sym < 256) {
-            output[pos] = @truncate(sym);
-            pos += 1;
-            continue;
-        }
-        if (sym == 256) {
-            out_pos.* = pos;
-            return;
-        }
-        if (sym > 285) return error.InvalidSymbol;
+    // and no match or 16-byte speculative copy can overrun output. Every continuing iteration
+    // advances `pos` by >= 1, so `pos <= out_fast_end` strictly bounds the loop.
+    if (local_br.input.len >= 8 and output.len >= 258) {
+        const in_fast_end = local_br.input.len - 8;
+        const out_fast_end = output.len - 258;
+        while (local_br.pos <= in_fast_end and pos <= out_fast_end) {
+            if (local_br.nbits < 15) local_br.refillFast();
+            const entry = lit_table.peekPrimary(local_br.bits);
+            if (entry < 0x1000) {
+                const code_len: u6 = @truncate(entry & 0x0f);
+                local_br.bits >>= code_len;
+                local_br.nbits -= code_len;
+                output[pos] = @truncate(entry >> 4);
+                pos += 1;
+                if (local_br.nbits >= 9) {
+                    const entry2 = lit_table.peekPrimary(local_br.bits);
+                    if (entry2 < 0x1000) {
+                        const code_len2: u6 = @truncate(entry2 & 0x0f);
+                        local_br.bits >>= code_len2;
+                        local_br.nbits -= code_len2;
+                        output[pos] = @truncate(entry2 >> 4);
+                        pos += 1;
+                    }
+                }
+                continue;
+            }
+            const sym = try lit_table.decodeFastSlowEntry(&local_br, entry);
+            if (sym < 256) {
+                output[pos] = @truncate(sym);
+                pos += 1;
+                continue;
+            }
+            if (sym == 256) {
+                out_pos.* = pos;
+                return;
+            }
+            if (sym > 285) return error.InvalidSymbol;
 
-        if (local_br.nbits < 33) local_br.refillFast();
-        const len_idx: usize = sym - 257;
-        const extra_len_bits: u6 = len_extra[len_idx];
-        const extra_len_mask: u64 = (@as(u64, 1) << extra_len_bits) - 1;
-        const extra_len: usize = @truncate(local_br.bits & extra_len_mask);
-        local_br.bits >>= extra_len_bits;
-        local_br.nbits -= extra_len_bits;
-        const length: usize = @as(usize, len_base[len_idx]) + extra_len;
+            if (local_br.nbits < 33) local_br.refillFast();
+            const len_idx: usize = sym - 257;
+            const extra_len_bits: u6 = len_extra[len_idx];
+            const extra_len_mask: u64 = (@as(u64, 1) << extra_len_bits) - 1;
+            const extra_len: usize = @truncate(local_br.bits & extra_len_mask);
+            local_br.bits >>= extra_len_bits;
+            local_br.nbits -= extra_len_bits;
+            const length: usize = @as(usize, len_base[len_idx]) + extra_len;
 
-        const dist_sym = try dst_table.decodeFast(&local_br);
-        if (dist_sym >= 30) return error.InvalidDistance;
-        const extra_dist_bits: u6 = dist_extra[dist_sym];
-        const extra_dist_mask: u64 = (@as(u64, 1) << extra_dist_bits) - 1;
-        const extra_dist: usize = @truncate(local_br.bits & extra_dist_mask);
-        local_br.bits >>= extra_dist_bits;
-        local_br.nbits -= extra_dist_bits;
-        const dist: usize = @as(usize, dist_base[dist_sym]) + extra_dist;
-        if (dist > pos) return error.InvalidDistance;
+            const dist_sym = try dst_table.decodeFast(&local_br);
+            if (dist_sym >= 30) return error.InvalidDistance;
+            const extra_dist_bits: u6 = dist_extra[dist_sym];
+            const extra_dist_mask: u64 = (@as(u64, 1) << extra_dist_bits) - 1;
+            const extra_dist: usize = @truncate(local_br.bits & extra_dist_mask);
+            local_br.bits >>= extra_dist_bits;
+            local_br.nbits -= extra_dist_bits;
+            const dist: usize = @as(usize, dist_base[dist_sym]) + extra_dist;
+            if (dist > pos) return error.InvalidDistance;
 
-        if (dist >= length) {
-            if (length <= 16 and dist >= 16) {
-                output[pos..][0..16].* = output[pos - dist ..][0..16].*;
-            } else if (length <= 8 and dist >= 8) {
-                output[pos..][0..8].* = output[pos - dist ..][0..8].*;
+            if (dist >= length) {
+                if (length <= 16 and dist >= 16) {
+                    output[pos..][0..16].* = output[pos - dist ..][0..16].*;
+                } else if (length <= 8 and dist >= 8) {
+                    output[pos..][0..8].* = output[pos - dist ..][0..8].*;
+                } else {
+                    copyBytes(output[pos..][0..length], output[pos - dist ..][0..length]);
+                }
+            } else if (dist == 1) {
+                @memset(output[pos..][0..length], output[pos - 1]);
+            } else if (dist >= 4) {
+                var copied: usize = 0;
+                while (copied < length) {
+                    const step_len = @min(dist, length - copied);
+                    copyBytes(output[pos + copied ..][0..step_len], output[pos + copied - dist ..][0..step_len]);
+                    copied += step_len;
+                }
             } else {
-                copyBytes(output[pos..][0..length], output[pos - dist ..][0..length]);
+                var i: usize = 0;
+                while (i < length) : (i += 1) {
+                    output[pos + i] = output[pos - dist + i];
+                }
             }
-        } else if (dist == 1) {
-            @memset(output[pos..][0..length], output[pos - 1]);
-        } else if (dist >= 4) {
-            var copied: usize = 0;
-            while (copied < length) {
-                const step_len = @min(dist, length - copied);
-                copyBytes(output[pos + copied ..][0..step_len], output[pos + copied - dist ..][0..step_len]);
-                copied += step_len;
-            }
-        } else {
-            var i: usize = 0;
-            while (i < length) : (i += 1) {
-                output[pos + i] = output[pos - dist + i];
-            }
+            pos += length;
         }
-        pos += length;
     }
 
-    while (step <= max_remaining) : (step += 1) {
+    const tail_max = output.len - pos;
+    var tail_step: usize = 0;
+    while (tail_step <= tail_max) : (tail_step += 1) {
         if (local_br.nbits < 15) local_br.refill();
         const sym = try lit_table.decode(&local_br);
         if (sym < 256) {
@@ -628,41 +703,47 @@ fn decodeDynamicBlock(br: *BitReader, output: []u8, out_pos: *usize) InflateErro
     try decodeHuffmanBlock(DynLitTable, DynDstTable, br, &lit_table, &dst_table, output, out_pos);
 }
 
-/// Updates an existing Adler-32 checksum with `bytes` using 16-byte SIMD accumulation.
+/// Updates an existing Adler-32 checksum with `bytes` using 16-byte u16-lane SIMD accumulation.
 pub fn adler32Update(initial: u32, bytes: []const u8) u32 {
-    const weights: @Vector(16, u32) = .{ 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1 };
+    const w_lo: @Vector(8, u16) = .{ 16, 15, 14, 13, 12, 11, 10, 9 };
+    const w_hi: @Vector(8, u16) = .{ 8, 7, 6, 5, 4, 3, 2, 1 };
     var a: u32 = initial & 0xffff;
     var b: u32 = initial >> 16;
     var offset: usize = 0;
     while (offset < bytes.len) {
-        // 2768 = 173 * 16 bytes; keeps 16 * reduce(v_prev) + b < 1.2e9 < 2^32 even for all-0xff input.
-        const chunk_len = @min(bytes.len - offset, 2768);
+        // 5376 = 21 * 256 <= 5552 (Adler-32 NMAX): a and b cannot overflow u32 before modulo.
+        const chunk_len = @min(bytes.len - offset, 5376);
         const chunk = bytes[offset..][0..chunk_len];
-        const blocks = chunk_len / 16;
-        if (blocks > 0) {
-            const blocks_u32: u32 = @intCast(blocks);
-            b += a * (blocks_u32 * 16);
-            var v_sum: @Vector(16, u32) = @splat(0);
-            var v_prev: @Vector(16, u32) = @splat(0);
-            var i: usize = 0;
-            const vec_end = blocks * 16;
-            while (i < vec_end) : (i += 16) {
-                const v: @Vector(16, u8) = chunk[i..][0..16].*;
-                const vu: @Vector(16, u32) = v;
-                v_prev +%= v_sum;
-                v_sum +%= vu;
+        var i: usize = 0;
+        while (chunk_len - i >= 16) {
+            // Up to 16 iterations of 16 bytes (256B): max lane of lo_sum/hi_sum is 16*255 = 4080,
+            // max lane of lo_prev+hi_prev is 2*120*255 = 61200, max lane of lo_sum*w_lo is 4080*16 = 65280 <= 65535.
+            const inner_blocks: usize = @min((chunk_len - i) / 16, 16);
+            const inner_bytes: u32 = @intCast(inner_blocks * 16);
+            b += a * inner_bytes;
+            var lo_sum: @Vector(8, u16) = @splat(0);
+            var hi_sum: @Vector(8, u16) = @splat(0);
+            var lo_prev: @Vector(8, u16) = @splat(0);
+            var hi_prev: @Vector(8, u16) = @splat(0);
+            const inner_end = i + inner_blocks * 16;
+            while (i < inner_end) : (i += 16) {
+                const v_lo: @Vector(8, u8) = chunk[i..][0..8].*;
+                const v_hi: @Vector(8, u8) = chunk[i + 8 ..][0..8].*;
+                lo_prev +%= lo_sum;
+                hi_prev +%= hi_sum;
+                lo_sum +%= v_lo;
+                hi_sum +%= v_hi;
             }
-            a += @reduce(.Add, v_sum);
-            b += @reduce(.Add, v_prev) * 16 + @reduce(.Add, v_sum * weights);
-            while (i < chunk_len) : (i += 1) {
-                a += chunk[i];
-                b += a;
-            }
-        } else {
-            for (chunk) |byte| {
-                a += byte;
-                b += a;
-            }
+            const sum_u32: @Vector(8, u32) = lo_sum + hi_sum;
+            const prev_u32: @Vector(8, u32) = lo_prev + hi_prev;
+            const w_lo_u32: @Vector(8, u32) = lo_sum * w_lo;
+            const w_hi_u32: @Vector(8, u32) = hi_sum * w_hi;
+            a += @reduce(.Add, sum_u32);
+            b += @reduce(.Add, prev_u32) * 16 + @reduce(.Add, w_lo_u32 + w_hi_u32);
+        }
+        while (i < chunk_len) : (i += 1) {
+            a += chunk[i];
+            b += a;
         }
         a %= 65521;
         b %= 65521;
@@ -696,8 +777,8 @@ pub fn inflateExact(input: []const u8, output: []u8) InflateError!usize {
             0 => {
                 br.alignToByte();
                 if (br.input.len - br.pos < 4) return error.TruncatedInput;
-                const len = std.mem.readInt(u16, br.input[br.pos..][0..2], .little);
-                const nlen = std.mem.readInt(u16, br.input[br.pos + 2 ..][0..2], .little);
+                const len = readIntFast(u16, br.input[br.pos..][0..2], .little);
+                const nlen = readIntFast(u16, br.input[br.pos + 2 ..][0..2], .little);
                 if (len != ~nlen) return error.InvalidBlockType;
                 br.pos += 4;
                 if (br.input.len - br.pos < len) return error.TruncatedInput;
@@ -718,7 +799,7 @@ pub fn inflateExact(input: []const u8, output: []u8) InflateError!usize {
 
     br.alignToByte();
     if (br.input.len - br.pos < 4) return error.TruncatedInput;
-    const expected_adler = std.mem.readInt(u32, br.input[br.pos..][0..4], .big);
+    const expected_adler = readIntFast(u32, br.input[br.pos..][0..4], .big);
     br.pos += 4;
     if (adler32(output) != expected_adler) return error.InvalidChecksum;
     return br.pos;
@@ -867,4 +948,24 @@ test "inflateExact rejects malformed zlib streams" {
     // bfinal=1 (1), btype=1 (01), sym 257 (7-bit MSB-first 0000001 -> bits 3..9 = 0,0,0,0,0,0,1), dist 0 (00000)
     // byte 0 = 0b0000_0011 = 0x03, byte 1 = 0b0000_0010 = 0x02
     try std.testing.expectError(error.InvalidDistance, inflateExact(&.{ 0x78, 0x01, 0x03, 0x02, 0x00, 0x00, 0x00, 0x00 }, &out));
+}
+
+test "adler32Update matches scalar reference on worst-case 0xff and boundary lengths" {
+    const allocator = std.testing.allocator;
+    const max_len: usize = 6000;
+    const all_ff = try allocator.alloc(u8, max_len);
+    defer allocator.free(all_ff);
+    @memset(all_ff, 0xff);
+
+    const lens = [_]usize{ 0, 1, 15, 16, 17, 255, 256, 257, 512, 5375, 5376, 5377, 6000 };
+    for (lens) |n| {
+        var ref_a: u32 = 1;
+        var ref_b: u32 = 0;
+        for (all_ff[0..n]) |byte| {
+            ref_a = (ref_a + byte) % 65521;
+            ref_b = (ref_b + ref_a) % 65521;
+        }
+        const expected = (ref_b << 16) | ref_a;
+        try std.testing.expectEqual(expected, adler32(all_ff[0..n]));
+    }
 }
