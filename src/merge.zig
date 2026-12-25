@@ -299,13 +299,21 @@ fn removeWorktreeFile(repo: Repo, path: []const u8) !void {
 }
 
 fn writeIndexLocked(repo: Repo, entries: []const worktree.Entry) !void {
-    const index_lock = try repo.git.createFile(repo.io, "index.lock", .{ .exclusive = true });
+    var lock_buf: [4096]u8 = undefined;
+    const lock_path = try repo.indexLockPath(&lock_buf);
+    const idx_dir = repo.indexBaseDir();
+    const index_lock = try idx_dir.createFile(repo.io, lock_path, .{ .exclusive = true });
     defer index_lock.close(repo.io);
     var installed_index = false;
-    defer if (!installed_index) repo.git.deleteFile(repo.io, "index.lock") catch |err| std.log.err("remove index lock: {s}", .{@errorName(err)});
+    defer if (!installed_index) idx_dir.deleteFile(repo.io, lock_path) catch |err| std.log.err("remove index lock: {s}", .{@errorName(err)});
     try worktree.writeIndex(repo, entries, index_lock);
     installed_index = true;
 }
+
+const PendingInstall = struct {
+    entry: worktree.Entry,
+    data: []u8,
+};
 
 fn appendEntry(repo: Repo, list: *std.ArrayList(worktree.Entry), path: []const u8, oid: objects.Oid, mode: u32, entry_stage: u2) !void {
     if (list.items.len >= worktree.max_entries) return error.TooManyFiles;
@@ -357,6 +365,15 @@ fn mergeTrees(
         new_index.deinit(repo.allocator);
     }
 
+    var pending_deletes: std.ArrayList([]const u8) = .empty;
+    defer pending_deletes.deinit(repo.allocator);
+
+    var pending_installs: std.ArrayList(PendingInstall) = .empty;
+    defer {
+        for (pending_installs.items) |item| repo.allocator.free(item.data);
+        pending_installs.deinit(repo.allocator);
+    }
+
     var bi: usize = 0;
     var oi: usize = 0;
     var ti: usize = 0;
@@ -397,12 +414,14 @@ fn mergeTrees(
         // Case 2: Ours unchanged from base -> take theirs.
         if (entrySame(o, b)) {
             if (t) |te| {
+                if (pending_installs.items.len >= worktree.max_entries) return error.TooManyFiles;
                 const data = try loadBlob(repo, te.oid);
-                defer repo.allocator.free(data);
-                try worktree.install(repo, te, data);
+                errdefer repo.allocator.free(data);
+                try pending_installs.append(repo.allocator, .{ .entry = te, .data = data });
                 try appendEntry(repo, &new_index, path, te.oid, te.mode, 0);
             } else {
-                try removeWorktreeFile(repo, path);
+                if (pending_deletes.items.len >= worktree.max_entries) return error.TooManyFiles;
+                try pending_deletes.append(repo.allocator, path);
             }
             continue;
         }
@@ -435,29 +454,31 @@ fn mergeTrees(
                 const is_bin = diff.isBinary(base_bytes) or diff.isBinary(ours_bytes) or diff.isBinary(theirs_bytes);
                 if (!is_bin and b != null) {
                     const merged = try mergeLines(repo.allocator, base_bytes, ours_bytes, theirs_bytes, ours_label, theirs_label);
-                    defer repo.allocator.free(merged.data);
+                    errdefer repo.allocator.free(merged.data);
 
                     const merged_mode = pickMergedMode(b, oe, te);
                     if (merged.conflicts == 0) {
+                        if (pending_installs.items.len >= worktree.max_entries) return error.TooManyFiles;
                         const merged_oid = try repo.storeObject(.blob, merged.data);
                         const merged_entry: worktree.Entry = .{
                             .path = path,
                             .oid = merged_oid,
                             .mode = merged_mode,
                         };
-                        try worktree.install(repo, merged_entry, merged.data);
+                        try pending_installs.append(repo.allocator, .{ .entry = merged_entry, .data = merged.data });
                         try appendEntry(repo, &new_index, path, merged_oid, merged_mode, 0);
                         continue;
                     }
 
                     // Text conflict: write conflict markers to worktree and record stages 1/2/3.
+                    if (pending_installs.items.len >= worktree.max_entries) return error.TooManyFiles;
                     total_conflicts = try std.math.add(usize, total_conflicts, 1);
                     const work_entry: worktree.Entry = .{
                         .path = path,
                         .oid = oe.oid,
                         .mode = merged_mode,
                     };
-                    try worktree.install(repo, work_entry, merged.data);
+                    try pending_installs.append(repo.allocator, .{ .entry = work_entry, .data = merged.data });
                     if (b) |be| try appendEntry(repo, &new_index, path, be.oid, be.mode, 1);
                     try appendEntry(repo, &new_index, path, oe.oid, oe.mode, 2);
                     try appendEntry(repo, &new_index, path, te.oid, te.mode, 3);
@@ -466,8 +487,9 @@ fn mergeTrees(
 
                 // Add/add text conflict: emit conflict markers in worktree and record stages 2/3.
                 if (!is_bin and b == null) {
+                    if (pending_installs.items.len >= worktree.max_entries) return error.TooManyFiles;
                     const merged = try mergeLines(repo.allocator, "", ours_bytes, theirs_bytes, ours_label, theirs_label);
-                    defer repo.allocator.free(merged.data);
+                    errdefer repo.allocator.free(merged.data);
 
                     total_conflicts = try std.math.add(usize, total_conflicts, 1);
                     const work_entry: worktree.Entry = .{
@@ -475,7 +497,7 @@ fn mergeTrees(
                         .oid = oe.oid,
                         .mode = oe.mode,
                     };
-                    try worktree.install(repo, work_entry, merged.data);
+                    try pending_installs.append(repo.allocator, .{ .entry = work_entry, .data = merged.data });
                     try appendEntry(repo, &new_index, path, oe.oid, oe.mode, 2);
                     try appendEntry(repo, &new_index, path, te.oid, te.mode, 3);
                     continue;
@@ -496,11 +518,19 @@ fn mergeTrees(
         if (o) |oe| {
             try appendEntry(repo, &new_index, path, oe.oid, oe.mode, 2);
         } else if (t) |te| {
+            if (pending_installs.items.len >= worktree.max_entries) return error.TooManyFiles;
             const data = try loadBlob(repo, te.oid);
-            defer repo.allocator.free(data);
-            try worktree.install(repo, te, data);
+            errdefer repo.allocator.free(data);
+            try pending_installs.append(repo.allocator, .{ .entry = te, .data = data });
             try appendEntry(repo, &new_index, path, te.oid, te.mode, 3);
         }
+    }
+
+    for (pending_deletes.items) |path| {
+        try removeWorktreeFile(repo, path);
+    }
+    for (pending_installs.items) |item| {
+        try worktree.install(repo, item.entry, item.data);
     }
 
     try writeIndexLocked(repo, new_index.items);
@@ -663,10 +693,6 @@ fn deleteGitFileIfExists(repo: Repo, name: []const u8) !void {
         error.FileNotFound => {},
         else => return err,
     };
-    repo.common.deleteFile(repo.io, name) catch |err| switch (err) {
-        error.FileNotFound => {},
-        else => return err,
-    };
 }
 
 /// Aborts an in-progress merge, removing merge metadata and hard-resetting to `HEAD`.
@@ -678,14 +704,7 @@ pub fn abortMerge(repo: Repo) !void {
         };
         break :blk true;
     };
-    const has_common_merge = if (has_git_merge) true else blk: {
-        _ = repo.common.statFile(repo.io, "MERGE_HEAD", .{}) catch |err| switch (err) {
-            error.FileNotFound => break :blk false,
-            else => return err,
-        };
-        break :blk true;
-    };
-    if (!has_common_merge) return error.NoMergeInProgress;
+    if (!has_git_merge) return error.NoMergeInProgress;
 
     const head_oid = try repo.resolve("HEAD");
     try deleteGitFileIfExists(repo, "MERGE_HEAD");

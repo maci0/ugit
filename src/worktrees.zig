@@ -2,6 +2,7 @@
 //! Linked worktree lifecycle: list, add, unlock, remove, and prune.
 const std = @import("std");
 const Repo = @import("Repo.zig");
+const config = @import("config.zig");
 const graph = @import("graph.zig");
 const mutate = @import("mutate.zig");
 const objects = @import("objects.zig");
@@ -59,9 +60,18 @@ fn splitAbsolutePath(path: []const u8) !struct { parent: []const u8, name: []con
     return .{ .parent = parent, .name = name };
 }
 
+fn isMainBare(repo: Repo) bool {
+    if (repo.is_bare) return true;
+    const cfg = repo.common.readFileAlloc(repo.io, "config", repo.allocator, .limited(64 * 1024)) catch return false;
+    defer repo.allocator.free(cfg);
+    const val = config.value(cfg, "core", "bare") orelse return false;
+    return std.ascii.eqlIgnoreCase(val, "true") or std.mem.eql(u8, val, "1") or std.ascii.eqlIgnoreCase(val, "yes") or std.ascii.eqlIgnoreCase(val, "on");
+}
+
 fn mainWorktreePath(repo: Repo, buf: *[std.Io.Dir.max_path_bytes]u8) ![]const u8 {
     const common_len = try repo.common.realPath(repo.io, buf);
     const common_path = buf[0..common_len];
+    if (isMainBare(repo)) return common_path;
     if (std.mem.endsWith(u8, common_path, "/.git")) {
         return stripGitSuffix(common_path);
     }
@@ -126,13 +136,15 @@ fn writeSmallFile(io: std.Io, dir: std.Io.Dir, name: []const u8, data: []const u
 
 fn isBranchCheckedOut(repo: Repo, branch_ref: []const u8) !bool {
     var branch_buf: [4096]u8 = undefined;
-    if (readHeadState(repo, repo.common, &branch_buf)) |main_head| {
-        if (main_head.branch) |b| {
-            if (std.mem.eql(u8, b, branch_ref)) return true;
+    if (!isMainBare(repo)) {
+        if (readHeadState(repo, repo.common, &branch_buf)) |main_head| {
+            if (main_head.branch) |b| {
+                if (std.mem.eql(u8, b, branch_ref)) return true;
+            }
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
         }
-    } else |err| switch (err) {
-        error.FileNotFound => {},
-        else => return err,
     }
 
     const worktrees_dir = repo.common.openDir(repo.io, "worktrees", .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
@@ -351,14 +363,15 @@ pub fn listPorcelainWithSep(repo: Repo, sep: u8, writer: *std.Io.Writer) !void {
     var main_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const main_path = try mainWorktreePath(repo, &main_buf);
 
+    const main_bare = isMainBare(repo);
     var branch_buf: [4096]u8 = undefined;
-    const main_head = try readHeadState(repo, repo.common, &branch_buf);
     const zero_oid: objects.Oid = @splat(0);
 
     try writer.print("worktree {s}{c}", .{ main_path, sep });
-    if (repo.is_bare) {
+    if (main_bare) {
         try writer.print("bare{c}", .{sep});
     } else {
+        const main_head = try readHeadState(repo, repo.common, &branch_buf);
         try writer.print("HEAD {s}{c}", .{ objects.formatOid(main_head.oid orelse zero_oid), sep });
         if (main_head.branch) |b| {
             try writer.print("branch {s}{c}", .{ b, sep });
@@ -438,10 +451,12 @@ pub fn branchWorktreePath(repo: Repo, ref_name: []const u8) !?[]u8 {
     const main_path = try mainWorktreePath(repo, &main_buf);
 
     var branch_buf: [4096]u8 = undefined;
-    const main_head = try readHeadState(repo, repo.common, &branch_buf);
-    if (main_head.branch) |b| {
-        if (std.mem.eql(u8, b, ref_name)) {
-            return try repo.allocator.dupe(u8, main_path);
+    if (!isMainBare(repo)) {
+        const main_head = try readHeadState(repo, repo.common, &branch_buf);
+        if (main_head.branch) |b| {
+            if (std.mem.eql(u8, b, ref_name)) {
+                return try repo.allocator.dupe(u8, main_path);
+            }
         }
     }
 
@@ -530,11 +545,9 @@ pub fn add(repo: Repo, path: []const u8, rev: ?[]const u8, opts: AddOptions) !vo
     const target_dir = try std.Io.Dir.cwd().openDir(repo.io, path, .{ .iterate = true });
     defer target_dir.close(repo.io);
 
-    if (target_dir.statFile(repo.io, ".git", .{ .follow_symlinks = false })) |_| {
-        return error.PathAlreadyExists;
-    } else |err| switch (err) {
-        error.FileNotFound => {},
-        else => return err,
+    {
+        var check_iter = target_dir.iterate();
+        if ((try check_iter.next(repo.io)) != null) return error.PathAlreadyExists;
     }
 
     var wt_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -571,7 +584,11 @@ pub fn add(repo: Repo, path: []const u8, rev: ?[]const u8, opts: AddOptions) !vo
 
     var committed = false;
     var created_git_file = false;
+    var created_branch_ref: ?[]const u8 = null;
     defer if (!committed) {
+        if (created_branch_ref) |ref_path| {
+            repo.deleteRef(ref_path) catch |err| std.log.err("cleanup worktree branch: {s}", .{@errorName(err)});
+        }
         if (created_git_file) {
             target_dir.deleteFile(repo.io, ".git") catch |err| std.log.err("cleanup worktree .git: {s}", .{@errorName(err)});
         }
@@ -598,6 +615,7 @@ pub fn add(repo: Repo, path: []const u8, rev: ?[]const u8, opts: AddOptions) !vo
                 var oid_buf: [41]u8 = undefined;
                 const oid_line = try std.mem.print(&oid_buf, "{s}\n", .{objects.formatOid(target_commit)});
                 try repo.write(ref_path, oid_line);
+                created_branch_ref = ref_path;
                 var head_buf: [4104]u8 = undefined;
                 const head_line = try std.mem.print(&head_buf, "ref: {s}\n", .{ref_path});
                 try writeSmallFile(repo.io, wt_meta, "HEAD", head_line, false);

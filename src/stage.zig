@@ -70,7 +70,8 @@ fn storeTreeFrame(repo: Repo, frame: *TreeFrame) !objects.Oid {
     var out: std.Io.Writer.Allocating = .init(repo.allocator);
     defer out.deinit();
     var mode_buf: [16]u8 = undefined;
-    for (frame.items.items) |item| {
+    for (frame.items.items, 0..) |item, i| {
+        if (i > 0 and std.mem.eql(u8, frame.items.items[i - 1].name, item.name)) return error.InvalidTree;
         const mode_str = try std.mem.print(&mode_buf, "{o}", .{item.mode});
         const entry_bytes = try std.math.add(usize, mode_str.len + 2 + 20, item.name.len);
         const next_total = try std.math.add(usize, out.written().len, entry_bytes);
@@ -95,6 +96,7 @@ pub fn writeTree(repo: Repo) !objects.Oid {
     }
 
     ensureSorted(idx.entries);
+    if (worktree.hasPathCollision(idx.entries)) return error.InvalidIndex;
 
     var frames: [max_tree_depth]TreeFrame = undefined;
     frames[0] = .{ .name = "", .items = .empty };
@@ -105,17 +107,11 @@ pub fn writeTree(repo: Repo) !objects.Oid {
 
     var dir_parts: [max_tree_depth][]const u8 = @splat("");
 
-    for (idx.entries, 0..) |entry, idx_i| {
+    for (idx.entries) |entry| {
+        if (entry.stage != 0) return error.UnmergedEntries;
         if (!worktree.validPath(entry.path)) return error.UnsafeTreePath;
         if (entry.mode != 0o100644 and entry.mode != 0o100755 and entry.mode != 0o120000 and entry.mode != 0o160000) {
             return error.UnsupportedTreeMode;
-        }
-        if (idx_i > 0) {
-            const prev = idx.entries[idx_i - 1].path;
-            if (std.mem.eql(u8, prev, entry.path)) return error.InvalidIndex;
-            if (entry.path.len > prev.len and std.mem.startsWith(u8, entry.path, prev) and entry.path[prev.len] == '/') {
-                return error.InvalidIndex;
-            }
         }
 
         var dir_count: usize = 0;
@@ -268,14 +264,7 @@ fn expandTree(repo: Repo, tree_oid: objects.Oid) ![]worktree.Entry {
     }
 
     std.mem.sort(worktree.Entry, result.items, {}, entryLess);
-    for (result.items, 0..) |entry, i| {
-        if (i == 0) continue;
-        const previous = result.items[i - 1].path;
-        if (std.mem.eql(u8, previous, entry.path)) return error.InvalidTree;
-        if (entry.path.len > previous.len and std.mem.startsWith(u8, entry.path, previous) and entry.path[previous.len] == '/') {
-            return error.InvalidTree;
-        }
-    }
+    if (worktree.hasPathCollision(result.items)) return error.InvalidTree;
     return result.toOwnedSlice(repo.allocator);
 }
 
@@ -327,10 +316,13 @@ pub fn readTree(repo: Repo, tree_rev: []const u8, update_worktree: bool, reset_w
         return;
     }
 
-    const index_lock = try repo.git.createFile(repo.io, "index.lock", .{ .exclusive = true });
+    var lock_buf: [4096]u8 = undefined;
+    const lock_path = try repo.indexLockPath(&lock_buf);
+    const idx_dir = repo.indexBaseDir();
+    const index_lock = try idx_dir.createFile(repo.io, lock_path, .{ .exclusive = true });
     defer index_lock.close(repo.io);
     var installed_index = false;
-    defer if (!installed_index) repo.git.deleteFile(repo.io, "index.lock") catch |err| std.log.err("remove index lock: {s}", .{@errorName(err)});
+    defer if (!installed_index) idx_dir.deleteFile(repo.io, lock_path) catch |err| std.log.err("remove index lock: {s}", .{@errorName(err)});
 
     const old_idx = try worktree.indexBorrowed(repo);
     defer old_idx.deinit(repo.allocator);

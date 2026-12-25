@@ -17,6 +17,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = false,
+        .sanitize_c = .trap,
     }) });
     b.step("test", "Run unit tests").dependOn(&b.addRunArtifact(tests).step);
 }

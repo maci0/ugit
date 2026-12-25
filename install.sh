@@ -28,12 +28,19 @@ if [ -n "${UGIT_VERSION:-}" ]; then
         *) TAG="v${TAG}" ;;
     esac
 else
-    TAG="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" | sed 's|.*/||')"
+    TAG="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" | sed 's|[?#].*||; s|/*$||; s|.*/||')"
     if [ -z "$TAG" ] || [ "$TAG" = "latest" ]; then
         echo "error: failed to resolve latest ugit release tag" >&2
         exit 1
     fi
 fi
+
+case "$TAG" in
+    *[!A-Za-z0-9._-]* | *..* | "" | v)
+        echo "error: invalid release tag '${TAG}'" >&2
+        exit 1
+        ;;
+esac
 
 ARCHIVE="ugit-${TAG}-${TARGET}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
@@ -42,7 +49,9 @@ TMP_DIR="$(mktemp -d)"
 cleanup() {
     rm -rf "$TMP_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 echo "Downloading ${ARCHIVE}..."
 curl -fsSL -o "${TMP_DIR}/${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
@@ -58,13 +67,16 @@ else
 fi
 
 mkdir -p "$INSTALL_DIR"
-tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$INSTALL_DIR" --strip-components=1 bin/ugit
-chmod 0755 "${INSTALL_DIR}/ugit"
+tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR" bin/ugit
+TMP_BIN="${INSTALL_DIR}/.ugit.tmp.$$"
+cp "${TMP_DIR}/bin/ugit" "$TMP_BIN"
+chmod 0755 "$TMP_BIN"
+mv -f "$TMP_BIN" "${INSTALL_DIR}/ugit"
 
 echo "Installed to ${INSTALL_DIR}/ugit"
 "${INSTALL_DIR}/ugit" --version
 
-case ":${PATH}:" in
+case ":${PATH:-}:" in
     *":${INSTALL_DIR}:"*) ;;
     *)
         echo "Note: add ${INSTALL_DIR} to your PATH:"

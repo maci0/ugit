@@ -78,6 +78,7 @@ pub fn describe(repo: Repo, args: []const []const u8, out: *std.Io.Writer) !void
     var name: []const u8 = "HEAD";
     var abbrev: usize = 7;
     for (args) |arg| {
+        if (arg.len == 0) return error.InvalidArguments;
         if (std.mem.startsWith(u8, arg, "--abbrev=")) {
             abbrev = try std.fmt.parseInt(usize, arg[9..], 10);
             if (abbrev == 0 or abbrev > 40) return error.InvalidArguments;
@@ -377,6 +378,7 @@ pub fn log(repo: Repo, args: []const []const u8, quote_path: bool, out: *std.Io.
             after_end_of_options = true;
             continue;
         }
+        if (arg.len == 0) return error.InvalidArguments;
         if (arg[0] != '-') {
             expression = arg;
         } else if (std.mem.eql(u8, arg, "--oneline")) {

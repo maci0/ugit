@@ -746,7 +746,7 @@ fn aheadBehindFastWalk(
                     if (old_color != 3 and new_color == 3) {
                         if (nodes.items[p_idx].flags.in_heap) {
                             non_common_in_heap -= 1;
-                            if (nodes.items[p_idx].flags.expanded) {
+                            if (nodes.items[p_idx].flags.expanded or !order_by_gen) {
                                 nodes.items[p_idx].flags.needs_repaint = true;
                                 repaint_in_heap += 1;
                             }
@@ -909,10 +909,8 @@ pub fn aheadBehind(repo: Repo, left: Oid, right: Oid) !AheadBehind {
                     if (old_color != 3 and new_color == 3) {
                         if (nodes.items[p_idx].in_heap) {
                             non_common_in_heap -= 1;
-                            if (nodes.items[p_idx].expanded) {
-                                nodes.items[p_idx].needs_repaint = true;
-                                repaint_in_heap += 1;
-                            }
+                            nodes.items[p_idx].needs_repaint = true;
+                            repaint_in_heap += 1;
                         } else if (nodes.items[p_idx].expanded) {
                             nodes.items[p_idx].in_heap = true;
                             nodes.items[p_idx].needs_repaint = true;

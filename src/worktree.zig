@@ -205,13 +205,33 @@ pub fn tree(repo: Repo, commit_or_tree_oid: objects.Oid) ![]Entry {
         }
     }
     std.mem.sort(Entry, result.items, {}, less);
-    for (result.items, 0..) |entry, i| {
-        if (i == 0) continue;
-        const previous = result.items[i - 1].path;
-        if (std.mem.eql(u8, previous, entry.path)) return error.InvalidTree;
-        if (std.mem.startsWith(u8, entry.path, previous) and entry.path.len > previous.len and entry.path[previous.len] == '/') return error.InvalidTree;
-    }
+    if (hasPathCollision(result.items)) return error.InvalidTree;
     return result.toOwnedSlice(repo.allocator);
+}
+
+fn compareDirPrefixToEntry(prefix: []const u8, entry: Entry) std.math.Order {
+    const min_len = @min(prefix.len, entry.path.len);
+    const ord = std.mem.order(u8, prefix[0..min_len], entry.path[0..min_len]);
+    if (ord != .eq) return ord;
+    if (entry.path.len == prefix.len) return .gt;
+    if (entry.path.len < prefix.len) return .gt;
+    return std.math.order('/', entry.path[prefix.len]);
+}
+
+/// Returns true if sorted `entries` contain duplicate paths or a file/directory prefix collision
+/// (such as `"foo"` alongside `"foo/baz"`, even when `"foo-bar"` sorts between them).
+pub fn hasPathCollision(entries: []const Entry) bool {
+    for (entries, 0..) |entry, i| {
+        if (i > 0 and std.mem.eql(u8, entries[i - 1].path, entry.path)) return true;
+        const next_idx = std.sort.lowerBound(Entry, entries[i + 1 ..], entry.path, compareDirPrefixToEntry);
+        if (next_idx < entries.len - (i + 1)) {
+            const cand = entries[i + 1 + next_idx].path;
+            if (cand.len > entry.path.len and std.mem.startsWith(u8, cand, entry.path) and cand[entry.path.len] == '/') {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 fn less(_: void, a: Entry, b: Entry) bool {
@@ -1220,11 +1240,11 @@ pub fn streamLsTree(
     defer repo.allocator.free(root_obj.data);
     if (root_obj.kind != .tree) return error.InvalidTree;
 
-    if (!recursive) {
+    if (!recursive or repo.objects_dir != null or repo.alt_objects != null) {
         var fast_out: FastOut = .{ .writer = writer };
         var sink: LsTreeSink = .{ .writer = &fast_out };
         var visited: usize = 0;
-        try streamLsTreeSubtree(repo, root_obj.data, "", false, false, name_only, quote_path, nul_terminated, &sink, &visited);
+        try streamLsTreeSubtree(repo, root_obj.data, "", recursive, false, name_only, quote_path, nul_terminated, &sink, &visited);
         try fast_out.flush();
         return;
     }
@@ -1766,13 +1786,16 @@ pub fn install(repo: Repo, entry: Entry, data: []const u8) !void {
     defer p.dir.close(repo.io);
     var temp_buf: [512]u8 = undefined;
     const temporary = std.mem.print(&temp_buf, ".ugit-{s}.lock", .{p.name}) catch return error.UnsafeTreePath;
+    var created_temp = false;
     var renamed = false;
-    defer if (!renamed) p.dir.deleteFile(repo.io, temporary) catch |err| std.log.err("remove worktree lock: {s}", .{@errorName(err)});
+    defer if (created_temp and !renamed) p.dir.deleteFile(repo.io, temporary) catch |err| std.log.err("remove worktree lock: {s}", .{@errorName(err)});
     if (entry.mode == 0o120000) {
         if (data.len == 0 or data.len > 4096 or std.mem.findScalar(u8, data, 0) != null) return error.InvalidSymlink;
         try p.dir.symLink(repo.io, data, temporary, .{});
+        created_temp = true;
     } else {
         const file = try p.dir.createFile(repo.io, temporary, .{ .exclusive = true });
+        created_temp = true;
         defer file.close(repo.io);
         try file.writeStreamingAll(repo.io, data);
         try file.setPermissions(repo.io, if (entry.mode == 0o100755) .fromMode(0o755) else .fromMode(0o644));
@@ -1866,6 +1889,21 @@ test "parseRootCacheTree accepts valid root TREE and rejects invalidated entries
     try std.testing.expect(parseRootCacheTree("\x00-1 3\n", 42) == null);
     // Non-root path component -> null
     try std.testing.expect(parseRootCacheTree("sub\x0042 0\n01234567890123456789", 42) == null);
+}
+
+test "hasPathCollision catches non-adjacent file-directory collisions" {
+    const zero: objects.Oid = @splat(0);
+    const colliding = [_]Entry{
+        .{ .path = "foo", .oid = zero, .mode = 0o100644 },
+        .{ .path = "foo-bar", .oid = zero, .mode = 0o100644 },
+        .{ .path = "foo/baz", .oid = zero, .mode = 0o100644 },
+    };
+    try std.testing.expect(hasPathCollision(&colliding));
+    const clean = [_]Entry{
+        .{ .path = "foo-bar", .oid = zero, .mode = 0o100644 },
+        .{ .path = "foo/baz", .oid = zero, .mode = 0o100644 },
+    };
+    try std.testing.expect(!hasPathCollision(&clean));
 }
 
 pub fn fileMode(repo: Repo, path: []const u8) !?u32 {

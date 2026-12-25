@@ -92,7 +92,10 @@ fn matchesCeiling(cur: []const u8, ceiling_env: ?[]const u8) bool {
     var it = std.mem.splitScalar(u8, raw, ':');
     while (it.next()) |entry| {
         const trimmed = std.mem.trimEnd(u8, entry, "/");
-        if (trimmed.len == 0) continue;
+        if (trimmed.len == 0) {
+            if (entry.len > 0 and std.mem.eql(u8, cur, "/")) return true;
+            continue;
+        }
         if (std.mem.eql(u8, cur, trimmed)) return true;
     }
     return false;
@@ -138,20 +141,18 @@ fn parseAlternateObjectDirs(
                 if (raw[i] == '\\' and i + 1 < raw.len) {
                     i += 1;
                 }
-                if (out_len < path_buf.len) {
-                    path_buf[out_len] = raw[i];
-                    out_len += 1;
-                }
+                if (out_len >= path_buf.len) return error.InvalidPath;
+                path_buf[out_len] = raw[i];
+                out_len += 1;
                 i += 1;
             }
             if (i < raw.len and raw[i] == '"') i += 1;
             if (i < raw.len and raw[i] == ':') i += 1;
         } else {
             while (i < raw.len and raw[i] != ':') {
-                if (out_len < path_buf.len) {
-                    path_buf[out_len] = raw[i];
-                    out_len += 1;
-                }
+                if (out_len >= path_buf.len) return error.InvalidPath;
+                path_buf[out_len] = raw[i];
+                out_len += 1;
                 i += 1;
             }
             if (i < raw.len and raw[i] == ':') i += 1;
@@ -211,7 +212,11 @@ pub fn openWithOptions(
             if (matchesCeiling(parent_slice, opts.ceiling_dirs_env)) break;
             cur = parent_slice;
             const cand_dir = std.Io.Dir.cwd().openDir(io, cur, .{ .iterate = true }) catch break;
-            if (openGitInDir(allocator, io, cand_dir) catch null) |cand_git| {
+            const maybe_git = openGitInDir(allocator, io, cand_dir) catch |err| {
+                cand_dir.close(io);
+                return err;
+            };
+            if (maybe_git) |cand_git| {
                 found_dir = cand_dir;
                 found_git = cand_git;
                 break;
@@ -347,12 +352,13 @@ pub fn invalidatePacks(self: Repo) void {
 }
 
 pub fn commitGraphLookup(self: Repo, oid: objects.Oid) !?commit_graph.CommitMeta {
+    if (self.objects_dir != null) return null;
     const cg = self.cg orelse return null;
     return cg.lookup(self.allocator, self.io, self.common, oid);
 }
 
 pub fn verifyPacks(self: Repo) !void {
-    return self.packs.verifyAll(self.allocator, self.io, self.common);
+    return self.packs.verifyAll(self.allocator, self.io, self.primaryPackBase());
 }
 
 /// Caller frees the returned data.
@@ -439,7 +445,9 @@ pub fn resolveExactRef(self: Repo, ref_name: []const u8) !objects.Oid {
 
 pub fn resolve(self: Repo, input: []const u8) !objects.Oid {
     const name = if (std.mem.endsWith(u8, input, "^{commit}")) input[0 .. input.len - 9] else input;
-    if (name.len == 40) return objects.parseOid(name);
+    if (name.len == 40) {
+        if (objects.parseOid(name)) |oid| return oid else |_| {}
+    }
     const prefixes = [_][]const u8{ "", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/" };
     var candidate_bufs: [prefixes.len][4096]u8 = undefined;
     var candidates: [prefixes.len]?[]const u8 = @splat(null);
@@ -497,37 +505,49 @@ pub fn resolve(self: Repo, input: []const u8) !objects.Oid {
         };
         if (hexadecimal) {
             var found: ?objects.Oid = null;
-            var dir_buf: [16]u8 = undefined;
-            const hex_dir_path = try std.mem.print(&dir_buf, "objects/{c}{c}", .{
-                std.ascii.toLower(name[0]),
-                std.ascii.toLower(name[1]),
-            });
-            const maybe_dir = self.common.openDir(self.io, hex_dir_path, .{ .iterate = true }) catch |err| switch (err) {
-                error.FileNotFound => null,
-                else => return err,
-            };
-            if (maybe_dir) |hex_dir| {
-                defer hex_dir.close(self.io);
-                var iterator = hex_dir.iterate();
-                var visits: usize = 0;
-                while (try iterator.next(self.io)) |entry| {
-                    visits += 1;
-                    if (visits > pack.max_pack_objects) return error.TooManyObjects;
-                    if (entry.kind != .file or entry.name.len != 38) continue;
-                    if (!std.ascii.eqlIgnoreCase(entry.name[0 .. name.len - 2], name[2..])) continue;
-                    var hex: [40]u8 = undefined;
-                    hex[0] = std.ascii.toLower(name[0]);
-                    hex[1] = std.ascii.toLower(name[1]);
-                    @memcpy(hex[2..], entry.name);
-                    const oid = objects.parseOid(&hex) catch continue;
-                    if (found) |existing| {
-                        if (!std.mem.eql(u8, &existing, &oid)) return error.AmbiguousObject;
-                    } else {
-                        found = oid;
+            const scanLoosePrefix = struct {
+                fn run(io: std.Io, base: std.Io.Dir, sub: []const u8, prefix_hex: []const u8, out: *?objects.Oid) !void {
+                    const maybe_dir = base.openDir(io, sub, .{ .iterate = true }) catch |err| switch (err) {
+                        error.FileNotFound => return,
+                        else => return err,
+                    };
+                    defer maybe_dir.close(io);
+                    var iterator = maybe_dir.iterate();
+                    var visits: usize = 0;
+                    while (try iterator.next(io)) |entry| {
+                        visits += 1;
+                        if (visits > pack.max_pack_objects) return error.TooManyObjects;
+                        if (entry.kind != .file or entry.name.len != 38) continue;
+                        if (!std.ascii.eqlIgnoreCase(entry.name[0 .. prefix_hex.len - 2], prefix_hex[2..])) continue;
+                        var hex: [40]u8 = undefined;
+                        hex[0] = std.ascii.toLower(prefix_hex[0]);
+                        hex[1] = std.ascii.toLower(prefix_hex[1]);
+                        @memcpy(hex[2..], entry.name);
+                        const oid = objects.parseOid(&hex) catch continue;
+                        if (out.*) |existing| {
+                            if (!std.mem.eql(u8, &existing, &oid)) return error.AmbiguousObject;
+                        } else {
+                            out.* = oid;
+                        }
                     }
                 }
+            }.run;
+
+            var dir_buf: [16]u8 = undefined;
+            const primary_sub = if (self.objects_dir != null)
+                try std.mem.print(&dir_buf, "{c}{c}", .{ std.ascii.toLower(name[0]), std.ascii.toLower(name[1]) })
+            else
+                try std.mem.print(&dir_buf, "objects/{c}{c}", .{ std.ascii.toLower(name[0]), std.ascii.toLower(name[1]) });
+            try scanLoosePrefix(self.io, self.primaryPackBase(), primary_sub, name, &found);
+            try self.packs.findPrefix(self.allocator, self.io, self.primaryPackBase(), name, &found);
+            if (self.alt_objects) |alts| {
+                var alt_buf: [4]u8 = undefined;
+                const alt_sub = try std.mem.print(&alt_buf, "{c}{c}", .{ std.ascii.toLower(name[0]), std.ascii.toLower(name[1]) });
+                for (alts.entries[0..alts.len]) |*e| {
+                    try scanLoosePrefix(self.io, e.dir, alt_sub, name, &found);
+                    try e.packs.findPrefix(self.allocator, self.io, e.dir, name, &found);
+                }
             }
-            try self.packs.findPrefix(self.allocator, self.io, self.common, name, &found);
             if (found) |oid| return oid;
         }
     }
@@ -719,10 +739,11 @@ pub fn refsWithSymrefsFiltered(self: Repo, prefixes: []const []const u8) ![]RefD
             if (!validPath(target)) continue;
             const resolved = self.resolveExactRef(target) catch continue;
             if (by_name.get(path)) |idx| {
+                const new_symref = try self.allocator.dupe(u8, target);
+                if (list.items[idx].symref) |old_s| self.allocator.free(old_s);
                 list.items[idx].oid = resolved;
                 list.items[idx].peeled_oid = null;
-                if (list.items[idx].symref) |old_s| self.allocator.free(old_s);
-                list.items[idx].symref = try self.allocator.dupe(u8, target);
+                list.items[idx].symref = new_symref;
             } else {
                 if (list.items.len >= max_refs) return error.TooManyRefs;
                 try list.ensureUnusedCapacity(self.allocator, 1);
@@ -1031,7 +1052,10 @@ pub fn allOids(self: Repo) ![]objects.Oid {
     defer seen.deinit(self.allocator);
     var out: std.ArrayList(objects.Oid) = .empty;
     errdefer out.deinit(self.allocator);
-    const dir = try self.common.openDir(self.io, "objects", .{ .iterate = true });
+    const dir = if (self.objects_dir) |od|
+        try od.openDir(self.io, ".", .{ .iterate = true })
+    else
+        try self.common.openDir(self.io, "objects", .{ .iterate = true });
     defer dir.close(self.io);
     var walker = try dir.walk(self.allocator);
     defer finishWalk(&walker, self.io);
@@ -1055,7 +1079,7 @@ pub fn allOids(self: Repo) ![]objects.Oid {
             }
         }
     }
-    try self.packs.collectOids(self.allocator, self.io, self.common, &seen, &out);
+    try self.packs.collectOids(self.allocator, self.io, self.primaryPackBase(), &seen, &out);
     return out.toOwnedSlice(self.allocator);
 }
 
@@ -1088,12 +1112,20 @@ pub fn finishWalk(walker: *std.Io.Dir.Walker, io: std.Io) void {
 }
 
 fn metadataDir(self: Repo, path: []const u8) std.Io.Dir {
-    if (std.mem.eql(u8, path, "HEAD") or std.mem.eql(u8, path, "index") or std.mem.eql(u8, path, "logs/HEAD")) return self.git;
+    if (std.mem.eql(u8, path, "HEAD") or
+        std.mem.eql(u8, path, "index") or
+        std.mem.eql(u8, path, "logs/HEAD") or
+        std.mem.eql(u8, path, "FETCH_HEAD") or
+        std.mem.eql(u8, path, "MERGE_HEAD") or
+        std.mem.eql(u8, path, "MERGE_MSG") or
+        std.mem.eql(u8, path, "MERGE_MODE") or
+        std.mem.eql(u8, path, "SQUASH_MSG") or
+        std.mem.eql(u8, path, "CHERRY_PICK_HEAD")) return self.git;
     return self.common;
 }
 
 pub fn hasPromisorPacks(self: Repo) !bool {
-    const dir = self.common.openDir(self.io, "objects/pack", .{ .iterate = true }) catch |err| switch (err) {
+    const dir = self.primaryPackBase().openDir(self.io, self.packs.pack_subpath, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => return err,
     };

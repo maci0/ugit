@@ -18,6 +18,7 @@ pub const Ref = struct { oid: objects.Oid, name: []const u8 };
 pub const PushOptions = struct {
     set_upstream: bool = false,
     dry_run: bool = false,
+    url_override: ?[]const u8 = null,
 };
 
 const PackRecord = struct {
@@ -66,20 +67,68 @@ fn requestWithContentType(
     content_type: []const u8,
     limit: usize,
 ) ![]u8 {
-    const uri = try std.Uri.parse(url);
-    if (!std.mem.eql(u8, uri.scheme, "https") and !std.mem.eql(u8, uri.scheme, "http")) return error.UnsupportedTransport;
-    if (uri.user != null or uri.password != null) return error.UnsupportedCredentials;
-    var req = try client.request(if (payload == null) .GET else .POST, uri, .{
-        .keep_alive = true,
-        .headers = .{ .content_type = .{ .override = content_type } },
-    });
-    defer req.deinit();
-    if (payload) |body| try req.sendBodyComplete(body) else try req.sendBodiless();
-    var header_buf: [8192]u8 = undefined;
-    var response = try req.receiveHead(&header_buf);
-    if (response.head.status != .ok) return error.HttpStatus;
-    var read_buf: [16384]u8 = undefined;
-    return response.reader(&read_buf).allocRemaining(allocator, .limited(limit));
+    var url_buf: [4096]u8 = @splat(0);
+    if (url.len == 0 or url.len > url_buf.len) return error.UnsupportedTransport;
+    @memcpy(url_buf[0..url.len], url);
+    var current_url: []const u8 = url_buf[0..url.len];
+    var current_payload = payload;
+    var started_https = false;
+
+    for (0..6) |hop| {
+        const uri = try std.Uri.parse(current_url);
+        const is_https = std.mem.eql(u8, uri.scheme, "https");
+        const is_http = std.mem.eql(u8, uri.scheme, "http");
+        if (!is_https and !is_http) return error.UnsupportedTransport;
+        if (uri.user != null or uri.password != null) return error.UnsupportedCredentials;
+        if (hop == 0) {
+            started_https = is_https;
+        } else if (started_https and !is_https) {
+            return error.InsecureRedirect;
+        }
+        var req = try client.request(if (current_payload == null) .GET else .POST, uri, .{
+            .keep_alive = true,
+            .redirect_behavior = .unhandled,
+            .headers = .{ .content_type = .{ .override = content_type } },
+        });
+        defer req.deinit();
+        if (current_payload) |body| try req.sendBodyComplete(body) else try req.sendBodiless();
+        var header_buf: [8192]u8 = undefined;
+        var response = try req.receiveHead(&header_buf);
+        switch (response.head.status) {
+            .ok => {
+                var read_buf: [16384]u8 = undefined;
+                return response.reader(&read_buf).allocRemaining(allocator, .limited(limit));
+            },
+            .moved_permanently, .found, .see_other, .temporary_redirect, .permanent_redirect => {
+                if (hop == 5) return error.TooManyRedirects;
+                const location = response.head.location orelse return error.HttpStatus;
+                if (response.head.status == .see_other or response.head.status == .moved_permanently or response.head.status == .found) {
+                    current_payload = null;
+                }
+                if (std.mem.startsWith(u8, location, "https://") or std.mem.startsWith(u8, location, "http://")) {
+                    if (location.len > url_buf.len) return error.UnsupportedTransport;
+                    @memcpy(url_buf[0..location.len], location);
+                    current_url = url_buf[0..location.len];
+                } else if (std.mem.startsWith(u8, location, "/")) {
+                    const host = switch (uri.host orelse return error.UnsupportedTransport) {
+                        .raw => |h| h,
+                        .percent_encoded => |h| h,
+                    };
+                    var next_buf: [4096]u8 = undefined;
+                    const next_url = if (uri.port) |p|
+                        std.mem.print(&next_buf, "{s}://{s}:{d}{s}", .{ uri.scheme, host, p, location }) catch return error.UnsupportedTransport
+                    else
+                        std.mem.print(&next_buf, "{s}://{s}{s}", .{ uri.scheme, host, location }) catch return error.UnsupportedTransport;
+                    @memcpy(url_buf[0..next_url.len], next_url);
+                    current_url = url_buf[0..next_url.len];
+                } else {
+                    return error.UnsupportedTransport;
+                }
+            },
+            else => return error.HttpStatus,
+        }
+    }
+    return error.TooManyRedirects;
 }
 
 /// Caller frees the returned body.
@@ -121,6 +170,7 @@ pub const FetchOptions = struct {
     no_tags: bool = false,
     refspecs: []const []const u8 = &.{},
     output: ?*std.Io.Writer = null,
+    head_symref_out: ?*?[]u8 = null,
 };
 
 const PlannedRef = struct {
@@ -154,6 +204,13 @@ pub fn fetchWithOptions(repo: Repo, url: []const u8, remote: []const u8, opts: F
     defer repo.allocator.free(advertise_url);
     const bytes = try request(&client, repo.allocator, advertise_url, null, max_advertisement_bytes);
     defer repo.allocator.free(bytes);
+    if (opts.head_symref_out) |out_sym| {
+        if (findHeadSymref(bytes)) |sym| {
+            out_sym.* = try repo.allocator.dupe(u8, sym);
+        } else {
+            out_sym.* = null;
+        }
+    }
     const refs = try advertisement(repo.allocator, bytes);
     defer repo.allocator.free(refs);
 
@@ -181,9 +238,11 @@ pub fn fetchWithOptions(repo: Repo, url: []const u8, remote: []const u8, opts: F
                 const dst_prefix = dst_raw[0 .. dst_raw.len - 1];
                 for (refs) |ref| {
                     if (!std.mem.startsWith(u8, ref.name, src_prefix)) continue;
+                    if (planned.items.len >= Repo.max_refs) return error.TooManyRefs;
                     const suffix = ref.name[src_prefix.len..];
                     const dst = try repo.allocator.print("{s}{s}", .{ dst_prefix, suffix });
                     errdefer repo.allocator.free(dst);
+                    if (!std.mem.startsWith(u8, dst, "refs/") or !Repo.validRef(dst)) return error.InvalidRef;
                     try planned.append(repo.allocator, .{
                         .dst = dst,
                         .oid = ref.oid,
@@ -196,9 +255,11 @@ pub fn fetchWithOptions(repo: Repo, url: []const u8, remote: []const u8, opts: F
                 const src_norm = try normalizeSrcRef(&src_buf, src_raw);
                 for (refs) |ref| {
                     if (!std.mem.eql(u8, ref.name, src_raw) and !std.mem.eql(u8, ref.name, src_norm)) continue;
+                    if (planned.items.len >= Repo.max_refs) return error.TooManyRefs;
                     const dst = if (dst_raw.len > 0) blk: {
                         var dst_buf: [4096]u8 = undefined;
                         const norm = try normalizeDstRef(&dst_buf, dst_raw);
+                        if (!std.mem.startsWith(u8, norm, "refs/") or !Repo.validRef(norm)) return error.InvalidRef;
                         break :blk try repo.allocator.dupe(u8, norm);
                     } else try repo.allocator.dupe(u8, "FETCH_HEAD");
                     errdefer repo.allocator.free(dst);
@@ -215,8 +276,10 @@ pub fn fetchWithOptions(repo: Repo, url: []const u8, remote: []const u8, opts: F
     } else {
         for (refs) |ref| {
             if (std.mem.startsWith(u8, ref.name, "refs/heads/")) {
+                if (planned.items.len >= Repo.max_refs) return error.TooManyRefs;
                 const dst = try repo.allocator.print("refs/remotes/{s}/{s}", .{ remote, ref.name[11..] });
                 errdefer repo.allocator.free(dst);
+                if (!Repo.validRef(dst)) return error.InvalidRef;
                 try planned.append(repo.allocator, .{
                     .dst = dst,
                     .oid = ref.oid,
@@ -224,8 +287,10 @@ pub fn fetchWithOptions(repo: Repo, url: []const u8, remote: []const u8, opts: F
                     .is_tag = false,
                 });
             } else if (!opts.no_tags and std.mem.startsWith(u8, ref.name, "refs/tags/")) {
+                if (planned.items.len >= Repo.max_refs) return error.TooManyRefs;
                 const dst = try repo.allocator.dupe(u8, ref.name);
                 errdefer repo.allocator.free(dst);
+                if (!Repo.validRef(dst)) return error.InvalidRef;
                 try planned.append(repo.allocator, .{
                     .dst = dst,
                     .oid = ref.oid,
@@ -236,26 +301,37 @@ pub fn fetchWithOptions(repo: Repo, url: []const u8, remote: []const u8, opts: F
         }
     }
 
-    var wanted: std.ArrayList(objects.Oid) = .empty;
-    defer wanted.deinit(repo.allocator);
-    for (planned.items) |item| {
-        if (try repo.hasObject(item.oid)) continue;
-        try wanted.append(repo.allocator, item.oid);
+    const should_download = !opts.dry_run or repo.objects_dir != null;
+    if (should_download) {
+        var wanted: std.ArrayList(objects.Oid) = .empty;
+        defer wanted.deinit(repo.allocator);
+        for (planned.items) |item| {
+            if (try repo.hasObject(item.oid)) continue;
+            try wanted.append(repo.allocator, item.oid);
+        }
+        if (wanted.items.len > 0) {
+            const config = try repo.read("config");
+            defer repo.allocator.free(config);
+            const section = try repo.allocator.print("remote \"{s}\"", .{remote});
+            defer repo.allocator.free(section);
+            const filter = config_file.value(config, section, "partialclonefilter");
+            const filtered = if (filter) |value| std.mem.eql(u8, value, "blob:none") else false;
+            try download(&client, repo, base, wanted.items, bytes, filtered, true);
+        }
     }
-    if (wanted.items.len > 0) {
-        const config = try repo.read("config");
-        defer repo.allocator.free(config);
-        const section = try repo.allocator.print("remote \"{s}\"", .{remote});
-        defer repo.allocator.free(section);
-        const filter = config_file.value(config, section, "partialclonefilter");
-        const filtered = if (filter) |value| std.mem.eql(u8, value, "blob:none") else false;
-        try download(&client, repo, base, wanted.items, bytes, filtered, true);
-    }
+
+    var fetch_head_buf: std.Io.Writer.Allocating = .init(repo.allocator);
+    defer fetch_head_buf.deinit();
 
     const zero_oid: objects.Oid = @splat(0);
     for (planned.items) |item| {
-        if (!try repo.hasObject(item.oid)) return error.UnknownObject;
-        if (std.mem.eql(u8, item.dst, "FETCH_HEAD")) continue;
+        if (should_download and !try repo.hasObject(item.oid)) return error.UnknownObject;
+        if (std.mem.eql(u8, item.dst, "FETCH_HEAD")) {
+            if (!opts.dry_run) {
+                try fetch_head_buf.writer.print("{s}\t\t{s}\n", .{ objects.formatOid(item.oid), base });
+            }
+            continue;
+        }
         const old_oid: ?objects.Oid = repo.resolve(item.dst) catch |err| switch (err) {
             error.UnknownRef => null,
             else => return err,
@@ -263,11 +339,18 @@ pub fn fetchWithOptions(repo: Repo, url: []const u8, remote: []const u8, opts: F
         if (old_oid) |old| {
             if (std.mem.eql(u8, &old, &item.oid)) continue;
         }
+        var is_ff = true;
+        if (old_oid) |old| {
+            if (should_download) {
+                is_ff = graph.contains(repo, old, item.oid) catch false;
+                if (!is_ff and !item.forced) return error.NonFastForward;
+            }
+        }
         const flag: u8 = if (old_oid == null)
             '*'
         else if (item.is_tag)
             't'
-        else if (item.forced)
+        else if (!is_ff)
             '+'
         else
             ' ';
@@ -285,6 +368,9 @@ pub fn fetchWithOptions(repo: Repo, url: []const u8, remote: []const u8, opts: F
             var line_buf: [41]u8 = undefined;
             try repo.write(item.dst, try std.mem.print(&line_buf, "{s}\n", .{objects.formatOid(item.oid)}));
         }
+    }
+    if (!opts.dry_run and fetch_head_buf.written().len > 0) {
+        try repo.write("FETCH_HEAD", fetch_head_buf.written());
     }
 
     if (opts.prune and opts.refspecs.len == 0) {
@@ -856,15 +942,20 @@ pub fn lsRemote(
 }
 
 fn findHeadSymref(bytes: []const u8) ?[]const u8 {
-    // Capabilities follow the first NUL byte in the advertisement payload.
-    const nul = std.mem.findScalar(u8, bytes, 0) orelse return null;
-    const end = std.mem.findScalarPos(u8, bytes, nul + 1, '\n') orelse bytes.len;
-    var caps = std.mem.tokenizeScalar(u8, bytes[nul + 1 .. end], ' ');
-    while (caps.next()) |cap| {
-        if (std.mem.startsWith(u8, cap, "symref=HEAD:")) {
-            const sym = cap["symref=HEAD:".len..];
-            if (sym.len > 0) return sym;
+    var reader: PacketReader = .{ .bytes = bytes, .offset = 0 };
+    for (0..max_packets) |_| {
+        const line = (reader.next() catch return null) orelse return null;
+        if (line.len == 0 or std.mem.startsWith(u8, line, "# service=")) continue;
+        const nul = std.mem.findScalar(u8, line, 0) orelse return null;
+        const caps_raw = std.mem.trimEnd(u8, line[nul + 1 ..], "\r\n");
+        var caps = std.mem.tokenizeScalar(u8, caps_raw, ' ');
+        while (caps.next()) |cap| {
+            if (std.mem.startsWith(u8, cap, "symref=HEAD:")) {
+                const sym = cap["symref=HEAD:".len..];
+                if (sym.len > 0 and Repo.validRef(sym)) return sym;
+            }
         }
+        return null;
     }
     return null;
 }
@@ -1159,7 +1250,7 @@ fn collectPushObjects(
                     break;
                 },
             }
-        }
+        } else return error.TagChainTooDeep;
     }
 
     var header: graph.CommitHeader = undefined;
@@ -1350,11 +1441,13 @@ pub fn push(
         break :blk config_file.value(cfg, branch_section, "remote") orelse "origin";
     } else "origin";
 
-    const url: []const u8 = if (named_remote) |remote_name| blk: {
+    const url: []const u8 = if (opts.url_override) |ov|
+        ov
+    else if (named_remote) |remote_name| blk: {
         if (!validRemoteName(remote_name)) return error.InvalidRemote;
         const section = try repo.allocator.print("remote \"{s}\"", .{remote_name});
         defer repo.allocator.free(section);
-        break :blk config_file.value(cfg, section, "url") orelse return error.UnknownRemote;
+        break :blk config_file.value(cfg, section, "pushurl") orelse config_file.value(cfg, section, "url") orelse return error.UnknownRemote;
     } else remote_arg orelse return error.UnknownRemote;
 
     var specs: std.ArrayList(PushSpec) = .empty;

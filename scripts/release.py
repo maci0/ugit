@@ -28,7 +28,12 @@ def version():
     match = re.search(r'^\s*\.version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"', text, re.MULTILINE)
     if match is None:
         raise ValueError('build.zig.zon must contain a stable semantic version')
-    return match[1]
+    ver = match[1]
+    update_text = (ROOT / 'src' / 'update.zig').read_text()
+    update_match = re.search(r'^\s*pub const current_version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"', update_text, re.MULTILINE)
+    if update_match is None or update_match[1] != ver:
+        raise ValueError(f'src/update.zig current_version does not match build.zig.zon ({ver})')
+    return ver
 
 
 def asset_name(profile):

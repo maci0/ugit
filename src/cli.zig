@@ -153,13 +153,17 @@ pub fn parse(argv: []const []const u8) ParseError!Invocation {
                 } else {
                     return error.InvalidArguments;
                 }
+            } else if (key.len > "url..insteadOf".len and
+                std.ascii.startsWithIgnoreCase(key, "url.") and
+                std.ascii.endsWithIgnoreCase(key, ".insteadOf"))
+            {
+                // Accepted url.<base>.insteadOf override.
             } else {
                 return error.InvalidArguments;
             }
-            if (config_override_count < config_overrides.len) {
-                config_overrides[config_override_count] = .{ .key = key, .value = val };
-                config_override_count += 1;
-            }
+            if (config_override_count >= config_overrides.len) return error.InvalidArguments;
+            config_overrides[config_override_count] = .{ .key = key, .value = val };
+            config_override_count += 1;
             index += 2;
         } else {
             break;

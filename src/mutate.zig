@@ -52,19 +52,35 @@ fn hasTrackedDescendant(entries: []const worktree.Entry, dir_path: []const u8) b
 fn installInDir(repo: Repo, dir: std.Io.Dir, name: []const u8, entry: worktree.Entry, data: []const u8) !void {
     var temp_buf: [512]u8 = undefined;
     const temporary = std.mem.print(&temp_buf, ".ugit-{s}.lock", .{name}) catch return error.UnsafeTreePath;
+    var created_temp = false;
     var renamed = false;
-    defer if (!renamed) dir.deleteFile(repo.io, temporary) catch |err| std.log.err("remove worktree lock: {s}", .{@errorName(err)});
+    defer if (created_temp and !renamed) dir.deleteFile(repo.io, temporary) catch |err| std.log.err("remove worktree lock: {s}", .{@errorName(err)});
     if (entry.mode == 0o120000) {
         if (data.len == 0 or data.len > 4096 or std.mem.findScalar(u8, data, 0) != null) return error.InvalidSymlink;
         try dir.symLink(repo.io, data, temporary, .{});
+        created_temp = true;
     } else {
         const file = try dir.createFile(repo.io, temporary, .{ .exclusive = true });
+        created_temp = true;
         defer file.close(repo.io);
         try file.writeStreamingAll(repo.io, data);
         try file.setPermissions(repo.io, if (entry.mode == 0o100755) .fromMode(0o755) else .fromMode(0o644));
     }
     try dir.rename(temporary, dir, name, repo.io);
     renamed = true;
+}
+
+fn pruneEmptyParents(repo: Repo, path: []const u8) void {
+    var current = path;
+    var depth: usize = 0;
+    while (depth < 256) : (depth += 1) {
+        const slash = std.mem.findScalarLast(u8, current, '/') orelse break;
+        const dir_path = current[0..slash];
+        const p = worktree.parent(repo, dir_path, false) catch break;
+        defer p.dir.close(repo.io);
+        p.dir.deleteDir(repo.io, p.name) catch break;
+        current = dir_path;
+    }
 }
 
 fn installWithCache(repo: Repo, dir_cache: *worktree.DirCache, entry: worktree.Entry, data: []const u8) !void {
@@ -90,10 +106,13 @@ fn copyStatMeta(dst: *worktree.Entry, src: worktree.Entry) void {
 }
 
 pub fn reset(repo: Repo, oid: objects.Oid, hard: bool, update_head: bool) !void {
-    const index_lock = try repo.git.createFile(repo.io, "index.lock", .{ .exclusive = true });
+    var lock_buf: [4096]u8 = undefined;
+    const lock_path = try repo.indexLockPath(&lock_buf);
+    const idx_dir = repo.indexBaseDir();
+    const index_lock = try idx_dir.createFile(repo.io, lock_path, .{ .exclusive = true });
     defer index_lock.close(repo.io);
     var installed_index = false;
-    defer if (!installed_index) repo.git.deleteFile(repo.io, "index.lock") catch |err| std.log.err("remove index lock: {s}", .{@errorName(err)});
+    defer if (!installed_index) idx_dir.deleteFile(repo.io, lock_path) catch |err| std.log.err("remove index lock: {s}", .{@errorName(err)});
     const previous_head = repo.resolve("HEAD") catch |err| switch (err) {
         error.UnknownRef => @as(objects.Oid, @splat(0)),
         else => return err,
@@ -166,6 +185,7 @@ pub fn reset(repo: Repo, oid: objects.Oid, hard: bool, update_head: bool) !void 
     }
 
     // Pass 2: remove files present in old index but absent from target tree.
+    var removed_any = false;
     {
         var ti: usize = 0;
         var oi: usize = 0;
@@ -192,9 +212,15 @@ pub fn reset(repo: Repo, oid: objects.Oid, hard: bool, update_head: bool) !void 
                         error.FileNotFound => {},
                         else => return err,
                     };
+                    pruneEmptyParents(repo, prev.path);
+                    removed_any = true;
                 },
             }
         }
+    }
+    if (removed_any) {
+        dir_cache.deinit();
+        dir_cache = worktree.DirCache.init(repo);
     }
 
     // Pass 3: install new or changed files from target tree.

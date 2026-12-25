@@ -353,6 +353,7 @@ pub const Matcher = struct {
         var result = initial;
         for (set.rules) |rule| {
             if (rule.dir_only and !directory) continue;
+            if ((!rule.negate) == result) continue;
             if (rule.pattern.len > 4096) return error.IgnorePatternTooLong;
             for (rule.pattern, 0..) |c, i| pat_lower_buf[i] = std.ascii.toLower(c);
             const pat_lower = pat_lower_buf[0..rule.pattern.len];

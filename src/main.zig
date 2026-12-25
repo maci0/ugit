@@ -4,7 +4,8 @@ const cli = @import("cli.zig");
 
 pub fn main(init: std.process.Init) !void {
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
-    var invocation = cli.parse(argv[1..]) catch |err| {
+    const cli_args: []const []const u8 = if (argv.len > 1) argv[1..] else &.{};
+    var invocation = cli.parse(cli_args) catch |err| {
         std.debug.print("ugit: {s}\n", .{@errorName(err)});
         std.process.exit(128);
     };
@@ -49,10 +50,18 @@ pub fn main(init: std.process.Init) !void {
         if (tok.len > 0) invocation.github_token_env = tok;
     }
     if (init.environ_map.get("GIT_CONFIG_COUNT")) |cnt_str| {
-        const cnt = std.fmt.parseInt(usize, cnt_str, 10) catch 0;
-        const limit = @min(cnt, 16);
+        const cnt = std.fmt.parseInt(usize, cnt_str, 10) catch {
+            std.debug.print("fatal: bogus count in GIT_CONFIG_COUNT\n", .{});
+            std.process.exit(128);
+        };
+        var env_ovs: [32]cli.ConfigOverride = @splat(.{ .key = "", .value = "" });
+        var env_count: usize = 0;
         var ci: usize = 0;
-        while (ci < limit and invocation.config_override_count < invocation.config_overrides.len) : (ci += 1) {
+        while (ci < cnt) : (ci += 1) {
+            if (env_count + invocation.config_override_count >= invocation.config_overrides.len) {
+                std.debug.print("fatal: too many config overrides\n", .{});
+                std.process.exit(128);
+            }
             var kbuf: [32]u8 = undefined;
             var vbuf: [32]u8 = undefined;
             const kname = std.mem.print(&kbuf, "GIT_CONFIG_KEY_{d}", .{ci}) catch continue;
@@ -60,9 +69,20 @@ pub fn main(init: std.process.Init) !void {
             const k = init.environ_map.get(kname) orelse continue;
             const v = init.environ_map.get(vname) orelse "";
             if (k.len > 0) {
-                invocation.config_overrides[invocation.config_override_count] = .{ .key = k, .value = v };
-                invocation.config_override_count += 1;
+                env_ovs[env_count] = .{ .key = k, .value = v };
+                env_count += 1;
             }
+        }
+        // Prepend GIT_CONFIG_COUNT entries before CLI -c overrides so -c takes higher precedence.
+        if (env_count > 0) {
+            const cli_count = invocation.config_override_count;
+            var idx: usize = cli_count;
+            while (idx > 0) {
+                idx -= 1;
+                invocation.config_overrides[idx + env_count] = invocation.config_overrides[idx];
+            }
+            @memcpy(invocation.config_overrides[0..env_count], env_ovs[0..env_count]);
+            invocation.config_override_count = env_count + cli_count;
         }
     }
     var buffer: [32768]u8 = undefined;
@@ -74,7 +94,7 @@ pub fn main(init: std.process.Init) !void {
             error.InvalidObject, error.InvalidPack, error.InvalidIndex, error.InvalidPackChecksum, error.InvalidIndexChecksum, error.InvalidTree, error.InvalidCommit => std.debug.print("fatal: corrupt repository ({s})\n", .{@errorName(err)}),
             else => std.debug.print("fatal: {s}\n", .{@errorName(err)}),
         }
-        std.process.exit(if (err == error.ConfigNotFound) 1 else 128);
+        std.process.exit(128);
     };
     try writer.interface.flush();
     if (code != 0) std.process.exit(code);

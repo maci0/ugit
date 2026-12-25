@@ -146,6 +146,9 @@ class ReleaseTests(unittest.TestCase):
         self.git('config', 'commit.gpgsign', 'false')
         self.git('config', 'tag.gpgsign', 'false')
         (self.directory / 'build.zig.zon').write_text('.{ .name = .ugit,\n .version = "0.1.0",\n}\n')
+        src = self.directory / 'src'
+        src.mkdir(parents=True, exist_ok=True)
+        (src / 'update.zig').write_text('pub const current_version = "0.1.0";\n')
         notes = self.directory / 'docs/releases'
         notes.mkdir(parents=True)
         (notes / 'v0.1.0.md').write_text('release notes\n')
@@ -168,6 +171,13 @@ class ReleaseTests(unittest.TestCase):
             release.check_tag('v0.1.0')
             with self.assertRaisesRegex(ValueError, 'match build.zig.zon'):
                 release.check_tag('v0.2.0')
+
+    def test_update_version_mismatch_rejected(self):
+        self.tag_repository()
+        (self.directory / 'src' / 'update.zig').write_text('pub const current_version = "0.9.9";\n')
+        with patch.object(release, 'ROOT', self.directory):
+            with self.assertRaisesRegex(ValueError, 'current_version'):
+                release.version()
 
     def test_lightweight_tag_rejected(self):
         self.tag_repository()

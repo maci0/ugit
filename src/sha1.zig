@@ -70,7 +70,7 @@ pub const Sha1 = struct {
             pos = need;
         }
 
-        while (pos + block_length <= input.len) : (pos += block_length) {
+        while (input.len - pos >= block_length) : (pos += block_length) {
             self.compress(input[pos..][0..block_length]);
         }
 

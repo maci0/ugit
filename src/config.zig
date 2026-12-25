@@ -1,6 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-only
 const std = @import("std");
 
+fn sectionHeaderMatches(header_inner: []const u8, target_section: []const u8) bool {
+    const h = std.mem.trim(u8, header_inner, " \t");
+    const t = std.mem.trim(u8, target_section, " \t");
+    const h_q1 = std.mem.findScalar(u8, h, '"');
+    const t_q1 = std.mem.findScalar(u8, t, '"');
+    if (h_q1 == null and t_q1 == null) {
+        return std.ascii.eqlIgnoreCase(h, t);
+    }
+    if (h_q1 != null and t_q1 != null) {
+        const h_sec = std.mem.trim(u8, h[0..h_q1.?], " \t");
+        const t_sec = std.mem.trim(u8, t[0..t_q1.?], " \t");
+        if (!std.ascii.eqlIgnoreCase(h_sec, t_sec)) return false;
+        const h_q2 = std.mem.findScalarLast(u8, h, '"') orelse return false;
+        const t_q2 = std.mem.findScalarLast(u8, t, '"') orelse return false;
+        if (h_q2 <= h_q1.? or t_q2 <= t_q1.?) return false;
+        return std.mem.eql(u8, h[h_q1.? + 1 .. h_q2], t[t_q1.? + 1 .. t_q2]);
+    }
+    return false;
+}
+
 /// Borrows a scalar value from config; caller retains the config bytes.
 pub fn value(config: []const u8, section: []const u8, key: []const u8) ?[]const u8 {
     var active = false;
@@ -10,13 +30,17 @@ pub fn value(config: []const u8, section: []const u8, key: []const u8) ?[]const 
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0 or line[0] == '#' or line[0] == ';') continue;
         if (line[0] == '[') {
-            active = std.mem.endsWith(u8, line, "]") and std.mem.eql(u8, line[1 .. line.len - 1], section);
+            active = std.mem.endsWith(u8, line, "]") and sectionHeaderMatches(line[1 .. line.len - 1], section);
             continue;
         }
         if (!active) continue;
         const name, const raw_value = std.mem.cutScalar(u8, line, '=') orelse continue;
         if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, name, " \t"), key)) {
-            result = std.mem.trim(u8, raw_value, " \t");
+            var val = std.mem.trim(u8, raw_value, " \t");
+            if (val.len >= 2 and val[0] == '"' and val[val.len - 1] == '"') {
+                val = val[1 .. val.len - 1];
+            }
+            result = val;
         }
     }
     return result;
@@ -50,11 +74,23 @@ pub fn parseEntries(allocator: std.mem.Allocator, config: []const u8) ![]Entry {
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0 or line[0] == '#' or line[0] == ';') continue;
         if (line[0] == '[') {
-            if (!std.mem.endsWith(u8, line, "]")) continue;
+            if (!std.mem.endsWith(u8, line, "]")) {
+                sec_name = "";
+                sub_name = null;
+                continue;
+            }
             const inner = std.mem.trim(u8, line[1 .. line.len - 1], " \t");
             if (std.mem.findScalar(u8, inner, '"')) |q1| {
-                const q2 = std.mem.findScalarLast(u8, inner, '"') orelse continue;
-                if (q2 <= q1) continue;
+                const q2 = std.mem.findScalarLast(u8, inner, '"') orelse {
+                    sec_name = "";
+                    sub_name = null;
+                    continue;
+                };
+                if (q2 <= q1) {
+                    sec_name = "";
+                    sub_name = null;
+                    continue;
+                }
                 sec_name = std.mem.trim(u8, inner[0..q1], " \t");
                 sub_name = inner[q1 + 1 .. q2];
             } else {
@@ -100,11 +136,13 @@ pub fn parseEntries(allocator: std.mem.Allocator, config: []const u8) ![]Entry {
 /// Sets or appends `key = val` in Git config text. Caller frees returned bytes.
 pub fn setOrAdd(allocator: std.mem.Allocator, config: []const u8, full_key: []const u8, new_val: []const u8, add_only: bool) ![]u8 {
     if (std.mem.findAny(u8, new_val, "\r\n\x00") != null) return error.InvalidConfig;
+    if (std.mem.findAny(u8, full_key, "\r\n\x00") != null) return error.InvalidArguments;
     const first = std.mem.findScalar(u8, full_key, '.') orelse return error.InvalidArguments;
     const last = std.mem.findScalarLast(u8, full_key, '.') orelse return error.InvalidArguments;
     const sec = full_key[0..first];
     const var_name = full_key[last + 1 ..];
     if (sec.len == 0 or var_name.len == 0) return error.InvalidArguments;
+    if (std.mem.findAny(u8, sec, "[]\"") != null or std.mem.findAny(u8, var_name, "=[]\"") != null) return error.InvalidArguments;
 
     var header_buf: [4096]u8 = undefined;
     const header = if (first == last)
@@ -116,7 +154,6 @@ pub fn setOrAdd(allocator: std.mem.Allocator, config: []const u8, full_key: []co
     errdefer out.deinit();
 
     var in_section = false;
-    var found_section = false;
     var replaced = false;
     var lines = std.mem.splitScalar(u8, config, '\n');
     while (lines.next()) |raw| {
@@ -124,13 +161,12 @@ pub fn setOrAdd(allocator: std.mem.Allocator, config: []const u8, full_key: []co
         if (is_last_empty) break;
         const trimmed = std.mem.trim(u8, raw, " \t\r");
         if (trimmed.len > 0 and trimmed[0] == '[') {
-            if (in_section and add_only and !replaced) {
+            if (in_section and !replaced) {
                 try out.writer.print("\t{s} = {s}\n", .{ var_name, new_val });
                 replaced = true;
             }
             const inner = if (std.mem.endsWith(u8, trimmed, "]")) trimmed[1 .. trimmed.len - 1] else "";
-            in_section = std.mem.eql(u8, inner, header);
-            if (in_section) found_section = true;
+            in_section = inner.len > 0 and sectionHeaderMatches(inner, header);
             try out.writer.print("{s}\n", .{raw});
             continue;
         }
@@ -146,7 +182,7 @@ pub fn setOrAdd(allocator: std.mem.Allocator, config: []const u8, full_key: []co
         try out.writer.print("{s}\n", .{raw});
     }
     if (!replaced) {
-        if (!found_section) {
+        if (!in_section) {
             try out.writer.print("[{s}]\n", .{header});
         }
         try out.writer.print("\t{s} = {s}\n", .{ var_name, new_val });
@@ -159,4 +195,17 @@ test "config values preserve subsection names and select last value" {
     try std.testing.expectEqualStrings("second", value("[core]\n x = first\n x = second\n", "core", "x") orelse return error.MissingValue);
     try std.testing.expectEqualStrings("a=b", value("[core]\n X = a=b \r\n x\n", "core", "x") orelse return error.MissingValue);
     try std.testing.expect(value("[other]\n x = no\n", "core", "x") == null);
+    // Section name is case-insensitive while subsection name is case-sensitive.
+    try std.testing.expectEqualStrings("upper", value("[REMOTE \"Origin\"]\n url = upper\n", "remote \"Origin\"", "url") orelse return error.MissingValue);
+    try std.testing.expect(value("[REMOTE \"Origin\"]\n url = upper\n", "remote \"origin\"", "url") == null);
+}
+
+test "setOrAdd inserts into matching section before next header and rejects control chars" {
+    const allocator = std.testing.allocator;
+    const base = "[core]\n\tbare = false\n[other]\n\tflag = true\n";
+    const updated = try setOrAdd(allocator, base, "core.autocrlf", "input", false);
+    defer allocator.free(updated);
+    try std.testing.expectEqualStrings("input", value(updated, "core", "autocrlf") orelse return error.MissingValue);
+    try std.testing.expectEqualStrings("true", value(updated, "other", "flag") orelse return error.MissingValue);
+    try std.testing.expectError(error.InvalidArguments, setOrAdd(allocator, base, "core.bad\n[evil]", "x", false));
 }

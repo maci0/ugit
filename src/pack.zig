@@ -1128,9 +1128,10 @@ pub fn find(allocator: std.mem.Allocator, io: std.Io, git: std.Io.Dir, oid: obje
         visited += 1;
         if (visited > max_packs) return error.TooManyPacks;
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".idx")) continue;
-        const opened_idx = try openIndex(allocator, io, dir, entry.name, inline_index_max_bytes);
+        var opened_idx = try openIndex(allocator, io, dir, entry.name, inline_index_max_bytes, false);
         defer {
             if (opened_idx.index) |buf| allocator.free(buf);
+            if (opened_idx.idx_mmap) |*mm| mm.destroy(io);
             if (opened_idx.idx_file) |f| f.close(io);
         }
         var name_buf: [256]u8 = undefined;

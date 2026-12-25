@@ -263,7 +263,7 @@ const PrecodeTable = DirectTable(7);
 const FixedLitTable = DirectTable(9);
 const FixedDstTable = DirectTable(5);
 const DynLitTable = TwoLevelTable(9, 512);
-const DynDstTable = TwoLevelTable(7, 256);
+const DynDstTable = TwoLevelTable(7, 640);
 
 fn buildDirectTable(
     comptime table_bits: u4,
@@ -699,7 +699,7 @@ fn decodeDynamicBlock(br: *BitReader, output: []u8, out_pos: *usize) InflateErro
     var lit_table: DynLitTable = undefined;
     try buildTwoLevelTable(9, 512, &lit_table, code_lengths[0..hlit], false, true);
     var dst_table: DynDstTable = undefined;
-    try buildTwoLevelTable(7, 256, &dst_table, code_lengths[hlit .. hlit + hdist], true, true);
+    try buildTwoLevelTable(7, 640, &dst_table, code_lengths[hlit .. hlit + hdist], true, true);
     try decodeHuffmanBlock(DynLitTable, DynDstTable, br, &lit_table, &dst_table, output, out_pos);
 }
 

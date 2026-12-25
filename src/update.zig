@@ -6,7 +6,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-pub const current_version = "0.6.0";
+pub const current_version = "0.6.1";
 const default_repo = "maci0/ugit";
 const release_api_url = "https://api.github.com/repos/" ++ default_repo ++ "/releases/latest";
 
@@ -110,49 +110,62 @@ pub fn compareVersions(running: []const u8, tag: []const u8) std.math.Order {
     return .eq;
 }
 
+fn isValidDnsHost(host: []const u8) bool {
+    if (host.len == 0 or host.len > max_host_len) return false;
+    if (host[0] == '.' or host[host.len - 1] == '.') return false;
+    var prev_dot = false;
+    for (host) |ch| {
+        if (ch == '.') {
+            if (prev_dot) return false;
+            prev_dot = true;
+        } else if (std.ascii.isAlphanumeric(ch) or ch == '-') {
+            prev_dot = false;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
 fn asciiLabelSuffix(host: []const u8, suffix: []const u8) bool {
     if (host.len <= suffix.len) return false;
     const prefix_len = host.len - suffix.len;
     if (host[prefix_len - 1] != '.') return false;
-    for (host[0 .. prefix_len - 1]) |ch| {
-        if (ch >= 0x80) return false;
-    }
     return std.ascii.eqlIgnoreCase(host[prefix_len..], suffix);
 }
 
 fn hostTrusted(host: []const u8) bool {
-    if (host.len == 0 or host.len > max_host_len) return false;
+    if (!isValidDnsHost(host)) return false;
     if (std.ascii.eqlIgnoreCase(host, "github.com")) return true;
     return asciiLabelSuffix(host, "githubusercontent.com") or asciiLabelSuffix(host, "github.com");
 }
 
-/// Requires `https://`, no userinfo/whitespace/backslash, and a `github.com`,
-/// `*.github.com`, or `*.githubusercontent.com` host.
+/// Requires `https://`, no userinfo/whitespace/backslash, valid DNS host/port,
+/// and a `github.com`, `*.github.com`, or `*.githubusercontent.com` host.
 pub fn trustedGithubUrl(url: []const u8) bool {
     const prefix = "https://";
     if (!std.ascii.startsWithIgnoreCase(url, prefix)) return false;
     const rest = url[prefix.len..];
     if (rest.len == 0) return false;
-    var slash: usize = rest.len;
+    var auth_end: usize = rest.len;
     var colon_at: ?usize = null;
     for (rest, 0..) |ch, i| {
         if (ch == '@' or ch == '\\' or ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n') return false;
-        if (ch == '/') {
-            if (slash == rest.len) slash = i;
+        if (ch == '/' or ch == '?' or ch == '#') {
+            if (auth_end == rest.len) auth_end = i;
         } else if (ch == ':') {
-            if (slash == rest.len) {
+            if (auth_end == rest.len) {
                 if (colon_at != null) return false;
                 colon_at = i;
             }
         }
     }
-    const authority = rest[0..slash];
+    const authority = rest[0..auth_end];
     const host = if (colon_at) |c| blk: {
         const port = authority[c + 1 ..];
         if (port.len == 0 or port.len > 5) return false;
-        for (port) |p| {
-            if (p < '0' or p > '9') return false;
-        }
+        const port_num = std.fmt.parseInt(u16, port, 10) catch return false;
+        if (port_num == 0) return false;
         break :blk authority[0..c];
     } else authority;
     return hostTrusted(host);
@@ -307,10 +320,12 @@ pub fn extractUgitFromTarGz(allocator: std.mem.Allocator, archive_gz: []const u8
     var in_reader = std.Io.Reader.fixed(archive_gz);
     var window_buf: [std.compress.flate.max_window_len]u8 = undefined;
     var decomp = std.compress.flate.Decompress.init(&in_reader, .gzip, &window_buf);
-    var tar_out: std.Io.Writer.Allocating = .init(allocator);
-    defer tar_out.deinit();
-    _ = decomp.reader.streamRemaining(&tar_out.writer) catch return error.InvalidArchive;
-    const tar = tar_out.written();
+    const tar = decomp.reader.allocRemaining(allocator, .limited(max_tar_bytes + 1)) catch |err| switch (err) {
+        error.StreamTooLong => return error.ArchiveTooLarge,
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidArchive,
+    };
+    defer allocator.free(tar);
     if (tar.len > max_tar_bytes) return error.ArchiveTooLarge;
 
     var pos: usize = 0;
@@ -537,6 +552,10 @@ test "trustedGithubUrl accepts official GitHub hosts and rejects spoofed or non-
     try std.testing.expect(!trustedGithubUrl("https://evilgithub.com/maci0/ugit"));
     try std.testing.expect(!trustedGithubUrl("https://user@github.com/maci0/ugit"));
     try std.testing.expect(!trustedGithubUrl("https://github.com/maci0/ugit bad"));
+    try std.testing.expect(!trustedGithubUrl("https://evil.com?.github.com/x"));
+    try std.testing.expect(!trustedGithubUrl("https://evil.com#.github.com/x"));
+    try std.testing.expect(!trustedGithubUrl("https://evil.com\\@github.com/x"));
+    try std.testing.expect(!trustedGithubUrl("https://github.com:99999/maci0/ugit"));
 }
 
 test "parseSha256Sidecar, verifySha256, and extractUgitFromTarGz round-trip in memory" {
