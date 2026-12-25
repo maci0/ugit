@@ -20,8 +20,9 @@ const max_fsck_links: usize = 2000000;
 const max_commit_message_bytes: usize = 1024 * 1024;
 const max_batch_check_lines: usize = 100_000;
 
-fn orderFast(a: []const u8, b: []const u8) std.math.Order {
+inline fn orderFast(a: []const u8, b: []const u8) std.math.Order {
     const n = @min(a.len, b.len);
+    if (n > 0 and a[0] != b[0]) return if (a[0] < b[0]) .lt else .gt;
     var i: usize = 0;
     while (i + 16 <= n) : (i += 16) {
         const va: @Vector(16, u8) = a[i..][0..16].*;
@@ -294,6 +295,17 @@ fn hashOpenFile(io: std.Io, file: std.Io.File, expected_size: u64) !objects.Oid 
     return sha.finalResult();
 }
 
+noinline fn hashWorktreeEntry(io: std.Io, dir: std.Io.Dir, name: []const u8, stat: FastStat) !objects.Oid {
+    if (stat.kind == .sym_link) {
+        var link_buf: [4096]u8 = undefined;
+        const length = try dir.readLink(io, name, &link_buf);
+        return try objects.hash(.blob, link_buf[0..length]);
+    }
+    const file = try dir.openFile(io, name, .{});
+    defer file.close(io);
+    return try hashOpenFile(io, file, stat.size);
+}
+
 fn inspectTrackedInDir(
     io: std.Io,
     dir: std.Io.Dir,
@@ -330,15 +342,7 @@ fn inspectTrackedInDir(
             continue;
         }
         const oid = computed_oid orelse blk: {
-            const hashed = if (stat.kind == .sym_link) hash_blk: {
-                var link_buf: [4096]u8 = undefined;
-                const length = try dir.readLink(io, name, &link_buf);
-                break :hash_blk try objects.hash(.blob, link_buf[0..length]);
-            } else hash_blk: {
-                const file = try dir.openFile(io, name, .{});
-                defer file.close(io);
-                break :hash_blk try hashOpenFile(io, file, stat.size);
-            };
+            const hashed = try hashWorktreeEntry(io, dir, name, stat);
             computed_oid = hashed;
             break :blk hashed;
         };

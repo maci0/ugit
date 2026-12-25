@@ -1169,17 +1169,18 @@ pub fn tags(repo: Repo, args: []const []const u8, out: *std.Io.Writer) !void {
         const active_prefixes = prefixes[0..prefix_count];
         const ref_details = try repo.refsWithSymrefsFiltered(active_prefixes);
         defer repo.freeRefDetails(ref_details);
-        const EntryWithTime = struct {
-            ref: Repo.RefDetail,
-            time: ?i64,
-        };
-        var filtered: std.ArrayList(EntryWithTime) = .empty;
-        defer filtered.deinit(repo.allocator);
-        for (ref_details) |ref| {
-            const ts: ?i64 = if (sort_mode == .committerdate_desc) try refCommitterTime(repo, ref) else null;
-            try filtered.append(repo.allocator, .{ .ref = ref, .time = ts });
-        }
+        const emit_count = @min(limit, ref_details.len);
         if (sort_mode == .committerdate_desc) {
+            const EntryWithTime = struct {
+                ref: Repo.RefDetail,
+                time: ?i64,
+            };
+            var filtered = try std.ArrayList(EntryWithTime).initCapacity(repo.allocator, ref_details.len);
+            defer filtered.deinit(repo.allocator);
+            for (ref_details) |ref| {
+                const ts = try refCommitterTime(repo, ref);
+                filtered.appendAssumeCapacity(.{ .ref = ref, .time = ts });
+            }
             std.mem.sort(EntryWithTime, filtered.items, {}, struct {
                 fn less(_: void, a: EntryWithTime, b: EntryWithTime) bool {
                     const at = a.time orelse 0;
@@ -1188,17 +1189,29 @@ pub fn tags(repo: Repo, args: []const []const u8, out: *std.Io.Writer) !void {
                     return std.mem.order(u8, a.ref.name, b.ref.name) == .lt;
                 }
             }.less);
+            for (filtered.items[0..emit_count]) |item| {
+                try writeFormattedRef(repo, cfg, item.ref, true, item.time, spec, out);
+            }
         } else {
-            std.mem.sort(EntryWithTime, filtered.items, {}, struct {
-                fn less(_: void, a: EntryWithTime, b: EntryWithTime) bool {
-                    return std.mem.order(u8, a.ref.name, b.ref.name) == .lt;
+            var already_sorted = true;
+            if (ref_details.len > 1) {
+                for (0..ref_details.len - 1) |idx| {
+                    if (std.mem.order(u8, ref_details[idx].name, ref_details[idx + 1].name) == .gt) {
+                        already_sorted = false;
+                        break;
+                    }
                 }
-            }.less);
-        }
-        const emit_count = @min(limit, filtered.items.len);
-        const has_cached_time = sort_mode == .committerdate_desc;
-        for (filtered.items[0..emit_count]) |item| {
-            try writeFormattedRef(repo, cfg, item.ref, has_cached_time, item.time, spec, out);
+            }
+            if (!already_sorted) {
+                std.mem.sort(Repo.RefDetail, ref_details, {}, struct {
+                    fn less(_: void, a: Repo.RefDetail, b: Repo.RefDetail) bool {
+                        return std.mem.order(u8, a.name, b.name) == .lt;
+                    }
+                }.less);
+            }
+            for (ref_details[0..emit_count]) |ref| {
+                try writeFormattedRef(repo, cfg, ref, false, null, spec, out);
+            }
         }
         return;
     }

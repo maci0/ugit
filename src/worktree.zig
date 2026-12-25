@@ -91,29 +91,10 @@ inline fn validSegment(seg: []const u8) bool {
     return true;
 }
 
-pub fn validPath(path: []const u8) bool {
+fn validPathSlow(path: []const u8) bool {
     if (path.len == 0 or path.len > 4096 or path[0] == '/') return false;
-    const v_zero: @Vector(16, u8) = @splat(0);
-    const v_bslash: @Vector(16, u8) = @splat('\\');
-    const v_slash: @Vector(16, u8) = @splat('/');
     var seg_start: usize = 0;
-    var i: usize = 0;
-    while (i + 16 <= path.len) {
-        const chunk: @Vector(16, u8) = path[i..][0..16].*;
-        const bad: u16 = @bitCast((chunk == v_zero) | (chunk == v_bslash));
-        if (bad != 0) return false;
-        var slashes: u16 = @bitCast(chunk == v_slash);
-        while (slashes != 0) {
-            const bit = @ctz(slashes);
-            const slash_pos = i + @as(usize, bit);
-            if (!validSegment(path[seg_start..slash_pos])) return false;
-            seg_start = slash_pos + 1;
-            slashes &= slashes - 1;
-        }
-        i += 16;
-    }
-    while (i < path.len) : (i += 1) {
-        const b = path[i];
+    for (path, 0..) |b, i| {
         if (b == 0 or b == '\\') return false;
         if (b == '/') {
             if (!validSegment(path[seg_start..i])) return false;
@@ -121,6 +102,48 @@ pub fn validPath(path: []const u8) bool {
         }
     }
     return validSegment(path[seg_start..]);
+}
+
+pub fn validPath(path: []const u8) bool {
+    if (path.len == 0 or path.len > 4096 or path[0] == '/' or path[path.len - 1] == '/') return false;
+    const v_zero: @Vector(16, u8) = @splat(0);
+    const v_bslash: @Vector(16, u8) = @splat('\\');
+    const v_slash: @Vector(16, u8) = @splat('/');
+    const v_dot: @Vector(16, u8) = @splat('.');
+    var prev_slash: u16 = 1;
+    var bad_vec: @Vector(16, bool) = @splat(false);
+    var susp_acc: u16 = 0;
+    var i: usize = 0;
+    while (i + 16 <= path.len) : (i += 16) {
+        const chunk: @Vector(16, u8) = path[i..][0..16].*;
+        bad_vec = bad_vec | (chunk == v_zero) | (chunk == v_bslash);
+        const slashes: u16 = @bitCast(chunk == v_slash);
+        const dots: u16 = @bitCast(chunk == v_dot);
+        susp_acc |= ((slashes << 1) | prev_slash) & (slashes | dots);
+        prev_slash = slashes >> 15;
+    }
+    if (i < path.len and path.len >= 16) {
+        const tail_start = path.len - 16;
+        const tail_prev: u16 = @intFromBool(path[tail_start - 1] == '/');
+        const chunk: @Vector(16, u8) = path[tail_start..][0..16].*;
+        bad_vec = bad_vec | (chunk == v_zero) | (chunk == v_bslash);
+        const slashes: u16 = @bitCast(chunk == v_slash);
+        const dots: u16 = @bitCast(chunk == v_dot);
+        susp_acc |= ((slashes << 1) | tail_prev) & (slashes | dots);
+        i = path.len;
+    }
+    if (@reduce(.Or, bad_vec)) return false;
+    var prev_is_slash = prev_slash != 0;
+    while (i < path.len) : (i += 1) {
+        const b = path[i];
+        if (b == 0 or b == '\\') return false;
+        if (prev_is_slash and (b == '/' or b == '.')) {
+            susp_acc = 1;
+        }
+        prev_is_slash = (b == '/');
+    }
+    if (susp_acc != 0) return validPathSlow(path);
+    return true;
 }
 
 /// Caller releases the returned entries with free.
@@ -508,49 +531,64 @@ fn parseRootCacheTree(ext_data: []const u8, expected_entries: usize) ?objects.Oi
     return ext_data[nl + 1 ..][0..20].*;
 }
 
-fn validateAndCheckQuote(path: []const u8, quote_path: bool) !bool {
-    if (path.len == 0 or path.len > 4096 or path[0] == '/') return error.UnsafeTreePath;
+fn validateAndCheckQuoteImpl(comptime quote_path: bool, path: []const u8) !bool {
+    if (path.len == 0 or path.len > 4096 or path[0] == '/' or path[path.len - 1] == '/') return error.UnsafeTreePath;
     const v_zero: @Vector(16, u8) = @splat(0);
     const v_bslash: @Vector(16, u8) = @splat('\\');
     const v_slash: @Vector(16, u8) = @splat('/');
+    const v_dot: @Vector(16, u8) = @splat('.');
     const v_32: @Vector(16, u8) = @splat(32);
     const v_127: @Vector(16, u8) = @splat(127);
     const v_quote: @Vector(16, u8) = @splat('"');
-    var seg_start: usize = 0;
-    var needs_quote = false;
+    var prev_slash: u16 = 1;
+    var bad_vec: @Vector(16, bool) = @splat(false);
+    var susp_acc: u16 = 0;
+    var quote_vec: @Vector(16, bool) = @splat(false);
     var i: usize = 0;
-    while (i + 16 <= path.len) {
+    while (i + 16 <= path.len) : (i += 16) {
         const chunk: @Vector(16, u8) = path[i..][0..16].*;
-        const bad: u16 = @bitCast((chunk == v_zero) | (chunk == v_bslash));
-        if (bad != 0) return error.UnsafeTreePath;
-        var slashes: u16 = @bitCast(chunk == v_slash);
-        while (slashes != 0) {
-            const bit = @ctz(slashes);
-            const slash_pos = i + @as(usize, bit);
-            if (!validSegment(path[seg_start..slash_pos])) return error.UnsafeTreePath;
-            seg_start = slash_pos + 1;
-            slashes &= slashes - 1;
-        }
-        if (!needs_quote) {
-            const hi_mask = if (quote_path) (chunk >= v_127) else (chunk == v_127);
-            const q = (chunk < v_32) | hi_mask | (chunk == v_quote);
-            if (@reduce(.Or, q)) needs_quote = true;
-        }
-        i += 16;
+        bad_vec = bad_vec | (chunk == v_zero) | (chunk == v_bslash);
+        const slashes: u16 = @bitCast(chunk == v_slash);
+        const dots: u16 = @bitCast(chunk == v_dot);
+        susp_acc |= ((slashes << 1) | prev_slash) & (slashes | dots);
+        prev_slash = slashes >> 15;
+        const hi_mask = if (quote_path) (chunk >= v_127) else (chunk == v_127);
+        quote_vec = quote_vec | (chunk < v_32) | hi_mask | (chunk == v_quote);
     }
+    if (i < path.len and path.len >= 16) {
+        const tail_start = path.len - 16;
+        const tail_prev: u16 = @intFromBool(path[tail_start - 1] == '/');
+        const chunk: @Vector(16, u8) = path[tail_start..][0..16].*;
+        bad_vec = bad_vec | (chunk == v_zero) | (chunk == v_bslash);
+        const slashes: u16 = @bitCast(chunk == v_slash);
+        const dots: u16 = @bitCast(chunk == v_dot);
+        susp_acc |= ((slashes << 1) | tail_prev) & (slashes | dots);
+        const hi_mask = if (quote_path) (chunk >= v_127) else (chunk == v_127);
+        quote_vec = quote_vec | (chunk < v_32) | hi_mask | (chunk == v_quote);
+        i = path.len;
+    }
+    if (@reduce(.Or, bad_vec)) return error.UnsafeTreePath;
     const lut = if (quote_path) &quote_lut_ascii else &quote_lut_utf8;
     var qmask: u8 = 0;
+    var prev_is_slash = prev_slash != 0;
     while (i < path.len) : (i += 1) {
         const b = path[i];
         if (b == 0 or b == '\\') return error.UnsafeTreePath;
-        if (b == '/') {
-            if (!validSegment(path[seg_start..i])) return error.UnsafeTreePath;
-            seg_start = i + 1;
+        if (prev_is_slash and (b == '/' or b == '.')) {
+            susp_acc = 1;
         }
+        prev_is_slash = (b == '/');
         qmask |= lut[b];
     }
-    if (!validSegment(path[seg_start..])) return error.UnsafeTreePath;
-    return needs_quote or (qmask != 0);
+    if (susp_acc != 0 and !validPathSlow(path)) return error.UnsafeTreePath;
+    return @reduce(.Or, quote_vec) or (qmask != 0);
+}
+
+fn validateAndCheckQuote(path: []const u8, quote_path: bool) !bool {
+    return if (quote_path)
+        validateAndCheckQuoteImpl(true, path)
+    else
+        validateAndCheckQuoteImpl(false, path);
 }
 
 fn writeQuotedBody(out: *std.Io.Writer, path: []const u8, quote_path: bool) !void {
@@ -972,6 +1010,12 @@ const LsTreeSubTask = struct {
     needs_quote: bool,
 };
 
+const LsTreeOutputSpan = struct {
+    worker_id: u8 = 0,
+    start: usize = 0,
+    len: usize = 0,
+};
+
 const LsTreeWorkContext = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -979,7 +1023,8 @@ const LsTreeWorkContext = struct {
     git: std.Io.Dir,
     common: std.Io.Dir,
     tasks: []const LsTreeSubTask,
-    outputs: []std.ArrayList(u8),
+    outputs: []LsTreeOutputSpan,
+    worker_bufs: *[2]std.ArrayList(u8),
     name_only: bool,
     quote_path: bool,
     nul_terminated: bool,
@@ -1106,9 +1151,9 @@ fn streamLsTreeSubtree(
         }
     }
 
-    var path_buf: [4097]u8 = @splat(0);
     if (prefix.len > 4096) return error.UnsafeTreePath;
-    if (prefix.len > 0) objects.copyBytes(path_buf[0..prefix.len], prefix);
+    var path_buf: [4097]u8 = undefined;
+    objects.copyBytes(path_buf[0..prefix.len], prefix);
     const term: u8 = if (nul_terminated) 0 else '\n';
 
     while (depth > 0) {
@@ -1181,7 +1226,9 @@ fn formatTwoPartPath(buf: *[4096]u8, parent_name: []const u8, name: []const u8) 
     return buf[0..total];
 }
 
-fn lsTreeWorkerRun(ctx: *LsTreeWorkContext, repo: Repo, visited: *usize) !void {
+fn lsTreeWorkerRun(ctx: *LsTreeWorkContext, repo: Repo, worker_id: u8, visited: *usize) !void {
+    const out_buf = &ctx.worker_bufs[worker_id];
+    var sink: LsTreeSink = .{ .list = .{ .allocator = ctx.allocator, .buf = out_buf } };
     var prefix_buf: [4096]u8 = undefined;
     for (0..ctx.tasks.len) |_| {
         const idx = ctx.next_task.fetchAdd(1, .seq_cst);
@@ -1191,9 +1238,7 @@ fn lsTreeWorkerRun(ctx: *LsTreeWorkContext, repo: Repo, visited: *usize) !void {
         const obj = try repo.object(task.oid);
         defer repo.allocator.free(obj.data);
         if (obj.kind != .tree) return error.InvalidTree;
-        var out_list: std.ArrayList(u8) = .empty;
-        errdefer out_list.deinit(ctx.allocator);
-        var sink: LsTreeSink = .{ .list = .{ .allocator = ctx.allocator, .buf = &out_list } };
+        const start = out_buf.items.len;
         try streamLsTreeSubtree(
             repo,
             obj.data,
@@ -1206,7 +1251,11 @@ fn lsTreeWorkerRun(ctx: *LsTreeWorkContext, repo: Repo, visited: *usize) !void {
             &sink,
             visited,
         );
-        ctx.outputs[idx] = out_list;
+        ctx.outputs[idx] = .{
+            .worker_id = worker_id,
+            .start = start,
+            .len = out_buf.items.len - start,
+        };
     }
 }
 
@@ -1222,7 +1271,7 @@ fn lsTreeBgWorkerRun(ctx: *LsTreeWorkContext, visited: *usize) !void {
         .packs = &worker_packs,
         .cg = null,
     };
-    try lsTreeWorkerRun(ctx, worker_repo, visited);
+    try lsTreeWorkerRun(ctx, worker_repo, 1, visited);
 }
 
 /// Streams `ls-tree` output directly to `writer` using a bounded stack and fixed path buffer
@@ -1404,11 +1453,14 @@ pub fn streamLsTree(
         return;
     }
 
-    const outputs = try repo.allocator.alloc(std.ArrayList(u8), sub_tasks.items.len);
-    @memset(outputs, .empty);
+    const outputs = try repo.allocator.alloc(LsTreeOutputSpan, sub_tasks.items.len);
+    @memset(outputs, .{});
+    defer repo.allocator.free(outputs);
+
+    var worker_bufs: [2]std.ArrayList(u8) = .{ .empty, .empty };
     defer {
-        for (outputs) |*buf| buf.deinit(repo.allocator);
-        repo.allocator.free(outputs);
+        worker_bufs[0].deinit(repo.allocator);
+        worker_bufs[1].deinit(repo.allocator);
     }
 
     var ctx: LsTreeWorkContext = .{
@@ -1419,6 +1471,7 @@ pub fn streamLsTree(
         .common = repo.common,
         .tasks = sub_tasks.items,
         .outputs = outputs,
+        .worker_bufs = &worker_bufs,
         .name_only = name_only,
         .quote_path = quote_path,
         .nul_terminated = nul_terminated,
@@ -1428,7 +1481,7 @@ pub fn streamLsTree(
     var main_visited: usize = emit_entries.items.len;
     var bg_visited: usize = 0;
     var worker = repo.io.async(lsTreeBgWorkerRun, .{ &ctx, &bg_visited });
-    const main_res = lsTreeWorkerRun(&ctx, repo, &main_visited);
+    const main_res = lsTreeWorkerRun(&ctx, repo, 0, &main_visited);
     const bg_res = worker.await(repo.io);
     try main_res;
     try bg_res;
@@ -1438,7 +1491,8 @@ pub fn streamLsTree(
     var leaf_buf: [4096]u8 = undefined;
     for (emit_entries.items) |entry| {
         if (entry.sub_idx) |si| {
-            try fast_out.writeAll(outputs[si].items);
+            const span = outputs[si];
+            try fast_out.writeAll(worker_bufs[span.worker_id].items[span.start..][0..span.len]);
         } else {
             try fast_out.flush();
             const full_path = try formatTwoPartPath(&leaf_buf, entry.parent_name, entry.name);

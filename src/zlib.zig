@@ -484,7 +484,7 @@ noinline fn decodeHuffmanBlock(
         const in_fast_end = local_br.input.len - 8;
         const out_fast_end = output.len - 258;
         while (local_br.pos <= in_fast_end and pos <= out_fast_end) {
-            if (local_br.nbits < 15) local_br.refillFast();
+            if (local_br.nbits < 56) local_br.refillFast();
             const entry = lit_table.peekPrimary(local_br.bits);
             if (entry < 0x1000) {
                 const code_len: u6 = @truncate(entry & 0x0f);
@@ -492,14 +492,31 @@ noinline fn decodeHuffmanBlock(
                 local_br.nbits -= code_len;
                 output[pos] = @truncate(entry >> 4);
                 pos += 1;
-                if (local_br.nbits >= 9) {
-                    const entry2 = lit_table.peekPrimary(local_br.bits);
-                    if (entry2 < 0x1000) {
-                        const code_len2: u6 = @truncate(entry2 & 0x0f);
-                        local_br.bits >>= code_len2;
-                        local_br.nbits -= code_len2;
-                        output[pos] = @truncate(entry2 >> 4);
+
+                const entry2 = lit_table.peekPrimary(local_br.bits);
+                if (entry2 < 0x1000) {
+                    const code_len2: u6 = @truncate(entry2 & 0x0f);
+                    local_br.bits >>= code_len2;
+                    local_br.nbits -= code_len2;
+                    output[pos] = @truncate(entry2 >> 4);
+                    pos += 1;
+
+                    const entry3 = lit_table.peekPrimary(local_br.bits);
+                    if (entry3 < 0x1000) {
+                        const code_len3: u6 = @truncate(entry3 & 0x0f);
+                        local_br.bits >>= code_len3;
+                        local_br.nbits -= code_len3;
+                        output[pos] = @truncate(entry3 >> 4);
                         pos += 1;
+
+                        const entry4 = lit_table.peekPrimary(local_br.bits);
+                        if (entry4 < 0x1000) {
+                            const code_len4: u6 = @truncate(entry4 & 0x0f);
+                            local_br.bits >>= code_len4;
+                            local_br.nbits -= code_len4;
+                            output[pos] = @truncate(entry4 >> 4);
+                            pos += 1;
+                        }
                     }
                 }
                 continue;
@@ -516,7 +533,6 @@ noinline fn decodeHuffmanBlock(
             }
             if (sym > 285) return error.InvalidSymbol;
 
-            if (local_br.nbits < 33) local_br.refillFast();
             const len_idx: usize = sym - 257;
             const extra_len_bits: u6 = len_extra[len_idx];
             const extra_len_mask: u64 = (@as(u64, 1) << extra_len_bits) - 1;
