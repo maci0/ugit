@@ -810,12 +810,6 @@ pub fn aheadBehindFast(
     var right_fc: commit_graph.FastCommit = undefined;
     if (!try cg.loadFastInto(io, right_idx, &right_fc)) return error.InvalidCommitGraph;
 
-    if (left_fc.generation > 0 and right_fc.generation > 0) {
-        return aheadBehindFastWalk(true, allocator, cg, io, left_idx, &left_fc, right_idx, &right_fc) catch |err| switch (err) {
-            error.MissingGeneration => aheadBehindFastWalk(false, allocator, cg, io, left_idx, &left_fc, right_idx, &right_fc),
-            else => return err,
-        };
-    }
     return aheadBehindFastWalk(false, allocator, cg, io, left_idx, &left_fc, right_idx, &right_fc);
 }
 
