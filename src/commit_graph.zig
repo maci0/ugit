@@ -15,7 +15,15 @@ const graph_index_mask: u32 = 0x7fffffff;
 const search_buf_entries: usize = 400;
 const page_size: usize = 4096;
 const page_cache_slots: usize = 128;
+const eager_mmap_max_bytes: u64 = 1024 * 1024;
+const lazy_mmap_threshold: u32 = 2048;
 const max_mmap_bytes: u64 = if (@sizeOf(usize) >= 8) 512 * 1024 * 1024 else 32 * 1024 * 1024;
+
+inline fn readIntFast(comptime T: type, bytes: *const [@sizeOf(T)]u8, comptime endian: std.builtin.Endian) T {
+    const vec: @Vector(@sizeOf(T), u8) = bytes.*;
+    const v: T = @bitCast(vec);
+    return if (@import("builtin").cpu.arch.endian() == endian) v else @byteSwap(v);
+}
 
 pub const CommitMeta = struct {
     tree: objects.Oid,
@@ -42,7 +50,10 @@ const PageTag = struct {
 
 const Layer = struct {
     file: std.Io.File,
+    file_len: u64,
     mmap: ?std.Io.File.MemoryMap = null,
+    mmap_attempted: bool = false,
+    read_count: u32 = 0,
     fanout: [256]u32,
     commit_count: u32,
     base_commit_count: u32,
@@ -51,6 +62,24 @@ const Layer = struct {
     edge_offset: u64,
     edge_count: u32,
     has_edge: bool,
+
+    fn maybeUpgradeMmap(self: *Layer, io: std.Io) void {
+        if (self.mmap != null or self.mmap_attempted) return;
+        self.read_count +|= 1;
+        if (self.read_count < lazy_mmap_threshold) return;
+        self.mmap_attempted = true;
+        if (self.file_len > max_mmap_bytes) return;
+        const len_usize = std.math.cast(usize, self.file_len) orelse return;
+        const mm = self.file.createMemoryMap(io, .{
+            .len = len_usize,
+            .protection = .{ .read = true, .write = false },
+            .populate = false,
+        }) catch return;
+        if (@import("builtin").os.tag == .linux) {
+            _ = std.os.linux.madvise(mm.memory.ptr, mm.memory.len, std.os.linux.MADV.RANDOM);
+        }
+        self.mmap = mm;
+    }
 };
 
 pub const Chain = struct {
@@ -93,7 +122,7 @@ pub const Chain = struct {
     }
 
     /// Reads `out.len` bytes from `layer_idx` at `offset`, using the layer's read-only
-    /// memory mapping when available, otherwise the 128-slot x 4 KiB direct-mapped page cache.
+    /// memory mapping when available, otherwise direct positional reads (or page cache if allocated).
     pub fn readLayerCached(self: *Chain, io: std.Io, layer_idx: usize, offset: u64, out: []u8) !void {
         if (out.len == 0) return;
         if (layer_idx >= self.layers.items.len) return error.InvalidCommitGraph;
@@ -104,7 +133,7 @@ pub const Chain = struct {
             if (off_usize > mm.memory.len or mm.memory.len - off_usize < out.len) {
                 return error.InvalidCommitGraph;
             }
-            @memcpy(out, mm.memory[off_usize..][0..out.len]);
+            objects.copyBytes(out, mm.memory[off_usize..][0..out.len]);
             return;
         }
 
@@ -145,7 +174,7 @@ pub const Chain = struct {
             if (in_page >= tag.valid_len or need > tag.valid_len - in_page) {
                 return error.InvalidCommitGraph;
             }
-            @memcpy(out[written..][0..need], slot_buf[in_page..][0..need]);
+            objects.copyBytes(out[written..][0..need], slot_buf[in_page..][0..need]);
             written += need;
         }
     }
@@ -175,47 +204,56 @@ pub const Chain = struct {
         return null;
     }
 
-    /// Reads only the 36-byte `CDAT` entry (and `EDGE` for octopus merges) for `global_idx`,
-    /// returning direct `u32` parent indices without touching `OIDL`.
-    pub fn loadFast(self: *Chain, io: std.Io, global_idx: u32) !?FastCommit {
-        const loc = self.locateGlobalIndex(global_idx) orelse return null;
+    /// Reads only the 36-byte `CDAT` entry (and `EDGE` for octopus merges) for `global_idx`
+    /// into `out` without zeroing unused parent slots. Only `out.parents[0..out.parent_count]`
+    /// are initialized when this returns `true`.
+    pub fn loadFastInto(self: *Chain, io: std.Io, global_idx: u32, out: *FastCommit) !bool {
+        const loc = self.locateGlobalIndex(global_idx) orelse return false;
         const layer = &self.layers.items[loc.layer_idx];
-        if (loc.local_idx >= layer.commit_count) return null;
+        if (loc.local_idx >= layer.commit_count) return false;
 
-        const entry_offset = try std.math.mul(u64, @as(u64, loc.local_idx), 36);
+        if (layer.mmap == null) layer.maybeUpgradeMmap(io);
+
+        const entry_offset = @as(u64, loc.local_idx) * 36;
         const pos = try std.math.add(u64, layer.cdat_offset, entry_offset);
-        var cdat: [36]u8 = undefined;
-        try self.readLayerCached(io, loc.layer_idx, pos, &cdat);
 
-        var fc: FastCommit = .{
-            .global_idx = global_idx,
-            .parents = @splat(0),
-            .parent_count = 0,
-            .committer_time = 0,
-            .generation = 0,
+        var cdat_stack: [36]u8 = undefined;
+        const cdat: *const [36]u8 = if (layer.mmap) |mm| blk: {
+            const off_usize = std.math.cast(usize, pos) orelse return error.InvalidCommitGraph;
+            if (off_usize > mm.memory.len or mm.memory.len - off_usize < 36) {
+                return error.InvalidCommitGraph;
+            }
+            break :blk mm.memory[off_usize..][0..36];
+        } else blk: {
+            const got = try layer.file.readPositionalAll(io, &cdat_stack, pos);
+            if (got != cdat_stack.len) return error.InvalidCommitGraph;
+            break :blk &cdat_stack;
         };
 
-        const p1 = std.mem.readInt(u32, cdat[20..24], .big);
-        const p2 = std.mem.readInt(u32, cdat[24..28], .big);
-        const gen_and_time = std.mem.readInt(u64, cdat[28..36], .big);
-        fc.generation = @truncate(gen_and_time >> 34);
-        fc.committer_time = std.math.cast(i64, gen_and_time & 0x3ffffffff) orelse return error.InvalidCommitGraph;
+        out.global_idx = global_idx;
+        out.parent_count = 0;
+
+        const p1 = readIntFast(u32, cdat[20..24], .big);
+        const p2 = readIntFast(u32, cdat[24..28], .big);
+        const gen_and_time = readIntFast(u64, cdat[28..36], .big);
+        out.generation = @truncate(gen_and_time >> 34);
+        out.committer_time = std.math.cast(i64, gen_and_time & 0x3ffffffff) orelse return error.InvalidCommitGraph;
 
         if (p1 == graph_parent_none) {
-            return fc;
+            return true;
         }
         if (p1 >= self.total_commits) return error.InvalidCommitGraph;
-        fc.parents[0] = p1;
-        fc.parent_count = 1;
+        out.parents[0] = p1;
+        out.parent_count = 1;
 
         if (p2 == graph_parent_none) {
-            return fc;
+            return true;
         }
         if ((p2 & graph_edge_mask) == 0) {
             if (p2 >= self.total_commits) return error.InvalidCommitGraph;
-            fc.parents[1] = p2;
-            fc.parent_count = 2;
-            return fc;
+            out.parents[1] = p2;
+            out.parent_count = 2;
+            return true;
         }
 
         if (!layer.has_edge) return error.InvalidCommitGraph;
@@ -224,25 +262,50 @@ pub const Chain = struct {
         const max_extra: usize = max_parents - 1;
         const available: usize = layer.edge_count - edge_start;
         const to_read: usize = @min(available, max_extra);
-        var edge_buf: [max_extra * 4]u8 = undefined;
         const byte_len: usize = to_read * 4;
-        const edge_byte_offset = try std.math.mul(u64, @as(u64, edge_start), 4);
+        const edge_byte_offset = @as(u64, edge_start) * 4;
         const edge_pos = try std.math.add(u64, layer.edge_offset, edge_byte_offset);
-        try self.readLayerCached(io, loc.layer_idx, edge_pos, edge_buf[0..byte_len]);
+
+        var edge_stack: [max_extra * 4]u8 = undefined;
+        const edge_bytes: []const u8 = if (layer.mmap) |mm| blk: {
+            const off_usize = std.math.cast(usize, edge_pos) orelse return error.InvalidCommitGraph;
+            if (off_usize > mm.memory.len or mm.memory.len - off_usize < byte_len) {
+                return error.InvalidCommitGraph;
+            }
+            break :blk mm.memory[off_usize..][0..byte_len];
+        } else blk: {
+            const got = try layer.file.readPositionalAll(io, edge_stack[0..byte_len], edge_pos);
+            if (got != byte_len) return error.InvalidCommitGraph;
+            break :blk edge_stack[0..byte_len];
+        };
 
         var terminated = false;
         for (0..to_read) |i| {
-            const val = std.mem.readInt(u32, edge_buf[i * 4 ..][0..4], .big);
+            const val = readIntFast(u32, edge_bytes[i * 4 ..][0..4], .big);
             const parent_idx = val & graph_index_mask;
             if (parent_idx >= self.total_commits) return error.InvalidCommitGraph;
-            fc.parents[fc.parent_count] = parent_idx;
-            fc.parent_count += 1;
+            out.parents[out.parent_count] = parent_idx;
+            out.parent_count += 1;
             if ((val & graph_edge_mask) != 0) {
                 terminated = true;
                 break;
             }
         }
         if (!terminated) return error.TooManyParents;
+        return true;
+    }
+
+    /// Reads only the 36-byte `CDAT` entry (and `EDGE` for octopus merges) for `global_idx`,
+    /// returning direct `u32` parent indices without touching `OIDL`.
+    pub fn loadFast(self: *Chain, io: std.Io, global_idx: u32) !?FastCommit {
+        var fc: FastCommit = .{
+            .global_idx = global_idx,
+            .parents = @splat(0),
+            .parent_count = 0,
+            .committer_time = 0,
+            .generation = 0,
+        };
+        if (!try self.loadFastInto(io, global_idx, &fc)) return null;
         return fc;
     }
 
@@ -250,10 +313,18 @@ pub const Chain = struct {
     pub fn oidAt(self: *Chain, io: std.Io, global_idx: u32) !?objects.Oid {
         const loc = self.locateGlobalIndex(global_idx) orelse return null;
         const layer = &self.layers.items[loc.layer_idx];
-        const entry_offset = try std.math.mul(u64, @as(u64, loc.local_idx), 20);
+        const entry_offset = @as(u64, loc.local_idx) * 20;
         const pos = try std.math.add(u64, layer.oidl_offset, entry_offset);
+        if (layer.mmap) |mm| {
+            const off_usize = std.math.cast(usize, pos) orelse return error.InvalidCommitGraph;
+            if (off_usize > mm.memory.len or mm.memory.len - off_usize < 20) {
+                return error.InvalidCommitGraph;
+            }
+            return mm.memory[off_usize..][0..20].*;
+        }
         var oid: objects.Oid = undefined;
-        try self.readLayerCached(io, loc.layer_idx, pos, &oid);
+        const got = try layer.file.readPositionalAll(io, &oid, pos);
+        if (got != oid.len) return error.InvalidCommitGraph;
         return oid;
     }
 
@@ -293,7 +364,7 @@ pub const Chain = struct {
         if (self.pages != null or self.layers.items.len == 0) return;
         var needs_cache = false;
         for (self.layers.items) |layer| {
-            if (layer.mmap == null) {
+            if (layer.mmap == null and layer.mmap_attempted) {
                 needs_cache = true;
                 break;
             }
@@ -384,8 +455,11 @@ pub const Chain = struct {
         self.total_commits = 0;
     }
 
-    fn locateGlobalIndex(self: *const Chain, global_idx: u32) ?struct { layer_idx: usize, local_idx: u32 } {
+    inline fn locateGlobalIndex(self: *const Chain, global_idx: u32) ?struct { layer_idx: usize, local_idx: u32 } {
         if (global_idx >= self.total_commits) return null;
+        if (self.layers.items.len == 1) {
+            return .{ .layer_idx = 0, .local_idx = global_idx };
+        }
         for (self.layers.items, 0..) |layer, i| {
             if (global_idx >= layer.base_commit_count and (global_idx - layer.base_commit_count) < layer.commit_count) {
                 return .{
@@ -404,7 +478,7 @@ pub const Chain = struct {
     fn readCommitMeta(self: *Chain, io: std.Io, layer_idx: usize, local_idx: u32) !CommitMeta {
         const layer = &self.layers.items[layer_idx];
         if (local_idx >= layer.commit_count) return error.InvalidCommitGraph;
-        const entry_offset = try std.math.mul(u64, @as(u64, local_idx), 36);
+        const entry_offset = @as(u64, local_idx) * 36;
         const pos = try std.math.add(u64, layer.cdat_offset, entry_offset);
         var cdat: [36]u8 = undefined;
         try self.readLayerCached(io, layer_idx, pos, &cdat);
@@ -417,9 +491,9 @@ pub const Chain = struct {
             .generation = 0,
         };
 
-        const p1 = std.mem.readInt(u32, cdat[20..24], .big);
-        const p2 = std.mem.readInt(u32, cdat[24..28], .big);
-        const gen_and_time = std.mem.readInt(u64, cdat[28..36], .big);
+        const p1 = readIntFast(u32, cdat[20..24], .big);
+        const p2 = readIntFast(u32, cdat[24..28], .big);
+        const gen_and_time = readIntFast(u64, cdat[28..36], .big);
         meta.generation = @truncate(gen_and_time >> 34);
         meta.committer_time = std.math.cast(i64, gen_and_time & 0x3ffffffff) orelse return error.InvalidCommitGraph;
 
@@ -446,13 +520,13 @@ pub const Chain = struct {
         const to_read: usize = @min(available, max_extra);
         var edge_buf: [max_extra * 4]u8 = undefined;
         const byte_len: usize = to_read * 4;
-        const edge_byte_offset = try std.math.mul(u64, @as(u64, edge_start), 4);
+        const edge_byte_offset = @as(u64, edge_start) * 4;
         const edge_pos = try std.math.add(u64, layer.edge_offset, edge_byte_offset);
         try self.readLayerCached(io, layer_idx, edge_pos, edge_buf[0..byte_len]);
 
         var terminated = false;
         for (0..to_read) |i| {
-            const val = std.mem.readInt(u32, edge_buf[i * 4 ..][0..4], .big);
+            const val = readIntFast(u32, edge_buf[i * 4 ..][0..4], .big);
             const parent_idx = val & graph_index_mask;
             meta.parents[meta.parent_count] = try self.oidAtGlobalIndex(io, parent_idx);
             meta.parent_count += 1;
@@ -473,9 +547,39 @@ pub const Chain = struct {
         var high: usize = layer.fanout[first_byte];
         if (low >= high) return null;
 
+        if (layer.mmap) |mm| {
+            const oidl_off = std.math.cast(usize, layer.oidl_offset) orelse return error.InvalidCommitGraph;
+            const oidl_bytes = try std.math.mul(usize, @as(usize, layer.commit_count), 20);
+            if (oidl_off > mm.memory.len or mm.memory.len - oidl_off < oidl_bytes) {
+                return error.InvalidCommitGraph;
+            }
+            const oidl = mm.memory[oidl_off..][0..oidl_bytes];
+            if (high - low > 8) {
+                const span_u64: u64 = high - low;
+                const key: u64 = readIntFast(u32, oid[1..5], .big);
+                const prod = try std.math.mul(u64, span_u64, key);
+                const rel_est = std.math.cast(usize, prod >> 32) orelse 0;
+                const est = @min(low + rel_est, high - 1);
+                switch (std.mem.order(u8, oidl[est * 20 ..][0..20], &oid)) {
+                    .eq => return std.math.cast(u32, est) orelse error.InvalidCommitGraph,
+                    .lt => low = est + 1,
+                    .gt => high = est,
+                }
+            }
+            while (low < high) {
+                const mid = low + ((high - low) / 2);
+                switch (std.mem.order(u8, oidl[mid * 20 ..][0..20], &oid)) {
+                    .eq => return std.math.cast(u32, mid) orelse error.InvalidCommitGraph,
+                    .lt => low = mid + 1,
+                    .gt => high = mid,
+                }
+            }
+            return null;
+        }
+
         if (high - low > search_buf_entries) {
             const span_u64: u64 = high - low;
-            const key: u64 = std.mem.readInt(u32, oid[1..5], .big);
+            const key: u64 = readIntFast(u32, oid[1..5], .big);
             const prod = try std.math.mul(u64, span_u64, key);
             const rel_est = std.math.cast(usize, prod >> 32) orelse 0;
             const est = @min(low + rel_est, high - 1);
@@ -599,8 +703,8 @@ fn openLayer(
     for (0..chunk_count) |k| {
         const entry = table_buf[k * 12 ..][0..12];
         const next_entry = table_buf[(k + 1) * 12 ..][0..12];
-        const start = std.mem.readInt(u64, entry[4..12], .big);
-        const end = std.mem.readInt(u64, next_entry[4..12], .big);
+        const start = readIntFast(u64, entry[4..12], .big);
+        const end = readIntFast(u64, next_entry[4..12], .big);
         if (start < table_end or end < start or end > data_end) return error.InvalidCommitGraph;
         const chunk_len = end - start;
 
@@ -635,7 +739,7 @@ fn openLayer(
     var fanout: [256]u32 = @splat(0);
     var prev: u32 = 0;
     for (0..256) |i| {
-        const val = std.mem.readInt(u32, oidf_buf[i * 4 ..][0..4], .big);
+        const val = readIntFast(u32, oidf_buf[i * 4 ..][0..4], .big);
         if (val < prev) return error.InvalidCommitGraph;
         prev = val;
         fanout[i] = val;
@@ -649,7 +753,8 @@ fn openLayer(
     const expected_cdat = try std.math.mul(u64, @as(u64, commit_count), 36);
     if (oidl_len != expected_oidl or cdat_len != expected_cdat) return error.InvalidCommitGraph;
 
-    const mmap: ?std.Io.File.MemoryMap = if (file_len <= max_mmap_bytes) blk: {
+    const eager_mmap = file_len <= eager_mmap_max_bytes and file_len <= max_mmap_bytes;
+    const mmap: ?std.Io.File.MemoryMap = if (eager_mmap) blk: {
         const len_usize = std.math.cast(usize, file_len) orelse break :blk null;
         const mm = file.createMemoryMap(io, .{
             .len = len_usize,
@@ -664,7 +769,9 @@ fn openLayer(
 
     return .{
         .file = file,
+        .file_len = file_len,
         .mmap = mmap,
+        .mmap_attempted = eager_mmap or file_len > max_mmap_bytes,
         .fanout = fanout,
         .commit_count = commit_count,
         .base_commit_count = base_commit_count,

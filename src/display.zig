@@ -153,12 +153,15 @@ fn logHeapHigher(a: LogHeapItem, b: LogHeapItem) bool {
 
 fn logHeapSiftUp(items: []LogHeapItem) void {
     var i = items.len - 1;
+    const item = items[i];
     while (i > 0) {
-        const parent_idx = (i - 1) / 2;
-        if (!logHeapHigher(items[i], items[parent_idx])) break;
-        std.mem.swap(LogHeapItem, &items[parent_idx], &items[i]);
+        const parent_idx = (i - 1) >> 2;
+        const parent_item = items[parent_idx];
+        if (!logHeapHigher(item, parent_item)) break;
+        items[i] = parent_item;
         i = parent_idx;
     }
+    items[i] = item;
 }
 
 fn logHeapPush(allocator: std.mem.Allocator, heap: *std.ArrayList(LogHeapItem), item: LogHeapItem) !void {
@@ -170,21 +173,34 @@ fn logHeapPop(heap: *std.ArrayList(LogHeapItem)) ?LogHeapItem {
     if (heap.items.len == 0) return null;
     const top = heap.items[0];
     const last = heap.pop() orelse return top;
-    if (heap.items.len == 0) return top;
-    heap.items[0] = last;
+    const len = heap.items.len;
+    if (len == 0) return top;
     var i: usize = 0;
-    while (i * 2 + 1 < heap.items.len) {
-        const left = i * 2 + 1;
-        const right = left + 1;
-        var best = left;
-        if (right < heap.items.len and logHeapHigher(heap.items[right], heap.items[left])) {
-            best = right;
+    while ((i << 2) + 1 < len) {
+        const c0 = (i << 2) + 1;
+        var best = c0;
+        var best_item = heap.items[c0];
+        const end = @min(c0 + 4, len);
+        var c = c0 + 1;
+        while (c < end) : (c += 1) {
+            const cand = heap.items[c];
+            if (logHeapHigher(cand, best_item)) {
+                best = c;
+                best_item = cand;
+            }
         }
-        if (!logHeapHigher(heap.items[best], heap.items[i])) break;
-        std.mem.swap(LogHeapItem, &heap.items[i], &heap.items[best]);
+        if (!logHeapHigher(best_item, last)) break;
+        heap.items[i] = best_item;
         i = best;
     }
+    heap.items[i] = last;
     return top;
+}
+
+fn extractCommitMessage(data: []const u8) ![]const u8 {
+    if (!std.mem.startsWith(u8, data, "tree ")) return error.InvalidCommit;
+    const sep = std.mem.find(u8, data, "\n\n") orelse return error.InvalidCommit;
+    return data[sep + 2 ..];
 }
 
 fn writeCommitLog(out: *std.Io.Writer, oid: objects.Oid, data: []const u8) !void {
@@ -205,11 +221,21 @@ fn writeCommitLog(out: *std.Io.Writer, oid: objects.Oid, data: []const u8) !void
 }
 
 fn writeCommitOneline(out: *std.Io.Writer, oid: objects.Oid, data: []const u8) !void {
-    const commit = try graph.parseCommit(data);
-    const end_subject = std.mem.find(u8, commit.message, "\n\n") orelse commit.message.len;
-    const subject = std.mem.trim(u8, commit.message[0..end_subject], "\r\n");
-    const hex = objects.formatOid(oid);
-    try out.print("{s} ", .{hex[0..7]});
+    const message = try extractCommitMessage(data);
+    const end_subject = std.mem.find(u8, message, "\n\n") orelse message.len;
+    const subject = std.mem.trim(u8, message[0..end_subject], "\r\n");
+    const digits = "0123456789abcdef";
+    var prefix: [8]u8 = .{
+        digits[oid[0] >> 4],
+        digits[oid[0] & 0x0f],
+        digits[oid[1] >> 4],
+        digits[oid[1] & 0x0f],
+        digits[oid[2] >> 4],
+        digits[oid[2] & 0x0f],
+        digits[oid[3] >> 4],
+        ' ',
+    };
+    try out.writeAll(&prefix);
     var pos: usize = 0;
     while (pos < subject.len) {
         const nl = std.mem.findScalarPos(u8, subject, pos, '\n') orelse subject.len;
@@ -304,9 +330,9 @@ fn writeCommitCustomFormat(out: *std.Io.Writer, oid: objects.Oid, data: []const 
 }
 
 fn writeCommitSubject(out: *std.Io.Writer, data: []const u8) !void {
-    const commit = try graph.parseCommit(data);
-    const end_subject = std.mem.find(u8, commit.message, "\n\n") orelse commit.message.len;
-    const subject = std.mem.trim(u8, commit.message[0..end_subject], "\r\n");
+    const message = try extractCommitMessage(data);
+    const end_subject = std.mem.find(u8, message, "\n\n") orelse message.len;
+    const subject = std.mem.trim(u8, message[0..end_subject], "\r\n");
     var pos: usize = 0;
     while (pos < subject.len) {
         const nl = std.mem.findScalarPos(u8, subject, pos, '\n') orelse subject.len;
@@ -319,8 +345,8 @@ fn writeCommitSubject(out: *std.Io.Writer, data: []const u8) !void {
 }
 
 fn writeCommitRawBody(out: *std.Io.Writer, data: []const u8) !void {
-    const commit = try graph.parseCommit(data);
-    try out.writeAll(commit.message);
+    const message = try extractCommitMessage(data);
+    try out.writeAll(message);
     try out.writeByte('\n');
 }
 
@@ -687,7 +713,7 @@ fn logFast(
     tree_cache: ?*diff.TreeByteCache,
     out: *std.Io.Writer,
 ) !void {
-    var cg_to_node: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    var cg_to_node: graph.FastU32Map = .empty;
     defer cg_to_node.deinit(repo.allocator);
     var nodes: std.ArrayList(FastLogNode) = .empty;
     defer nodes.deinit(repo.allocator);
@@ -696,8 +722,10 @@ fn logFast(
     var heap: std.ArrayList(LogHeapItem) = .empty;
     defer heap.deinit(repo.allocator);
 
+    var fc: commit_graph.FastCommit = undefined;
+
     if (base_cg_idx) |b_idx| {
-        const fc = (try cg.loadFast(repo.io, b_idx)) orelse return error.InvalidObject;
+        if (!try cg.loadFastInto(repo.io, b_idx, &fc)) return error.InvalidObject;
         const p_start = std.math.cast(u32, edges.items.len) orelse return error.TooManyCommits;
         try edges.appendSlice(repo.allocator, fc.parents[0..fc.parent_count]);
         const p_count = std.math.cast(u8, fc.parent_count) orelse return error.TooManyParents;
@@ -715,14 +743,14 @@ fn logFast(
         try logHeapPush(repo.allocator, &heap, .{ .idx = 0, .time = fc.committer_time, .excluded = true });
     }
 
-    const tip_fc = (try cg.loadFast(repo.io, tip_cg_idx)) orelse return error.InvalidObject;
+    if (!try cg.loadFastInto(repo.io, tip_cg_idx, &fc)) return error.InvalidObject;
     const tip_p_start = std.math.cast(u32, edges.items.len) orelse return error.TooManyCommits;
-    try edges.appendSlice(repo.allocator, tip_fc.parents[0..tip_fc.parent_count]);
-    const tip_p_count = std.math.cast(u8, tip_fc.parent_count) orelse return error.TooManyParents;
+    try edges.appendSlice(repo.allocator, fc.parents[0..fc.parent_count]);
+    const tip_p_count = std.math.cast(u8, fc.parent_count) orelse return error.TooManyParents;
     const tip_node_idx = std.math.cast(u32, nodes.items.len) orelse return error.TooManyCommits;
     try nodes.append(repo.allocator, .{
         .cg_idx = tip_cg_idx,
-        .time = tip_fc.committer_time,
+        .time = fc.committer_time,
         .parent_start = tip_p_start,
         .parent_count = tip_p_count,
         .color = .included,
@@ -731,7 +759,7 @@ fn logFast(
         .expanded_excluded = false,
     });
     try cg_to_node.put(repo.allocator, tip_cg_idx, tip_node_idx);
-    try logHeapPush(repo.allocator, &heap, .{ .idx = tip_node_idx, .time = tip_fc.committer_time, .excluded = false });
+    try logHeapPush(repo.allocator, &heap, .{ .idx = tip_node_idx, .time = fc.committer_time, .excluded = false });
 
     var included_in_heap: usize = 1;
     var emitted: usize = 0;
@@ -765,14 +793,14 @@ fn logFast(
                 } else {
                     if (included_in_heap == 0) break;
                     if (nodes.items.len >= graph.max_commits) return error.TooManyCommits;
-                    const fc = (try cg.loadFast(repo.io, parent_cg)) orelse return error.InvalidObject;
+                    if (!try cg.loadFastInto(repo.io, parent_cg, &fc)) return error.InvalidObject;
                     const new_idx = std.math.cast(u32, nodes.items.len) orelse return error.TooManyCommits;
                     const new_p_start = std.math.cast(u32, edges.items.len) orelse return error.TooManyCommits;
                     try edges.appendSlice(repo.allocator, fc.parents[0..fc.parent_count]);
                     const new_p_count = std.math.cast(u8, fc.parent_count) orelse return error.TooManyParents;
                     try nodes.ensureUnusedCapacity(repo.allocator, 1);
-                    try cg_to_node.ensureUnusedCapacity(repo.allocator, 1);
                     try heap.ensureUnusedCapacity(repo.allocator, 1);
+                    try cg_to_node.put(repo.allocator, parent_cg, new_idx);
                     nodes.appendAssumeCapacity(.{
                         .cg_idx = parent_cg,
                         .time = fc.committer_time,
@@ -783,7 +811,6 @@ fn logFast(
                         .pushed_excluded = true,
                         .expanded_excluded = false,
                     });
-                    cg_to_node.putAssumeCapacity(parent_cg, new_idx);
                     heap.appendAssumeCapacity(.{
                         .idx = new_idx,
                         .time = fc.committer_time,
@@ -813,16 +840,16 @@ fn logFast(
             const p_count: usize = nodes.items[idx].parent_count;
             for (0..p_count) |p_i| {
                 const parent_cg = edges.items[p_start + p_i];
-                if (cg_to_node.contains(parent_cg)) continue;
+                if (cg_to_node.get(parent_cg) != null) continue;
                 if (nodes.items.len >= graph.max_commits) return error.TooManyCommits;
-                const fc = (try cg.loadFast(repo.io, parent_cg)) orelse return error.InvalidObject;
+                if (!try cg.loadFastInto(repo.io, parent_cg, &fc)) return error.InvalidObject;
                 const new_idx = std.math.cast(u32, nodes.items.len) orelse return error.TooManyCommits;
                 const new_p_start = std.math.cast(u32, edges.items.len) orelse return error.TooManyCommits;
                 try edges.appendSlice(repo.allocator, fc.parents[0..fc.parent_count]);
                 const new_p_count = std.math.cast(u8, fc.parent_count) orelse return error.TooManyParents;
                 try nodes.ensureUnusedCapacity(repo.allocator, 1);
-                try cg_to_node.ensureUnusedCapacity(repo.allocator, 1);
                 try heap.ensureUnusedCapacity(repo.allocator, 1);
+                try cg_to_node.put(repo.allocator, parent_cg, new_idx);
                 nodes.appendAssumeCapacity(.{
                     .cg_idx = parent_cg,
                     .time = fc.committer_time,
@@ -833,7 +860,6 @@ fn logFast(
                     .pushed_excluded = false,
                     .expanded_excluded = false,
                 });
-                cg_to_node.putAssumeCapacity(parent_cg, new_idx);
                 heap.appendAssumeCapacity(.{
                     .idx = new_idx,
                     .time = fc.committer_time,
