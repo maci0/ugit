@@ -697,6 +697,7 @@ pub const Cache = struct {
     compressed_scratch: ?[]u8,
     packed_refs: ?[]u8,
     packed_refs_loaded: bool,
+    pack_subpath: []const u8 = "objects/pack",
 
     pub const init: Cache = .{
         .entries = .empty,
@@ -713,6 +714,7 @@ pub const Cache = struct {
         .compressed_scratch = null,
         .packed_refs = null,
         .packed_refs_loaded = false,
+        .pack_subpath = "objects/pack",
     };
 
     fn ensurePackOpen(self: *Cache, io: std.Io, entry: *Entry) !void {
@@ -727,7 +729,7 @@ pub const Cache = struct {
     fn ensureLoaded(self: *Cache, allocator: std.mem.Allocator, io: std.Io, common: std.Io.Dir) !void {
         if (self.loaded) return;
         errdefer self.invalidate(allocator, io);
-        const dir = common.openDir(io, "objects/pack", .{ .iterate = true }) catch |err| switch (err) {
+        const dir = common.openDir(io, self.pack_subpath, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => {
                 self.loaded = true;
                 return;

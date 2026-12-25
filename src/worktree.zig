@@ -124,11 +124,32 @@ pub fn validPath(path: []const u8) bool {
 }
 
 /// Caller releases the returned entries with free.
-pub fn tree(repo: Repo, commit_oid: objects.Oid) ![]Entry {
-    const peeled = try graph.peelObject(repo, commit_oid);
-    defer repo.allocator.free(peeled.object.data);
-    var header: graph.CommitHeader = undefined;
-    try graph.parseCommitHeader(peeled.object.data, &header);
+pub fn tree(repo: Repo, commit_or_tree_oid: objects.Oid) ![]Entry {
+    if (std.mem.eql(u8, &commit_or_tree_oid, &Repo.empty_tree_oid)) {
+        return repo.allocator.alloc(Entry, 0);
+    }
+    const root_tree_oid: objects.Oid = blk: {
+        var cur_oid = commit_or_tree_oid;
+        var depth: usize = 0;
+        while (depth < 8) : (depth += 1) {
+            const obj = try repo.object(cur_oid);
+            defer repo.allocator.free(obj.data);
+            switch (obj.kind) {
+                .tree => break :blk cur_oid,
+                .commit => {
+                    var header: graph.CommitHeader = undefined;
+                    try graph.parseCommitHeader(obj.data, &header);
+                    break :blk header.tree;
+                },
+                .tag => {
+                    if (!std.mem.startsWith(u8, obj.data, "object ") or obj.data.len < 47) return error.InvalidObject;
+                    cur_oid = try objects.parseOid(obj.data[7..47]);
+                },
+                .blob => return error.NotCommit,
+            }
+        }
+        return error.NotCommit;
+    };
 
     const Pending = struct { oid: objects.Oid, path: []const u8 };
     var pending: std.ArrayList(Pending) = .empty;
@@ -139,7 +160,7 @@ pub fn tree(repo: Repo, commit_oid: objects.Oid) ![]Entry {
     try pending.ensureUnusedCapacity(repo.allocator, 1);
     // misra-lint: allow try_before_release Ownership moves into pending without a fallible step; pending's defer frees every path.
     const root_path = try repo.allocator.dupe(u8, "");
-    pending.appendAssumeCapacity(.{ .oid = header.tree, .path = root_path });
+    pending.appendAssumeCapacity(.{ .oid = root_tree_oid, .path = root_path });
 
     var result: std.ArrayList(Entry) = .empty;
     errdefer {

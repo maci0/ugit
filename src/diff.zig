@@ -6,7 +6,7 @@ const graph = @import("graph.zig");
 const objects = @import("objects.zig");
 const worktree = @import("worktree.zig");
 
-pub const max_pathspecs: usize = 256;
+pub const max_pathspecs: usize = 1024;
 pub const max_diff_lines: usize = 200_000;
 pub const max_edit_distance: usize = 1024;
 const max_match_steps: usize = 1_000_000;
@@ -780,12 +780,15 @@ pub fn writeUnifiedHunksWithOffset(
 
 pub const FileDiffInput = struct {
     path: []const u8,
+    old_path: ?[]const u8 = null,
+    rename_score: u8 = 0,
     old_mode: ?u32,
     new_mode: ?u32,
     old_oid: objects.Oid,
     new_oid: objects.Oid,
     old_data: []const u8,
     new_data: []const u8,
+    ignore_all_space: bool = false,
 };
 
 /// Emits a complete Git unified diff section for a single file.
@@ -804,23 +807,70 @@ pub fn writeFileDiff(
     _ = try writeFileDiffWithStats(allocator, file, quote_path, writer);
 }
 
+fn lineStripSpace(allocator: std.mem.Allocator, lines: []const []const u8) ![][]u8 {
+    var out = try allocator.alloc([]u8, lines.len);
+    var filled: usize = 0;
+    errdefer {
+        for (out[0..filled]) |s| allocator.free(s);
+        allocator.free(out);
+    }
+    for (lines, 0..) |line, i| {
+        out[i] = try stripAllSpaceAlloc(allocator, line);
+        filled = i + 1;
+    }
+    return out;
+}
+
 pub fn writeFileDiffWithStats(
     allocator: std.mem.Allocator,
     file: FileDiffInput,
     quote_path: bool,
     writer: *std.Io.Writer,
 ) !FileDiffStats {
+    const src_path = file.old_path orelse file.path;
+    const is_rename = file.rename_score > 0 and file.old_path != null;
+    const content_changed = !std.mem.eql(u8, &file.old_oid, &file.new_oid);
+    const is_bin = content_changed and (isBinary(file.old_data) or isBinary(file.new_data));
+
+    // When -w is set on an ordinary modification whose whitespace-stripped text is identical, omit it.
+    if (file.ignore_all_space and !is_rename and file.old_mode != null and file.new_mode != null and file.old_mode == file.new_mode and content_changed and !is_bin) {
+        const oc = try stripAllSpaceAlloc(allocator, file.old_data);
+        defer allocator.free(oc);
+        const nc = try stripAllSpaceAlloc(allocator, file.new_data);
+        defer allocator.free(nc);
+        if (std.mem.eql(u8, oc, nc)) return .{};
+    }
+
     try writer.writeAll("diff --git ");
-    try writePrefixedPath(writer, "a/", file.path, quote_path);
+    try writePrefixedPath(writer, "a/", src_path, quote_path);
     try writer.writeByte(' ');
     try writePrefixedPath(writer, "b/", file.path, quote_path);
     try writer.writeByte('\n');
 
     const old_hex = objects.formatOid(file.old_oid);
     const new_hex = objects.formatOid(file.new_oid);
-    const content_changed = !std.mem.eql(u8, &file.old_oid, &file.new_oid);
 
-    if (file.old_mode == null) {
+    if (is_rename) {
+        if (file.old_mode != null and file.new_mode != null and file.old_mode != file.new_mode) {
+            try writer.print("old mode {o:0>6}\nnew mode {o:0>6}\n", .{ file.old_mode.?, file.new_mode.? });
+        }
+        try writer.print("similarity index {d}%\n", .{file.rename_score});
+        try writer.writeAll("rename from ");
+        try writePath(writer, src_path, quote_path);
+        try writer.writeByte('\n');
+        try writer.writeAll("rename to ");
+        try writePath(writer, file.path, quote_path);
+        try writer.writeByte('\n');
+        if (content_changed) {
+            const om = file.old_mode orelse 0o100644;
+            const nm = file.new_mode orelse 0o100644;
+            if (om == nm) {
+                try writer.print("index {s}..{s} {o:0>6}\n", .{ old_hex[0..7], new_hex[0..7], om });
+            } else {
+                try writer.print("index {s}..{s}\n", .{ old_hex[0..7], new_hex[0..7] });
+            }
+        }
+    } else if (file.old_mode == null) {
         const mode = file.new_mode orelse 0o100644;
         try writer.print("new file mode {o:0>6}\n", .{mode});
         try writer.print("index {s}..{s}\n", .{ old_hex[0..7], new_hex[0..7] });
@@ -844,12 +894,12 @@ pub fn writeFileDiffWithStats(
     if (!content_changed) return .{};
     if (file.old_data.len == 0 and file.new_data.len == 0) return .{};
 
-    if (isBinary(file.old_data) or isBinary(file.new_data)) {
+    if (is_bin) {
         try writer.writeAll("Binary files ");
         if (file.old_mode == null) {
             try writer.writeAll("/dev/null");
         } else {
-            try writePrefixedPath(writer, "a/", file.path, quote_path);
+            try writePrefixedPath(writer, "a/", src_path, quote_path);
         }
         try writer.writeAll(" and ");
         if (file.new_mode == null) {
@@ -865,7 +915,7 @@ pub fn writeFileDiffWithStats(
     if (file.old_mode == null) {
         try writer.writeAll("/dev/null\n");
     } else {
-        try writePrefixedPath(writer, "a/", file.path, quote_path);
+        try writePrefixedPath(writer, "a/", src_path, quote_path);
         try writer.writeByte('\n');
     }
     try writer.writeAll("+++ ");
@@ -874,6 +924,37 @@ pub fn writeFileDiffWithStats(
     } else {
         try writePrefixedPath(writer, "b/", file.path, quote_path);
         try writer.writeByte('\n');
+    }
+
+    if (file.ignore_all_space) {
+        const old_lines = try splitLines(allocator, file.old_data);
+        defer allocator.free(old_lines);
+        const new_lines = try splitLines(allocator, file.new_data);
+        defer allocator.free(new_lines);
+        const old_stripped = try lineStripSpace(allocator, old_lines);
+        defer {
+            for (old_stripped) |s| allocator.free(s);
+            allocator.free(old_stripped);
+        }
+        const new_stripped = try lineStripSpace(allocator, new_lines);
+        defer {
+            for (new_stripped) |s| allocator.free(s);
+            allocator.free(new_stripped);
+        }
+        const old_keys = try allocator.alloc([]const u8, old_stripped.len);
+        defer allocator.free(old_keys);
+        for (old_stripped, 0..) |s, i| old_keys[i] = s;
+        const new_keys = try allocator.alloc([]const u8, new_stripped.len);
+        defer allocator.free(new_keys);
+        for (new_stripped, 0..) |s, i| new_keys[i] = s;
+        var line_diff = try diffLines(allocator, old_keys, new_keys);
+        defer line_diff.deinit(allocator);
+        try writeUnifiedHunksWithOffset(writer, old_lines, new_lines, line_diff.ops, 0, &.{});
+        return .{
+            .is_binary = false,
+            .insertions = line_diff.insertions,
+            .deletions = line_diff.deletions,
+        };
     }
 
     const trimmed = trimCommonBytes(file.old_data, file.new_data, 3);
@@ -920,6 +1001,8 @@ const max_tree_depth: usize = 256;
 
 pub const TreeChange = struct {
     path: []const u8,
+    old_path: ?[]const u8 = null,
+    rename_score: u8 = 0,
     old_mode: ?u32,
     new_mode: ?u32,
     old_oid: objects.Oid,
@@ -1181,14 +1264,30 @@ fn treeChangeLess(_: void, a: TreeChange, b: TreeChange) bool {
 }
 
 fn resolveCommitTreeOid(repo: Repo, rev_oid: objects.Oid) !objects.Oid {
+    if (std.mem.eql(u8, &rev_oid, &Repo.empty_tree_oid)) return rev_oid;
     if (try repo.commitGraphLookup(rev_oid)) |meta| {
         return meta.tree;
     }
-    const peeled = try graph.peelObject(repo, rev_oid);
-    defer repo.allocator.free(peeled.object.data);
-    var header: graph.CommitHeader = undefined;
-    try graph.parseCommitHeader(peeled.object.data, &header);
-    return header.tree;
+    var cur_oid = rev_oid;
+    var depth: usize = 0;
+    while (depth < 8) : (depth += 1) {
+        const obj = try repo.object(cur_oid);
+        defer repo.allocator.free(obj.data);
+        switch (obj.kind) {
+            .tree => return cur_oid,
+            .commit => {
+                var header: graph.CommitHeader = undefined;
+                try graph.parseCommitHeader(obj.data, &header);
+                return header.tree;
+            },
+            .tag => {
+                if (!std.mem.startsWith(u8, obj.data, "object ") or obj.data.len < 47) return error.InvalidObject;
+                cur_oid = try objects.parseOid(obj.data[7..47]);
+            },
+            .blob => return error.NotCommit,
+        }
+    }
+    return error.NotCommit;
 }
 
 /// Releases changes returned by `diffTreeObjects`.
@@ -1477,6 +1576,7 @@ pub const DiffOptions = struct {
     no_abbrev: bool = false,
     ignore_all_space: bool = false,
     filter_renames_only: bool = false,
+    detect_renames: bool = false,
 };
 
 fn changeStatusChar(old_mode: ?u32, new_mode: ?u32) u8 {
@@ -1812,20 +1912,314 @@ fn emitTreeChangesDiff(
     }
 }
 
-fn emitTreeChanges(
+fn loadSideBytes(repo: Repo, dir_cache: ?*worktree.DirCache, path: []const u8, mode: ?u32, oid: objects.Oid) ![]u8 {
+    const m = mode orelse return repo.allocator.alloc(u8, 0);
+    if (dir_cache) |dc| {
+        return readWorktreeBytes(repo, dc, path, m);
+    }
+    return loadBlobBytes(repo, oid);
+}
+
+fn similarityScore(allocator: std.mem.Allocator, a: []const u8, b: []const u8) !u8 {
+    if (a.len == 0 or b.len == 0) return 0;
+    if (std.mem.eql(u8, a, b)) return 100;
+    const min_len = @min(a.len, b.len);
+    const max_len = @max(a.len, b.len);
+    // Quick length ratio rejection: cannot reach 50% if smaller < half of larger.
+    if (min_len * 2 < max_len) return 0;
+    if (isBinary(a) or isBinary(b)) return 0;
+
+    var counts: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+    defer counts.deinit(allocator);
+    var it_a = std.mem.splitScalar(u8, a, '\n');
+    var lines_a: usize = 0;
+    while (it_a.next()) |line| {
+        lines_a += 1;
+        if (lines_a > 20000) break;
+        if (line.len == 0) continue;
+        const h = std.hash.Wyhash.hash(0, line);
+        const gop = try counts.getOrPut(allocator, h);
+        if (gop.found_existing) {
+            gop.value_ptr.* +|= 1;
+        } else {
+            gop.value_ptr.* = 1;
+        }
+    }
+    var matched_bytes: usize = 0;
+    var it_b = std.mem.splitScalar(u8, b, '\n');
+    var lines_b: usize = 0;
+    while (it_b.next()) |line| {
+        lines_b += 1;
+        if (lines_b > 20000) break;
+        if (line.len == 0) continue;
+        const h = std.hash.Wyhash.hash(0, line);
+        if (counts.getPtr(h)) |ptr| {
+            if (ptr.* > 0) {
+                ptr.* -= 1;
+                matched_bytes += line.len + 1;
+            }
+        }
+    }
+    const pct = (@min(matched_bytes, max_len) * 100) / max_len;
+    return @intCast(@min(pct, 99));
+}
+
+/// Detects exact and similarity (>=50%) renames between deleted and added entries.
+/// Caller frees the returned slice (paths remain borrowed from `changes`).
+pub fn detectRenames(
     repo: Repo,
     changes: []const TreeChange,
+    dir_cache: ?*worktree.DirCache,
+) ![]TreeChange {
+    var deleted_idx: std.ArrayList(usize) = .empty;
+    defer deleted_idx.deinit(repo.allocator);
+    var added_idx: std.ArrayList(usize) = .empty;
+    defer added_idx.deinit(repo.allocator);
+    for (changes, 0..) |ch, i| {
+        if (ch.old_mode != null and ch.new_mode == null) {
+            try deleted_idx.append(repo.allocator, i);
+        } else if (ch.old_mode == null and ch.new_mode != null) {
+            try added_idx.append(repo.allocator, i);
+        }
+    }
+    if (deleted_idx.items.len == 0 or added_idx.items.len == 0) {
+        return repo.allocator.dupe(TreeChange, changes);
+    }
+
+    const used_del = try repo.allocator.alloc(bool, deleted_idx.items.len);
+    defer repo.allocator.free(used_del);
+    @memset(used_del, false);
+    const used_add = try repo.allocator.alloc(bool, added_idx.items.len);
+    defer repo.allocator.free(used_add);
+    @memset(used_add, false);
+
+    var out: std.ArrayList(TreeChange) = .empty;
+    errdefer out.deinit(repo.allocator);
+
+    // Pass 1: exact OID matches (score 100).
+    for (deleted_idx.items, 0..) |di, d_pos| {
+        const dch = changes[di];
+        for (added_idx.items, 0..) |ai, a_pos| {
+            if (used_add[a_pos]) continue;
+            const ach = changes[ai];
+            if (std.mem.eql(u8, &dch.old_oid, &ach.new_oid)) {
+                used_del[d_pos] = true;
+                used_add[a_pos] = true;
+                try out.append(repo.allocator, .{
+                    .path = ach.path,
+                    .old_path = dch.path,
+                    .rename_score = 100,
+                    .old_mode = dch.old_mode,
+                    .new_mode = ach.new_mode,
+                    .old_oid = dch.old_oid,
+                    .new_oid = ach.new_oid,
+                });
+                break;
+            }
+        }
+    }
+
+    // Pass 2: similarity matching (>=50%) for bounded remaining pairs.
+    var rem_d: usize = 0;
+    for (used_del) |u| {
+        if (!u) rem_d += 1;
+    }
+    var rem_a: usize = 0;
+    for (used_add) |u| {
+        if (!u) rem_a += 1;
+    }
+    if (rem_d > 0 and rem_a > 0 and rem_d * rem_a <= 4096) {
+        for (deleted_idx.items, 0..) |di, d_pos| {
+            if (used_del[d_pos]) continue;
+            const dch = changes[di];
+            const d_bytes = loadBlobBytes(repo, dch.old_oid) catch continue;
+            defer repo.allocator.free(d_bytes);
+            var best_score: u8 = 49;
+            var best_a_pos: ?usize = null;
+            for (added_idx.items, 0..) |ai, a_pos| {
+                if (used_add[a_pos]) continue;
+                const ach = changes[ai];
+                const a_bytes = loadSideBytes(repo, dir_cache, ach.path, ach.new_mode, ach.new_oid) catch continue;
+                defer repo.allocator.free(a_bytes);
+                const sc = try similarityScore(repo.allocator, d_bytes, a_bytes);
+                if (sc > best_score) {
+                    best_score = sc;
+                    best_a_pos = a_pos;
+                }
+            }
+            if (best_a_pos) |a_pos| {
+                const ach = changes[added_idx.items[a_pos]];
+                used_del[d_pos] = true;
+                used_add[a_pos] = true;
+                try out.append(repo.allocator, .{
+                    .path = ach.path,
+                    .old_path = dch.path,
+                    .rename_score = best_score,
+                    .old_mode = dch.old_mode,
+                    .new_mode = ach.new_mode,
+                    .old_oid = dch.old_oid,
+                    .new_oid = ach.new_oid,
+                });
+            }
+        }
+    }
+
+    // Emit all non-D/A entries and unpaired D/A entries.
+    for (changes) |ch| {
+        if (ch.old_mode != null and ch.new_mode != null) {
+            try out.append(repo.allocator, ch);
+        }
+    }
+    for (deleted_idx.items, 0..) |di, d_pos| {
+        if (!used_del[d_pos]) try out.append(repo.allocator, changes[di]);
+    }
+    for (added_idx.items, 0..) |ai, a_pos| {
+        if (!used_add[a_pos]) try out.append(repo.allocator, changes[ai]);
+    }
+
+    std.mem.sort(TreeChange, out.items, {}, treeChangeLess);
+    return out.toOwnedSlice(repo.allocator);
+}
+
+fn writeRawRenameEntry(ch: TreeChange, opts: DiffOptions, writer: *std.Io.Writer) !void {
+    const old_mode = ch.old_mode orelse 0;
+    const new_mode = ch.new_mode orelse 0;
+    const old_hex = objects.formatOid(ch.old_oid);
+    const new_hex = objects.formatOid(ch.new_oid);
+    const oid_len: usize = if (opts.no_abbrev) 40 else 7;
+    const src_path = ch.old_path orelse ch.path;
+    try writer.print(":{o:0>6} {o:0>6} {s} {s} R{d:0>3}", .{
+        old_mode,
+        new_mode,
+        old_hex[0..oid_len],
+        new_hex[0..oid_len],
+        ch.rename_score,
+    });
+    if (opts.nul_terminated) {
+        try writer.writeByte(0);
+        try writer.writeAll(src_path);
+        try writer.writeByte(0);
+        try writer.writeAll(ch.path);
+        try writer.writeByte(0);
+    } else {
+        try writer.writeByte('\t');
+        try writePath(writer, src_path, opts.quote_path);
+        try writer.writeByte('\t');
+        try writePath(writer, ch.path, opts.quote_path);
+        try writer.writeByte('\n');
+    }
+}
+
+fn emitTreeChangesWithWorktree(
+    repo: Repo,
+    raw_changes: []const TreeChange,
+    dir_cache: ?*worktree.DirCache,
     opts: DiffOptions,
     writer: *std.Io.Writer,
 ) !bool {
-    if (opts.filter_renames_only) return false;
-    if (opts.quiet) return changes.len > 0;
+    const owned_renamed: ?[]TreeChange = if (opts.detect_renames or opts.filter_renames_only)
+        try detectRenames(repo, raw_changes, dir_cache)
+    else
+        null;
+    defer if (owned_renamed) |s| repo.allocator.free(s);
+    const changes: []const TreeChange = owned_renamed orelse raw_changes;
+
+    var emitted_any = false;
+    if (opts.quiet) {
+        for (changes) |ch| {
+            if (opts.filter_renames_only and ch.rename_score == 0) continue;
+            return true;
+        }
+        return false;
+    }
+
     switch (opts.mode) {
-        .patch => try emitTreeChangesDiff(repo, changes, opts.quote_path, writer),
-        .stat => try emitDiffStat(repo, changes, opts.quote_path, "", false, writer),
-        .shortstat => try emitDiffStat(repo, changes, opts.quote_path, "", true, writer),
+        .patch => {
+            for (changes) |ch| {
+                if (opts.filter_renames_only and ch.rename_score == 0) continue;
+                const same_oid = std.mem.eql(u8, &ch.old_oid, &ch.new_oid);
+                const old_data = if (ch.old_mode == null or same_oid)
+                    try repo.allocator.alloc(u8, 0)
+                else
+                    try loadBlobBytes(repo, ch.old_oid);
+                defer repo.allocator.free(old_data);
+                const new_data = if (ch.new_mode == null or same_oid)
+                    try repo.allocator.alloc(u8, 0)
+                else
+                    try loadSideBytes(repo, dir_cache, ch.path, ch.new_mode, ch.new_oid);
+                defer repo.allocator.free(new_data);
+                _ = try writeFileDiffWithStats(repo.allocator, .{
+                    .path = ch.path,
+                    .old_path = ch.old_path,
+                    .rename_score = ch.rename_score,
+                    .old_mode = ch.old_mode,
+                    .new_mode = ch.new_mode,
+                    .old_oid = ch.old_oid,
+                    .new_oid = ch.new_oid,
+                    .old_data = old_data,
+                    .new_data = new_data,
+                    .ignore_all_space = opts.ignore_all_space,
+                }, opts.quote_path, writer);
+                emitted_any = true;
+            }
+        },
+        .stat, .shortstat => {
+            var stats: std.ArrayList(FileStatEntry) = .empty;
+            defer {
+                for (stats.items) |entry| repo.allocator.free(entry.display_path);
+                stats.deinit(repo.allocator);
+            }
+            var max_path_width: usize = 0;
+            var max_changes: usize = 0;
+            var total_ins: usize = 0;
+            var total_del: usize = 0;
+            for (changes) |ch| {
+                if (opts.filter_renames_only and ch.rename_score == 0) continue;
+                const same_oid = std.mem.eql(u8, &ch.old_oid, &ch.new_oid);
+                const old_data = if (ch.old_mode == null or same_oid)
+                    try repo.allocator.alloc(u8, 0)
+                else
+                    try loadBlobBytes(repo, ch.old_oid);
+                defer repo.allocator.free(old_data);
+                const new_data = if (ch.new_mode == null or same_oid)
+                    try repo.allocator.alloc(u8, 0)
+                else
+                    try loadSideBytes(repo, dir_cache, ch.path, ch.new_mode, ch.new_oid);
+                defer repo.allocator.free(new_data);
+                if (opts.ignore_all_space and ch.rename_score == 0 and ch.old_mode == ch.new_mode and !same_oid and !isBinary(old_data) and !isBinary(new_data)) {
+                    const oc = try stripAllSpaceAlloc(repo.allocator, old_data);
+                    defer repo.allocator.free(oc);
+                    const nc = try stripAllSpaceAlloc(repo.allocator, new_data);
+                    defer repo.allocator.free(nc);
+                    if (std.mem.eql(u8, oc, nc)) continue;
+                }
+                try appendFileStat(repo.allocator, &stats, ch.path, opts.quote_path, opts.mode == .stat, same_oid, old_data, new_data, &max_path_width, &max_changes, &total_ins, &total_del);
+                emitted_any = true;
+            }
+            if (stats.items.len > 0) {
+                if (opts.mode == .stat) {
+                    try writeDiffStatEntries(stats.items, max_path_width, max_changes, total_ins, total_del, "", writer);
+                } else {
+                    try writeShortStatSummary(stats.items.len, total_ins, total_del, writer);
+                }
+            }
+        },
         .name_only => {
             for (changes) |ch| {
+                if (opts.filter_renames_only and ch.rename_score == 0) continue;
+                if (opts.ignore_all_space and ch.rename_score == 0 and ch.old_mode != null and ch.new_mode != null and ch.old_mode == ch.new_mode and !std.mem.eql(u8, &ch.old_oid, &ch.new_oid)) {
+                    const od = try loadBlobBytes(repo, ch.old_oid);
+                    defer repo.allocator.free(od);
+                    const nd = try loadSideBytes(repo, dir_cache, ch.path, ch.new_mode, ch.new_oid);
+                    defer repo.allocator.free(nd);
+                    if (!isBinary(od) and !isBinary(nd)) {
+                        const oc = try stripAllSpaceAlloc(repo.allocator, od);
+                        defer repo.allocator.free(oc);
+                        const nc = try stripAllSpaceAlloc(repo.allocator, nd);
+                        defer repo.allocator.free(nc);
+                        if (std.mem.eql(u8, oc, nc)) continue;
+                    }
+                }
                 if (opts.nul_terminated) {
                     try writer.writeAll(ch.path);
                     try writer.writeByte(0);
@@ -1833,10 +2227,43 @@ fn emitTreeChanges(
                     try writePath(writer, ch.path, opts.quote_path);
                     try writer.writeByte('\n');
                 }
+                emitted_any = true;
             }
         },
         .name_status => {
             for (changes) |ch| {
+                if (opts.filter_renames_only and ch.rename_score == 0) continue;
+                if (ch.rename_score > 0 and ch.old_path != null) {
+                    try writer.print("R{d:0>3}", .{ch.rename_score});
+                    if (opts.nul_terminated) {
+                        try writer.writeByte(0);
+                        try writer.writeAll(ch.old_path.?);
+                        try writer.writeByte(0);
+                        try writer.writeAll(ch.path);
+                        try writer.writeByte(0);
+                    } else {
+                        try writer.writeByte('\t');
+                        try writePath(writer, ch.old_path.?, opts.quote_path);
+                        try writer.writeByte('\t');
+                        try writePath(writer, ch.path, opts.quote_path);
+                        try writer.writeByte('\n');
+                    }
+                    emitted_any = true;
+                    continue;
+                }
+                if (opts.ignore_all_space and ch.old_mode != null and ch.new_mode != null and ch.old_mode == ch.new_mode and !std.mem.eql(u8, &ch.old_oid, &ch.new_oid)) {
+                    const od = try loadBlobBytes(repo, ch.old_oid);
+                    defer repo.allocator.free(od);
+                    const nd = try loadSideBytes(repo, dir_cache, ch.path, ch.new_mode, ch.new_oid);
+                    defer repo.allocator.free(nd);
+                    if (!isBinary(od) and !isBinary(nd)) {
+                        const oc = try stripAllSpaceAlloc(repo.allocator, od);
+                        defer repo.allocator.free(oc);
+                        const nc = try stripAllSpaceAlloc(repo.allocator, nd);
+                        defer repo.allocator.free(nc);
+                        if (std.mem.eql(u8, oc, nc)) continue;
+                    }
+                }
                 try writer.writeByte(changeStatusChar(ch.old_mode, ch.new_mode));
                 if (opts.nul_terminated) {
                     try writer.writeByte(0);
@@ -1847,33 +2274,173 @@ fn emitTreeChanges(
                     try writePath(writer, ch.path, opts.quote_path);
                     try writer.writeByte('\n');
                 }
+                emitted_any = true;
             }
         },
         .raw => {
             for (changes) |ch| {
-                try writeRawEntry(ch.old_mode, ch.new_mode, ch.old_oid, ch.new_oid, ch.path, opts, writer);
+                if (opts.filter_renames_only and ch.rename_score == 0) continue;
+                if (ch.rename_score > 0 and ch.old_path != null) {
+                    try writeRawRenameEntry(ch, opts, writer);
+                } else {
+                    try writeRawEntry(ch.old_mode, ch.new_mode, ch.old_oid, ch.new_oid, ch.path, opts, writer);
+                }
+                emitted_any = true;
             }
         },
         .numstat => {
             for (changes) |ch| {
+                if (opts.filter_renames_only and ch.rename_score == 0) continue;
                 const same_oid = std.mem.eql(u8, &ch.old_oid, &ch.new_oid);
                 const old_data = if (ch.old_mode == null or same_oid)
                     try repo.allocator.alloc(u8, 0)
                 else
                     try loadBlobBytes(repo, ch.old_oid);
                 defer repo.allocator.free(old_data);
-
                 const new_data = if (ch.new_mode == null or same_oid)
                     try repo.allocator.alloc(u8, 0)
                 else
-                    try loadBlobBytes(repo, ch.new_oid);
+                    try loadSideBytes(repo, dir_cache, ch.path, ch.new_mode, ch.new_oid);
                 defer repo.allocator.free(new_data);
 
+                if (ch.rename_score > 0 and ch.old_path != null) {
+                    const binary = !same_oid and (isBinary(old_data) or isBinary(new_data));
+                    if (binary) {
+                        try writer.writeAll("-\t-\t");
+                    } else if (same_oid) {
+                        try writer.writeAll("0\t0\t");
+                    } else {
+                        const trimmed = trimCommonBytes(old_data, new_data, 0);
+                        const old_lines = try splitLines(repo.allocator, trimmed.old_slice);
+                        defer repo.allocator.free(old_lines);
+                        const new_lines = try splitLines(repo.allocator, trimmed.new_slice);
+                        defer repo.allocator.free(new_lines);
+                        var ld = try diffLines(repo.allocator, old_lines, new_lines);
+                        defer ld.deinit(repo.allocator);
+                        try writer.print("{d}\t{d}\t", .{ ld.insertions, ld.deletions });
+                    }
+                    if (opts.nul_terminated) {
+                        try writer.writeByte(0);
+                        try writer.writeAll(ch.old_path.?);
+                        try writer.writeByte(0);
+                        try writer.writeAll(ch.path);
+                        try writer.writeByte(0);
+                    } else {
+                        const old_p = ch.old_path.?;
+                        const new_p = ch.path;
+                        var common_slash: usize = 0;
+                        const min_l = @min(old_p.len, new_p.len);
+                        var k: usize = 0;
+                        while (k < min_l and old_p[k] == new_p[k]) : (k += 1) {
+                            if (old_p[k] == '/') common_slash = k + 1;
+                        }
+                        if (common_slash > 0) {
+                            try writePath(writer, old_p[0..common_slash], opts.quote_path);
+                            try writer.writeByte('{');
+                            try writePath(writer, old_p[common_slash..], opts.quote_path);
+                            try writer.writeAll(" => ");
+                            try writePath(writer, new_p[common_slash..], opts.quote_path);
+                            try writer.writeAll("}\n");
+                        } else {
+                            try writePath(writer, old_p, opts.quote_path);
+                            try writer.writeAll(" => ");
+                            try writePath(writer, new_p, opts.quote_path);
+                            try writer.writeByte('\n');
+                        }
+                    }
+                    emitted_any = true;
+                    continue;
+                }
+
                 try writeNumstatEntry(repo.allocator, ch.path, same_oid, old_data, new_data, opts, writer);
+                emitted_any = true;
             }
         },
     }
-    return changes.len > 0;
+    return emitted_any;
+}
+
+fn emitTreeChanges(
+    repo: Repo,
+    changes: []const TreeChange,
+    opts: DiffOptions,
+    writer: *std.Io.Writer,
+) !bool {
+    return emitTreeChangesWithWorktree(repo, changes, null, opts, writer);
+}
+
+fn diffRevAndIndexAgainstWorktree(
+    repo: Repo,
+    rev_tree: []const worktree.Entry,
+    index_entries: []const worktree.Entry,
+    index_mtime_ns: ?i96,
+    pathspecs: *const Pathspecs,
+    opts: DiffOptions,
+    writer: *std.Io.Writer,
+) !bool {
+    var dir_cache = worktree.DirCache.init(repo);
+    defer dir_cache.deinit();
+
+    var changes: std.ArrayList(TreeChange) = .empty;
+    defer changes.deinit(repo.allocator);
+
+    var ri: usize = 0;
+    var ii: usize = 0;
+    while (ri < rev_tree.len or ii < index_entries.len) {
+        const cmp: std.math.Order = if (ri == rev_tree.len)
+            .gt
+        else if (ii == index_entries.len)
+            .lt
+        else
+            std.mem.order(u8, rev_tree[ri].path, index_entries[ii].path);
+
+        switch (cmp) {
+            .lt, .eq => {
+                const entry = rev_tree[ri];
+                ri += 1;
+                if (cmp == .eq) {
+                    // Advance past any duplicate stages in index for the same path.
+                    while (ii < index_entries.len and std.mem.eql(u8, index_entries[ii].path, entry.path)) : (ii += 1) {}
+                }
+                if (!try pathspecs.matches(entry.path)) continue;
+                const inspected = try worktree.inspectEntry(repo, &dir_cache, entry, null);
+                const new_mode: ?u32 = inspected.mode;
+                const new_oid: objects.Oid = if (new_mode != null)
+                    (inspected.oid orelse continue)
+                else
+                    zero_oid;
+                if (new_mode) |actual_mode| {
+                    if (actual_mode == entry.mode and std.mem.eql(u8, &new_oid, &entry.oid)) continue;
+                }
+                try changes.append(repo.allocator, .{
+                    .path = entry.path,
+                    .old_mode = entry.mode,
+                    .new_mode = new_mode,
+                    .old_oid = entry.oid,
+                    .new_oid = new_oid,
+                });
+            },
+            .gt => {
+                // Path exists in index (staged/added) but not in rev_tree!
+                const idx_entry = index_entries[ii];
+                ii += 1;
+                while (ii < index_entries.len and std.mem.eql(u8, index_entries[ii].path, idx_entry.path)) : (ii += 1) {}
+                if (!try pathspecs.matches(idx_entry.path)) continue;
+                const inspected = try worktree.inspectEntry(repo, &dir_cache, idx_entry, index_mtime_ns);
+                const new_mode: ?u32 = inspected.mode;
+                if (new_mode == null) continue; // deleted from worktree too -> net no-op vs rev_tree
+                const new_oid = inspected.oid orelse continue;
+                try changes.append(repo.allocator, .{
+                    .path = idx_entry.path,
+                    .old_mode = null,
+                    .new_mode = new_mode,
+                    .old_oid = zero_oid,
+                    .new_oid = new_oid,
+                });
+            },
+        }
+    }
+    return emitTreeChangesWithWorktree(repo, changes.items, &dir_cache, opts, writer);
 }
 
 /// Runs `git diff --no-index /dev/null <path>` for an untracked working-tree file.
@@ -1944,6 +2511,9 @@ pub fn runDiff(
     const rev = rev_arg orelse {
         const idx = try worktree.indexWithMeta(repo);
         defer worktree.free(repo, idx.entries);
+        if (opts.detect_renames or opts.filter_renames_only or opts.ignore_all_space) {
+            return diffRevAndIndexAgainstWorktree(repo, idx.entries, &.{}, idx.mtime_ns, pathspecs, opts, writer);
+        }
         return diffEntriesAgainstWorktree(repo, idx.entries, idx.mtime_ns, pathspecs, opts, writer);
     };
 
@@ -1977,6 +2547,20 @@ pub fn runDiff(
     const rev_oid = try graph.resolveRev(repo, rev);
     const rev_tree = try worktree.tree(repo, rev_oid);
     defer worktree.free(repo, rev_tree);
+    ensureEntriesSorted(rev_tree);
+
+    const idx_opt = worktree.indexWithMeta(repo) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    defer if (idx_opt) |idx| worktree.free(repo, idx.entries);
+    if (idx_opt) |idx| {
+        ensureEntriesSorted(idx.entries);
+        return diffRevAndIndexAgainstWorktree(repo, rev_tree, idx.entries, idx.mtime_ns, pathspecs, opts, writer);
+    }
+    if (opts.detect_renames or opts.filter_renames_only or opts.ignore_all_space) {
+        return diffRevAndIndexAgainstWorktree(repo, rev_tree, &.{}, null, pathspecs, opts, writer);
+    }
     return diffEntriesAgainstWorktree(repo, rev_tree, null, pathspecs, opts, writer);
 }
 
@@ -2087,6 +2671,7 @@ pub const ShowOptions = struct {
     name_status: bool = false,
     nul_terminated: bool = false,
     filter_renames_only: bool = false,
+    detect_renames: bool = false,
     ignore_all_space: bool = false,
     quote_path: bool = true,
 };
@@ -2375,6 +2960,8 @@ pub fn runShow(
             .quote_path = opts.quote_path,
             .nul_terminated = opts.nul_terminated,
             .filter_renames_only = opts.filter_renames_only,
+            .detect_renames = opts.detect_renames,
+            .ignore_all_space = opts.ignore_all_space,
         }, writer);
     } else if (opts.stat and opts.patch) {
         const sep = if (opts.pretty_tformat_short_iso) "---\n" else "\n";
@@ -2383,7 +2970,14 @@ pub fn runShow(
         try emitDiffStat(repo, changes, opts.quote_path, "\n", false, writer);
     } else if (opts.patch and changes.len > 0) {
         if (!opts.format_empty) try writer.writeByte('\n');
-        try emitTreeChangesDiff(repo, changes, opts.quote_path, writer);
+        _ = try emitTreeChanges(repo, changes, .{
+            .mode = .patch,
+            .quote_path = opts.quote_path,
+            .nul_terminated = opts.nul_terminated,
+            .filter_renames_only = opts.filter_renames_only,
+            .detect_renames = opts.detect_renames,
+            .ignore_all_space = opts.ignore_all_space,
+        }, writer);
     }
 }
 
@@ -2710,6 +3304,7 @@ pub const LogDiffFlags = struct {
     numstat: bool = false,
     nul_terminated: bool = false,
     quote_path: bool = true,
+    detect_renames: bool = false,
 
     pub fn any(self: LogDiffFlags) bool {
         return self.stat or self.name_only or self.name_status or self.raw or self.numstat;
@@ -2740,7 +3335,7 @@ pub fn writeCommitDiffFromDataCached(
     defer freeTreeChanges(repo.allocator, changes);
     if (changes.len == 0) return false;
 
-    if (flags.nul_terminated and (flags.raw or flags.numstat)) {
+    if (flags.raw or flags.numstat) {
         try writer.writeByte('\n');
     }
     if (flags.raw) {
@@ -2748,6 +3343,7 @@ pub fn writeCommitDiffFromDataCached(
             .mode = .raw,
             .quote_path = flags.quote_path,
             .nul_terminated = flags.nul_terminated,
+            .detect_renames = flags.detect_renames,
         }, writer);
     }
     if (flags.numstat) {
@@ -2755,6 +3351,7 @@ pub fn writeCommitDiffFromDataCached(
             .mode = .numstat,
             .quote_path = flags.quote_path,
             .nul_terminated = flags.nul_terminated,
+            .detect_renames = flags.detect_renames,
         }, writer);
     }
     if (flags.stat) {
@@ -2762,6 +3359,7 @@ pub fn writeCommitDiffFromDataCached(
             .mode = .stat,
             .quote_path = flags.quote_path,
             .nul_terminated = flags.nul_terminated,
+            .detect_renames = flags.detect_renames,
         }, writer);
     }
     if (flags.name_only) {
@@ -2769,6 +3367,7 @@ pub fn writeCommitDiffFromDataCached(
             .mode = .name_only,
             .quote_path = flags.quote_path,
             .nul_terminated = flags.nul_terminated,
+            .detect_renames = flags.detect_renames,
         }, writer);
     }
     if (flags.name_status) {
@@ -2776,6 +3375,7 @@ pub fn writeCommitDiffFromDataCached(
             .mode = .name_status,
             .quote_path = flags.quote_path,
             .nul_terminated = flags.nul_terminated,
+            .detect_renames = flags.detect_renames,
         }, writer);
     }
     return true;

@@ -15,16 +15,20 @@ used only to create test fixtures:
   `f9252faa005cfb31993d48c2ef87a2f31422e9944a079d759e8a82ff1e566c3b`.
 - Phobos `src/components/feather_updates.zig`, SHA-256
   `38dae9a5c08cc63e7ba01015504033cea30cb7bdd41240f878ae8e39816cbd45`.
-- Upstream `getpaseo/paseo` (`packages/server/src/`), commit
-  `eafd384786b6cc82c3eeea91626ceb707be203a9`.
+- Upstream `getpaseo/paseo` (`packages/`, `plugins/`), commit
+  `c8c62e4`.
 
 ugit accepts repeatable global options `-C <directory>`, `--no-pager`,
-`--no-optional-locks`, `--literal-pathspecs`, and `-c <key>=<value>`
+--no-optional-locks, `--literal-pathspecs`, and `-c <key>=<value>`
 (`core.quotePath`, `core.fsmonitor`, `safe.bareRepository`,
 `diff.suppressBlankEmpty`, `maintenance.auto`, `gc.auto`,
-`fetch.writeCommitGraph`, `core.excludesFile`, `core.ignoreCase`) before a
-command, plus `--version` and environment variables `GIT_DIR`,
-`GIT_INDEX_FILE`, and `GIT_LITERAL_PATHSPECS`. No shell is used.
+`fetch.writeCommitGraph`, `core.excludesFile`, `core.ignoreCase`,
+`url.<base>.insteadOf`) before a command, plus `--version` and environment
+variables `GIT_DIR`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`,
+`GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_CEILING_DIRECTORIES`,
+`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n`,
+`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`, and
+`GIT_LITERAL_PATHSPECS`. No shell is used.
 There are 50 command families (18 Moonraker/Phobos updater families plus
 `diff`, `show`, `blame`, `ls-files`, `show-ref`, `tag`, `ls-tree`,
 `hash-object`, `switch`, `merge`, `symbolic-ref`, `check-ref-format`,
@@ -135,8 +139,8 @@ safe against a hostile process concurrently rewriting the same repository.
 
 | Input | Bound |
 | --- | --- |
-| CLI argv | 256 arguments, 4096 bytes per argument |
-| Pathspecs | 256 pathspecs, 4096 bytes per pathspec |
+| CLI argv | 4096 arguments, 4096 bytes per argument |
+| Pathspecs | 1024 pathspecs, 4096 bytes per pathspec |
 | Diff lines / Myers edit distance | 200,000 lines, 1024 edit distance (fallback to delete-all/insert-all) |
 | Commit message (`-m` / `-F`) | 1 MiB |
 | `cat-file --batch-check` stdin | 100,000 lines, 4096 bytes per line |

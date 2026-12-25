@@ -2,7 +2,7 @@
 //! Closed command grammar for the Moonraker/Phobos and microagent Git callers.
 const std = @import("std");
 
-pub const max_args: usize = 256;
+pub const max_args: usize = 4096;
 pub const max_arg_bytes: usize = 4096;
 pub const Command = enum {
     status,
@@ -72,8 +72,16 @@ pub const Invocation = struct {
     ignore_case: ?bool = null,
     git_dir_env: ?[]const u8 = null,
     index_file_env: ?[]const u8 = null,
+    object_dir_env: ?[]const u8 = null,
+    alt_object_dirs_env: ?[]const u8 = null,
+    ceiling_dirs_env: ?[]const u8 = null,
+    config_global_env: ?[]const u8 = null,
+    config_system_env: ?[]const u8 = null,
+    config_nosystem_env: bool = false,
+    home_env: ?[]const u8 = null,
+    xdg_config_home_env: ?[]const u8 = null,
     github_token_env: ?[]const u8 = null,
-    config_overrides: [16]ConfigOverride = @splat(.{ .key = "", .value = "" }),
+    config_overrides: [32]ConfigOverride = @splat(.{ .key = "", .value = "" }),
     config_override_count: usize = 0,
     command: Command,
     args: []const []const u8,
@@ -99,7 +107,7 @@ pub fn parse(argv: []const []const u8) ParseError!Invocation {
     var literal_pathspecs: bool = false;
     var excludes_file: ?[]const u8 = null;
     var ignore_case: ?bool = null;
-    var config_overrides: [16]ConfigOverride = @splat(.{ .key = "", .value = "" });
+    var config_overrides: [32]ConfigOverride = @splat(.{ .key = "", .value = "" });
     var config_override_count: usize = 0;
 
     while (index < argv.len) {

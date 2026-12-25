@@ -7,6 +7,8 @@ const pack = @import("pack.zig");
 const commit_graph = @import("commit_graph.zig");
 const zlib = @import("zlib.zig");
 
+const config_file = @import("config.zig");
+
 allocator: std.mem.Allocator,
 io: std.Io,
 dir: std.Io.Dir,
@@ -15,9 +17,53 @@ common: std.Io.Dir,
 packs: *pack.Cache,
 cg: ?*commit_graph.Chain = null,
 index_file: ?[]const u8 = null,
+is_bare: bool = false,
+objects_dir: ?std.Io.Dir = null,
+alt_objects: ?*AltObjects = null,
 
 pub const max_file_bytes: usize = 64 * 1024 * 1024;
 pub const max_refs: usize = 100000;
+pub const max_alternates: usize = 8;
+pub const max_discovery_depth: usize = 64;
+
+/// Canonical SHA-1 of the empty Git tree (`4b825dc642cb6eb9a060e54bf8d69288fbee4904`).
+pub const empty_tree_oid: objects.Oid = .{
+    0x4b, 0x82, 0x5d, 0xc6, 0x42, 0xcb, 0x6e, 0xb9, 0xa0, 0x60,
+    0xe5, 0x4b, 0xf8, 0xd6, 0x92, 0x88, 0xfb, 0xee, 0x49, 0x04,
+};
+
+pub const AltEntry = struct {
+    dir: std.Io.Dir,
+    packs: pack.Cache,
+};
+
+pub const AltObjects = struct {
+    entries: [max_alternates]AltEntry = undefined,
+    len: usize = 0,
+
+    pub fn deinit(self: *AltObjects, allocator: std.mem.Allocator, io: std.Io) void {
+        for (self.entries[0..self.len]) |*e| {
+            e.packs.deinit(allocator, io);
+            e.dir.close(io);
+        }
+        self.len = 0;
+    }
+
+    pub fn invalidate(self: *AltObjects, allocator: std.mem.Allocator, io: std.Io) void {
+        for (self.entries[0..self.len]) |*e| {
+            e.packs.invalidate(allocator, io);
+        }
+    }
+};
+
+pub const OpenOptions = struct {
+    git_dir_env: ?[]const u8 = null,
+    index_file_env: ?[]const u8 = null,
+    object_dir_env: ?[]const u8 = null,
+    alt_object_dirs_env: ?[]const u8 = null,
+    ceiling_dirs_env: ?[]const u8 = null,
+};
+
 pub const Object = struct {
     kind: objects.Kind,
     data: []u8,
@@ -25,7 +71,7 @@ pub const Object = struct {
 pub const Ref = struct { name: []const u8, oid: objects.Oid };
 
 pub fn open(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Repo {
-    return openWithEnv(allocator, io, path, null, null);
+    return openWithOptions(allocator, io, path, .{});
 }
 
 pub fn openWithEnv(
@@ -35,22 +81,150 @@ pub fn openWithEnv(
     git_dir_env: ?[]const u8,
     index_file_env: ?[]const u8,
 ) !Repo {
-    const dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
-    errdefer dir.close(io);
-    const git = if (git_dir_env) |gd| blk: {
-        // misra-lint: allow deprecated_api std.fs.path.isAbsolute is current; this is not deprecated std.Io.Dir.path.
-        const base = if (std.fs.path.isAbsolute(gd)) std.Io.Dir.cwd() else dir;
-        break :blk try base.openDir(io, gd, .{ .iterate = true });
-    } else dir.openDir(io, ".git", .{ .iterate = true }) catch |err| switch (err) {
+    return openWithOptions(allocator, io, path, .{
+        .git_dir_env = git_dir_env,
+        .index_file_env = index_file_env,
+    });
+}
+
+fn matchesCeiling(cur: []const u8, ceiling_env: ?[]const u8) bool {
+    const raw = ceiling_env orelse return false;
+    var it = std.mem.splitScalar(u8, raw, ':');
+    while (it.next()) |entry| {
+        const trimmed = std.mem.trimEnd(u8, entry, "/");
+        if (trimmed.len == 0) continue;
+        if (std.mem.eql(u8, cur, trimmed)) return true;
+    }
+    return false;
+}
+
+fn openGitInDir(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !?std.Io.Dir {
+    const opened = dir.openDir(io, ".git", .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return null,
         error.NotDir => blk: {
             const pointer = try dir.readFileAlloc(io, ".git", allocator, .limited(4096));
             defer allocator.free(pointer);
             if (!std.mem.startsWith(u8, pointer, "gitdir: ")) return error.InvalidGitDirectory;
             const target = std.mem.trimEnd(u8, pointer[8..], "\r\n");
             if (target.len == 0 or std.mem.findAny(u8, target, "\r\n\x00") != null) return error.InvalidGitDirectory;
-            break :blk try dir.openDir(io, target, .{ .iterate = true });
+            // misra-lint: allow deprecated_api std.fs.path.isAbsolute is current; this is not deprecated std.Io.Dir.path.
+            const base = if (std.fs.path.isAbsolute(target)) std.Io.Dir.cwd() else dir;
+            break :blk try base.openDir(io, target, .{ .iterate = true });
         },
         else => return err,
+    };
+    return opened;
+}
+
+fn parseAlternateObjectDirs(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    base_dir: std.Io.Dir,
+    raw: []const u8,
+) !?*AltObjects {
+    const alts = try allocator.create(AltObjects);
+    alts.* = .{};
+    errdefer {
+        alts.deinit(allocator, io);
+        allocator.destroy(alts);
+    }
+    var i: usize = 0;
+    var path_buf: [4096]u8 = @splat(0);
+    while (i < raw.len and alts.len < max_alternates) {
+        var out_len: usize = 0;
+        if (raw[i] == '"') {
+            i += 1;
+            while (i < raw.len and raw[i] != '"') {
+                if (raw[i] == '\\' and i + 1 < raw.len) {
+                    i += 1;
+                }
+                if (out_len < path_buf.len) {
+                    path_buf[out_len] = raw[i];
+                    out_len += 1;
+                }
+                i += 1;
+            }
+            if (i < raw.len and raw[i] == '"') i += 1;
+            if (i < raw.len and raw[i] == ':') i += 1;
+        } else {
+            while (i < raw.len and raw[i] != ':') {
+                if (out_len < path_buf.len) {
+                    path_buf[out_len] = raw[i];
+                    out_len += 1;
+                }
+                i += 1;
+            }
+            if (i < raw.len and raw[i] == ':') i += 1;
+        }
+        const p = path_buf[0..out_len];
+        if (p.len == 0) continue;
+        // misra-lint: allow deprecated_api std.fs.path.isAbsolute is current; this is not deprecated std.Io.Dir.path.
+        const open_base = if (std.fs.path.isAbsolute(p)) std.Io.Dir.cwd() else base_dir;
+        const d = open_base.openDir(io, p, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => continue,
+            else => return err,
+        };
+        var pcache: pack.Cache = .init;
+        pcache.pack_subpath = "pack";
+        alts.entries[alts.len] = .{ .dir = d, .packs = pcache };
+        alts.len += 1;
+    }
+    if (alts.len == 0) {
+        allocator.destroy(alts);
+        return null;
+    }
+    return alts;
+}
+
+pub fn openWithOptions(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    opts: OpenOptions,
+) !Repo {
+    var dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+    errdefer dir.close(io);
+    var is_bare = false;
+    const git: std.Io.Dir = if (opts.git_dir_env) |gd| blk: {
+        // misra-lint: allow deprecated_api std.fs.path.isAbsolute is current; this is not deprecated std.Io.Dir.path.
+        const base = if (std.fs.path.isAbsolute(gd)) std.Io.Dir.cwd() else dir;
+        break :blk base.openDir(io, gd, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return error.NotAGitRepository,
+            else => return err,
+        };
+    } else blk: {
+        if (try openGitInDir(allocator, io, dir)) |found| {
+            break :blk found;
+        }
+        // Walk up parent directories respecting GIT_CEILING_DIRECTORIES.
+        var real_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const real_len = try dir.realPath(io, &real_buf);
+        var cur: []const u8 = real_buf[0..real_len];
+        var found_dir: ?std.Io.Dir = null;
+        var found_git: ?std.Io.Dir = null;
+        var depth: usize = 0;
+        while (depth < max_discovery_depth) : (depth += 1) {
+            if (matchesCeiling(cur, opts.ceiling_dirs_env)) break;
+            // misra-lint: allow deprecated_api std.fs.path.dirname is current; this is not deprecated std.Io.Dir.path.
+            const parent_slice = std.fs.path.dirname(cur) orelse break;
+            if (parent_slice.len == 0 or std.mem.eql(u8, parent_slice, cur)) break;
+            if (matchesCeiling(parent_slice, opts.ceiling_dirs_env)) break;
+            cur = parent_slice;
+            const cand_dir = std.Io.Dir.cwd().openDir(io, cur, .{ .iterate = true }) catch break;
+            if (openGitInDir(allocator, io, cand_dir) catch null) |cand_git| {
+                found_dir = cand_dir;
+                found_git = cand_git;
+                break;
+            }
+            cand_dir.close(io);
+        }
+        if (found_dir != null and found_git != null) {
+            dir.close(io);
+            // misra-lint: allow use_after_close Assignment replaces the closed start dir with the discovered repo root.
+            dir = found_dir.?;
+            break :blk found_git.?;
+        }
+        return error.NotAGitRepository;
     };
     errdefer git.close(io);
     const common_pointer = git.readFileAlloc(io, "commondir", allocator, .limited(4096)) catch |err| switch (err) {
@@ -62,9 +236,48 @@ pub fn openWithEnv(
     if (common_path.len == 0 or std.mem.findAny(u8, common_path, "\r\n\x00") != null) return error.InvalidGitDirectory;
     const common = try git.openDir(io, common_path, .{ .iterate = true });
     errdefer common.close(io);
+
+    // Detect bare repository when GIT_DIR is explicitly supplied.
+    if (opts.git_dir_env != null) {
+        const cfg = common.readFileAlloc(io, "config", allocator, .limited(256 * 1024)) catch null;
+        defer if (cfg) |b| allocator.free(b);
+        if (cfg) |bytes| {
+            if (config_file.value(bytes, "core", "bare")) |val| {
+                if (std.ascii.eqlIgnoreCase(val, "true")) is_bare = true;
+            }
+        }
+        if (!is_bare) {
+            var d_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            var g_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const d_len = dir.realPath(io, &d_buf) catch 0;
+            const g_len = git.realPath(io, &g_buf) catch 0;
+            if (d_len > 0 and g_len > 0 and std.mem.eql(u8, d_buf[0..d_len], g_buf[0..g_len])) {
+                is_bare = true;
+            }
+        }
+    }
+
+    var objects_dir: ?std.Io.Dir = null;
+    if (opts.object_dir_env) |od| {
+        // misra-lint: allow deprecated_api std.fs.path.isAbsolute is current; this is not deprecated std.Io.Dir.path.
+        const base = if (std.fs.path.isAbsolute(od)) std.Io.Dir.cwd() else dir;
+        objects_dir = try base.openDir(io, od, .{ .iterate = true });
+    }
+    errdefer if (objects_dir) |od| od.close(io);
+
+    const alt_objects = if (opts.alt_object_dirs_env) |aod|
+        try parseAlternateObjectDirs(allocator, io, dir, aod)
+    else
+        null;
+    errdefer if (alt_objects) |alts| {
+        alts.deinit(allocator, io);
+        allocator.destroy(alts);
+    };
+
     const packs = try allocator.create(pack.Cache);
     errdefer allocator.destroy(packs);
     packs.* = .init;
+    if (objects_dir != null) packs.pack_subpath = "pack";
     const cg = try allocator.create(commit_graph.Chain);
     cg.* = .init;
     return .{
@@ -75,7 +288,10 @@ pub fn openWithEnv(
         .common = common,
         .packs = packs,
         .cg = cg,
-        .index_file = index_file_env,
+        .index_file = opts.index_file_env,
+        .is_bare = is_bare,
+        .objects_dir = objects_dir,
+        .alt_objects = alt_objects,
     };
 }
 
@@ -114,6 +330,11 @@ pub fn close(self: Repo) void {
     }
     self.packs.deinit(self.allocator, self.io);
     self.allocator.destroy(self.packs);
+    if (self.alt_objects) |alts| {
+        alts.deinit(self.allocator, self.io);
+        self.allocator.destroy(alts);
+    }
+    if (self.objects_dir) |od| od.close(self.io);
     self.common.close(self.io);
     self.git.close(self.io);
     self.dir.close(self.io);
@@ -121,6 +342,7 @@ pub fn close(self: Repo) void {
 
 pub fn invalidatePacks(self: Repo) void {
     self.packs.invalidate(self.allocator, self.io);
+    if (self.alt_objects) |alts| alts.invalidate(self.allocator, self.io);
     if (self.cg) |cg| cg.invalidate(self.allocator, self.io);
 }
 
@@ -533,21 +755,49 @@ pub fn refsWithSymrefsFiltered(self: Repo, prefixes: []const []const u8) ![]RefD
     return list.toOwnedSlice(self.allocator);
 }
 
+fn primaryPackBase(self: Repo) std.Io.Dir {
+    return self.objects_dir orelse self.common;
+}
+
+fn loosePath(self: Repo, buf: *[64]u8, hex: *const [40]u8) ![]const u8 {
+    if (self.objects_dir != null) {
+        return std.mem.print(buf, "{s}/{s}", .{ hex[0..2], hex[2..] });
+    }
+    return std.mem.print(buf, "objects/{s}/{s}", .{ hex[0..2], hex[2..] });
+}
+
 pub fn hasObject(self: Repo, oid: objects.Oid) !bool {
-    if (try self.packs.has(self.allocator, self.io, self.common, oid)) return true;
+    const pbase = self.primaryPackBase();
+    if (try self.packs.has(self.allocator, self.io, pbase, oid)) return true;
     const hex = objects.formatOid(oid);
     var path_buf: [64]u8 = undefined;
-    const path = try std.mem.print(&path_buf, "objects/{s}/{s}", .{ hex[0..2], hex[2..] });
-    if (self.common.statFile(self.io, path, .{})) |_| {
+    const path = try self.loosePath(&path_buf, &hex);
+    if (pbase.statFile(self.io, path, .{})) |_| {
         return true;
     } else |err| switch (err) {
-        error.FileNotFound => return false,
+        error.FileNotFound => {},
         else => return err,
     }
+    if (self.alt_objects) |alts| {
+        var alt_path_buf: [64]u8 = undefined;
+        const alt_path = try std.mem.print(&alt_path_buf, "{s}/{s}", .{ hex[0..2], hex[2..] });
+        for (alts.entries[0..alts.len]) |*e| {
+            if (try e.packs.has(self.allocator, self.io, e.dir, oid)) return true;
+            if (e.dir.statFile(self.io, alt_path, .{})) |_| {
+                return true;
+            } else |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            }
+        }
+    }
+    if (std.mem.eql(u8, &oid, &empty_tree_oid)) return true;
+    return false;
 }
 
 /// Returns the Git object kind without inflating commits present in the commit-graph.
 pub fn objectType(self: Repo, oid: objects.Oid) !objects.Kind {
+    if (std.mem.eql(u8, &oid, &empty_tree_oid)) return .tree;
     if (try self.commitGraphLookup(oid) != null) return .commit;
     const obj = try self.object(oid);
     defer self.allocator.free(obj.data);
@@ -557,16 +807,46 @@ pub fn objectType(self: Repo, oid: objects.Oid) !objects.Kind {
 /// Caller frees object.data. Loose objects are SHA-1 verified; packed objects
 /// rely on zlib Adler-32 and pack/idx integrity (use `objectVerified` in `fsck`).
 pub fn object(self: Repo, oid: objects.Oid) !Object {
-    if (try self.packs.find(self.allocator, self.io, self.common, oid)) |packed_object| {
+    const pbase = self.primaryPackBase();
+    if (try self.packs.find(self.allocator, self.io, pbase, oid)) |packed_object| {
         return .{ .kind = packed_object.kind, .data = packed_object.data };
     }
-    return self.looseObject(oid);
+    const hex = objects.formatOid(oid);
+    var path_buf: [64]u8 = undefined;
+    const path = try self.loosePath(&path_buf, &hex);
+    if (self.looseObjectFromDir(pbase, path, oid)) |obj| {
+        return obj;
+    } else |err| switch (err) {
+        error.UnknownObject => {},
+        else => return err,
+    }
+    if (self.alt_objects) |alts| {
+        var alt_path_buf: [64]u8 = undefined;
+        const alt_path = try std.mem.print(&alt_path_buf, "{s}/{s}", .{ hex[0..2], hex[2..] });
+        for (alts.entries[0..alts.len]) |*e| {
+            if (try e.packs.find(self.allocator, self.io, e.dir, oid)) |packed_object| {
+                return .{ .kind = packed_object.kind, .data = packed_object.data };
+            }
+            if (self.looseObjectFromDir(e.dir, alt_path, oid)) |obj| {
+                return obj;
+            } else |err| switch (err) {
+                error.UnknownObject => {},
+                else => return err,
+            }
+        }
+    }
+    if (std.mem.eql(u8, &oid, &empty_tree_oid)) {
+        const empty = try self.allocator.alloc(u8, 0);
+        return .{ .kind = .tree, .data = empty };
+    }
+    return error.UnknownObject;
 }
 
 /// Caller frees object.data. Always verifies the canonical SHA-1 object ID,
 /// including for packed objects (used by `fsck`).
 pub fn objectVerified(self: Repo, oid: objects.Oid) !Object {
-    if (try self.packs.find(self.allocator, self.io, self.common, oid)) |packed_object| {
+    const pbase = self.primaryPackBase();
+    if (try self.packs.find(self.allocator, self.io, pbase, oid)) |packed_object| {
         errdefer self.allocator.free(packed_object.data);
         if (!packed_object.verified) {
             const actual = try objects.hash(packed_object.kind, packed_object.data);
@@ -575,14 +855,45 @@ pub fn objectVerified(self: Repo, oid: objects.Oid) !Object {
         }
         return .{ .kind = packed_object.kind, .data = packed_object.data };
     }
-    return self.looseObject(oid);
-}
-
-fn looseObject(self: Repo, oid: objects.Oid) !Object {
     const hex = objects.formatOid(oid);
     var path_buf: [64]u8 = undefined;
-    const path = try std.mem.print(&path_buf, "objects/{s}/{s}", .{ hex[0..2], hex[2..] });
-    const file = self.common.openFile(self.io, path, .{}) catch |err| switch (err) {
+    const path = try self.loosePath(&path_buf, &hex);
+    if (self.looseObjectFromDir(pbase, path, oid)) |obj| {
+        return obj;
+    } else |err| switch (err) {
+        error.UnknownObject => {},
+        else => return err,
+    }
+    if (self.alt_objects) |alts| {
+        var alt_path_buf: [64]u8 = undefined;
+        const alt_path = try std.mem.print(&alt_path_buf, "{s}/{s}", .{ hex[0..2], hex[2..] });
+        for (alts.entries[0..alts.len]) |*e| {
+            if (try e.packs.find(self.allocator, self.io, e.dir, oid)) |packed_object| {
+                errdefer self.allocator.free(packed_object.data);
+                if (!packed_object.verified) {
+                    const actual = try objects.hash(packed_object.kind, packed_object.data);
+                    if (!std.mem.eql(u8, &actual, &oid)) return error.InvalidObject;
+                    e.packs.markVerified(packed_object.pack_index, packed_object.offset, oid);
+                }
+                return .{ .kind = packed_object.kind, .data = packed_object.data };
+            }
+            if (self.looseObjectFromDir(e.dir, alt_path, oid)) |obj| {
+                return obj;
+            } else |err| switch (err) {
+                error.UnknownObject => {},
+                else => return err,
+            }
+        }
+    }
+    if (std.mem.eql(u8, &oid, &empty_tree_oid)) {
+        const empty = try self.allocator.alloc(u8, 0);
+        return .{ .kind = .tree, .data = empty };
+    }
+    return error.UnknownObject;
+}
+
+fn looseObjectFromDir(self: Repo, base: std.Io.Dir, path: []const u8, oid: objects.Oid) !Object {
+    const file = base.openFile(self.io, path, .{}) catch |err| switch (err) {
         error.FileNotFound => return error.UnknownObject,
         else => return err,
     };
@@ -749,9 +1060,12 @@ pub fn allOids(self: Repo) ![]objects.Oid {
 }
 
 fn gitParent(self: Repo, path: []const u8) !struct { dir: std.Io.Dir, name: []const u8 } {
-    var dir = try self.metadataDir(path).openDir(self.io, ".", .{});
+    const use_obj_dir = self.objects_dir != null and std.mem.startsWith(u8, path, "objects/");
+    const base_dir = if (use_obj_dir) self.objects_dir.? else self.metadataDir(path);
+    const rel_path = if (use_obj_dir) path["objects/".len..] else path;
+    var dir = try base_dir.openDir(self.io, ".", .{});
     errdefer dir.close(self.io);
-    var parts = std.mem.splitScalar(u8, path, '/');
+    var parts = std.mem.splitScalar(u8, rel_path, '/');
     var name = parts.next() orelse return error.InvalidPath;
     while (parts.next()) |next| {
         dir.createDir(self.io, name, .default_dir) catch |err| switch (err) {

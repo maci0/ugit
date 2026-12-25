@@ -393,12 +393,13 @@ pub fn log(repo: Repo, args: []const []const u8, quote_path: bool, out: *std.Io.
             diff_flags.numstat = true;
         } else if (std.mem.eql(u8, arg, "-z")) {
             diff_flags.nul_terminated = true;
+        } else if (std.mem.eql(u8, arg, "-M")) {
+            diff_flags.detect_renames = true;
         } else if (std.mem.eql(u8, arg, "--no-color") or
             std.mem.eql(u8, arg, "--root") or
             std.mem.eql(u8, arg, "--diff-merges=first-parent") or
             std.mem.eql(u8, arg, "--no-show-signature") or
-            std.mem.eql(u8, arg, "--no-relative") or
-            std.mem.eql(u8, arg, "-M"))
+            std.mem.eql(u8, arg, "--no-relative"))
         {
             continue;
         } else if (std.mem.eql(u8, arg, "-1")) {

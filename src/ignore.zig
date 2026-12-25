@@ -246,6 +246,7 @@ pub const Matcher = struct {
     exclude: ?RuleSet,
     dir_rules: std.StringHashMapUnmanaged(?RuleSet),
     total_rules: usize,
+    ignore_case: bool = false,
 
     pub fn init(repo: Repo) !Matcher {
         return initWithExcludes(repo, null);
@@ -289,6 +290,7 @@ pub const Matcher = struct {
             .exclude = exclude,
             .dir_rules = .empty,
             .total_rules = total_rules,
+            .ignore_case = false,
         };
     }
 
@@ -340,18 +342,40 @@ pub const Matcher = struct {
         return if (stored.*) |*set| set else null;
     }
 
+    fn evaluateSet(self: *const Matcher, set: *const RuleSet, rel: []const u8, directory: bool, initial: bool) !bool {
+        if (!self.ignore_case) return evaluateRuleSet(set, rel, directory, initial);
+        if (rel.len > 4096) return error.IgnorePatternTooLong;
+        var rel_lower_buf: [4096]u8 = @splat(0);
+        for (rel, 0..) |c, i| rel_lower_buf[i] = std.ascii.toLower(c);
+        const rel_lower = rel_lower_buf[0..rel.len];
+        const base = if (std.mem.findScalarLast(u8, rel_lower, '/')) |slash| rel_lower[slash + 1 ..] else rel_lower;
+        var pat_lower_buf: [4096]u8 = @splat(0);
+        var result = initial;
+        for (set.rules) |rule| {
+            if (rule.dir_only and !directory) continue;
+            if (rule.pattern.len > 4096) return error.IgnorePatternTooLong;
+            for (rule.pattern, 0..) |c, i| pat_lower_buf[i] = std.ascii.toLower(c);
+            const pat_lower = pat_lower_buf[0..rule.pattern.len];
+            const target = if (rule.anchored or rule.has_slash) rel_lower else base;
+            if (try matches(pat_lower, target)) {
+                result = !rule.negate;
+            }
+        }
+        return result;
+    }
+
     pub fn isIgnored(self: *Matcher, path: []const u8, directory: bool) !bool {
         var result = false;
         if (self.extra_exclude) |*set| {
-            result = try evaluateRuleSet(set, path, directory, result);
+            result = try self.evaluateSet(set, path, directory, result);
         }
         if (self.exclude) |*set| {
-            result = try evaluateRuleSet(set, path, directory, result);
+            result = try self.evaluateSet(set, path, directory, result);
         }
         var base: usize = 0;
         for (0..max_dir_depth) |_| {
             if (try self.loadDirRules(path[0..base])) |set| {
-                result = try evaluateRuleSet(set, path[base..], directory, result);
+                result = try self.evaluateSet(set, path[base..], directory, result);
             }
             const slash = std.mem.findScalarPos(u8, path, base, '/') orelse return result;
             base = slash + 1;

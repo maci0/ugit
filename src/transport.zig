@@ -113,8 +113,39 @@ fn advertisement(allocator: std.mem.Allocator, bytes: []const u8) ![]Ref {
     return error.TooManyPackets;
 }
 
-/// Fetches a complete pack, stores verified objects, and then updates remote refs.
+pub const FetchOptions = struct {
+    prune: bool = false,
+    dry_run: bool = false,
+    porcelain: bool = false,
+    force: bool = false,
+    no_tags: bool = false,
+    refspecs: []const []const u8 = &.{},
+    output: ?*std.Io.Writer = null,
+};
+
+const PlannedRef = struct {
+    dst: []u8,
+    oid: objects.Oid,
+    forced: bool,
+    is_tag: bool,
+};
+
+fn normalizeSrcRef(buf: *[4096]u8, src: []const u8) ![]const u8 {
+    if (std.mem.startsWith(u8, src, "refs/") or std.mem.eql(u8, src, "HEAD")) return src;
+    return std.mem.print(buf, "refs/heads/{s}", .{src}) catch return error.InvalidRef;
+}
+
+fn normalizeDstRef(buf: *[4096]u8, dst: []const u8) ![]const u8 {
+    if (std.mem.startsWith(u8, dst, "refs/")) return dst;
+    return std.mem.print(buf, "refs/heads/{s}", .{dst}) catch return error.InvalidRef;
+}
+
+/// Fetches a complete pack, stores verified objects, and then updates remote refs (or prints porcelain plan on --dry-run).
 pub fn fetch(repo: Repo, url: []const u8, remote: []const u8, prune: bool) !void {
+    return fetchWithOptions(repo, url, remote, .{ .prune = prune });
+}
+
+pub fn fetchWithOptions(repo: Repo, url: []const u8, remote: []const u8, opts: FetchOptions) !void {
     if (!Repo.validPath(remote) or std.mem.findScalar(u8, remote, '/') != null) return error.InvalidRemote;
     const base = std.mem.trimEnd(u8, url, "/");
     var client: std.http.Client = .{ .allocator = repo.allocator, .io = repo.io };
@@ -125,12 +156,91 @@ pub fn fetch(repo: Repo, url: []const u8, remote: []const u8, prune: bool) !void
     defer repo.allocator.free(bytes);
     const refs = try advertisement(repo.allocator, bytes);
     defer repo.allocator.free(refs);
+
+    var planned: std.ArrayList(PlannedRef) = .empty;
+    defer {
+        for (planned.items) |p| repo.allocator.free(p.dst);
+        planned.deinit(repo.allocator);
+    }
+
+    if (opts.refspecs.len > 0) {
+        for (opts.refspecs) |raw_spec| {
+            var spec = raw_spec;
+            var spec_force = opts.force;
+            if (spec.len > 0 and spec[0] == '+') {
+                spec_force = true;
+                spec = spec[1..];
+            }
+            const colon = std.mem.findScalar(u8, spec, ':');
+            const src_raw = if (colon) |c| spec[0..c] else spec;
+            const dst_raw = if (colon) |c| spec[c + 1 ..] else "";
+            if (src_raw.len == 0) continue;
+
+            if (std.mem.endsWith(u8, src_raw, "/*") and std.mem.endsWith(u8, dst_raw, "/*")) {
+                const src_prefix = src_raw[0 .. src_raw.len - 1];
+                const dst_prefix = dst_raw[0 .. dst_raw.len - 1];
+                for (refs) |ref| {
+                    if (!std.mem.startsWith(u8, ref.name, src_prefix)) continue;
+                    const suffix = ref.name[src_prefix.len..];
+                    const dst = try repo.allocator.print("{s}{s}", .{ dst_prefix, suffix });
+                    errdefer repo.allocator.free(dst);
+                    try planned.append(repo.allocator, .{
+                        .dst = dst,
+                        .oid = ref.oid,
+                        .forced = spec_force,
+                        .is_tag = std.mem.startsWith(u8, dst, "refs/tags/"),
+                    });
+                }
+            } else {
+                var src_buf: [4096]u8 = undefined;
+                const src_norm = try normalizeSrcRef(&src_buf, src_raw);
+                for (refs) |ref| {
+                    if (!std.mem.eql(u8, ref.name, src_raw) and !std.mem.eql(u8, ref.name, src_norm)) continue;
+                    const dst = if (dst_raw.len > 0) blk: {
+                        var dst_buf: [4096]u8 = undefined;
+                        const norm = try normalizeDstRef(&dst_buf, dst_raw);
+                        break :blk try repo.allocator.dupe(u8, norm);
+                    } else try repo.allocator.dupe(u8, "FETCH_HEAD");
+                    errdefer repo.allocator.free(dst);
+                    try planned.append(repo.allocator, .{
+                        .dst = dst,
+                        .oid = ref.oid,
+                        .forced = spec_force,
+                        .is_tag = std.mem.startsWith(u8, dst, "refs/tags/"),
+                    });
+                    break;
+                }
+            }
+        }
+    } else {
+        for (refs) |ref| {
+            if (std.mem.startsWith(u8, ref.name, "refs/heads/")) {
+                const dst = try repo.allocator.print("refs/remotes/{s}/{s}", .{ remote, ref.name[11..] });
+                errdefer repo.allocator.free(dst);
+                try planned.append(repo.allocator, .{
+                    .dst = dst,
+                    .oid = ref.oid,
+                    .forced = true,
+                    .is_tag = false,
+                });
+            } else if (!opts.no_tags and std.mem.startsWith(u8, ref.name, "refs/tags/")) {
+                const dst = try repo.allocator.dupe(u8, ref.name);
+                errdefer repo.allocator.free(dst);
+                try planned.append(repo.allocator, .{
+                    .dst = dst,
+                    .oid = ref.oid,
+                    .forced = opts.force,
+                    .is_tag = true,
+                });
+            }
+        }
+    }
+
     var wanted: std.ArrayList(objects.Oid) = .empty;
     defer wanted.deinit(repo.allocator);
-    for (refs) |ref| {
-        if (!std.mem.startsWith(u8, ref.name, "refs/heads/") and !std.mem.startsWith(u8, ref.name, "refs/tags/")) continue;
-        if (try repo.hasObject(ref.oid)) continue;
-        try wanted.append(repo.allocator, ref.oid);
+    for (planned.items) |item| {
+        if (try repo.hasObject(item.oid)) continue;
+        try wanted.append(repo.allocator, item.oid);
     }
     if (wanted.items.len > 0) {
         const config = try repo.read("config");
@@ -141,19 +251,43 @@ pub fn fetch(repo: Repo, url: []const u8, remote: []const u8, prune: bool) !void
         const filtered = if (filter) |value| std.mem.eql(u8, value, "blob:none") else false;
         try download(&client, repo, base, wanted.items, bytes, filtered, true);
     }
-    for (refs) |ref| {
-        const path = if (std.mem.startsWith(u8, ref.name, "refs/heads/"))
-            try repo.allocator.print("refs/remotes/{s}/{s}", .{ remote, ref.name[11..] })
-        else if (std.mem.startsWith(u8, ref.name, "refs/tags/"))
-            try repo.allocator.dupe(u8, ref.name)
+
+    const zero_oid: objects.Oid = @splat(0);
+    for (planned.items) |item| {
+        if (!try repo.hasObject(item.oid)) return error.UnknownObject;
+        if (std.mem.eql(u8, item.dst, "FETCH_HEAD")) continue;
+        const old_oid: ?objects.Oid = repo.resolve(item.dst) catch |err| switch (err) {
+            error.UnknownRef => null,
+            else => return err,
+        };
+        if (old_oid) |old| {
+            if (std.mem.eql(u8, &old, &item.oid)) continue;
+        }
+        const flag: u8 = if (old_oid == null)
+            '*'
+        else if (item.is_tag)
+            't'
+        else if (item.forced)
+            '+'
         else
-            continue;
-        defer repo.allocator.free(path);
-        if (!try repo.hasObject(ref.oid)) return error.UnknownObject;
-        var line_buf: [41]u8 = undefined;
-        try repo.write(path, try std.mem.print(&line_buf, "{s}\n", .{objects.formatOid(ref.oid)}));
+            ' ';
+        if (opts.porcelain) {
+            if (opts.output) |out| {
+                try out.print("{c} {s} {s} {s}\n", .{
+                    flag,
+                    objects.formatOid(old_oid orelse zero_oid),
+                    objects.formatOid(item.oid),
+                    item.dst,
+                });
+            }
+        }
+        if (!opts.dry_run) {
+            var line_buf: [41]u8 = undefined;
+            try repo.write(item.dst, try std.mem.print(&line_buf, "{s}\n", .{objects.formatOid(item.oid)}));
+        }
     }
-    if (prune) {
+
+    if (opts.prune and opts.refspecs.len == 0) {
         var remote_heads: std.StringHashMapUnmanaged(void) = .empty;
         defer remote_heads.deinit(repo.allocator);
         const cap = std.math.cast(u32, refs.len) orelse return error.TooManyRefs;
@@ -169,7 +303,18 @@ pub fn fetch(repo: Repo, url: []const u8, remote: []const u8, prune: bool) !void
         defer repo.allocator.free(prefix);
         for (local_refs) |local| {
             if (!std.mem.startsWith(u8, local.name, prefix) or std.mem.endsWith(u8, local.name, "/HEAD")) continue;
-            if (!remote_heads.contains(local.name[prefix.len..])) try repo.deleteRef(local.name);
+            if (!remote_heads.contains(local.name[prefix.len..])) {
+                if (opts.porcelain) {
+                    if (opts.output) |out| {
+                        try out.print("- {s} {s} {s}\n", .{
+                            objects.formatOid(local.oid),
+                            objects.formatOid(zero_oid),
+                            local.name,
+                        });
+                    }
+                }
+                if (!opts.dry_run) try repo.deleteRef(local.name);
+            }
         }
     }
 }
@@ -724,26 +869,25 @@ fn findHeadSymref(bytes: []const u8) ?[]const u8 {
     return null;
 }
 
-pub fn lsRemoteWithSymref(
-    repo: Repo,
-    target: []const u8,
+pub fn lsRemoteUrlWithSymref(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    url: []const u8,
     heads_only: bool,
     tags_only: bool,
     show_symref: bool,
     patterns: []const []const u8,
     writer: *std.Io.Writer,
 ) !void {
-    const url = try resolveTargetUrl(repo, target);
-    defer repo.allocator.free(url);
     const base = std.mem.trimEnd(u8, url, "/");
-    var client: std.http.Client = .{ .allocator = repo.allocator, .io = repo.io };
+    var client: std.http.Client = .{ .allocator = allocator, .io = io };
     defer client.deinit();
-    const advertise_url = try repo.allocator.print("{s}/info/refs?service=git-upload-pack", .{base});
-    defer repo.allocator.free(advertise_url);
-    const bytes = try request(&client, repo.allocator, advertise_url, null, max_advertisement_bytes);
-    defer repo.allocator.free(bytes);
-    const refs = try advertisement(repo.allocator, bytes);
-    defer repo.allocator.free(refs);
+    const advertise_url = try allocator.print("{s}/info/refs?service=git-upload-pack", .{base});
+    defer allocator.free(advertise_url);
+    const bytes = try request(&client, allocator, advertise_url, null, max_advertisement_bytes);
+    defer allocator.free(bytes);
+    const refs = try advertisement(allocator, bytes);
+    defer allocator.free(refs);
     if (show_symref) {
         if (findHeadSymref(bytes)) |sym| {
             if (matchesLsRemoteFilter("HEAD", heads_only, tags_only, patterns)) {
@@ -755,6 +899,20 @@ pub fn lsRemoteWithSymref(
         if (!matchesLsRemoteFilter(ref.name, heads_only, tags_only, patterns)) continue;
         try writer.print("{s}\t{s}\n", .{ objects.formatOid(ref.oid), ref.name });
     }
+}
+
+pub fn lsRemoteWithSymref(
+    repo: Repo,
+    target: []const u8,
+    heads_only: bool,
+    tags_only: bool,
+    show_symref: bool,
+    patterns: []const []const u8,
+    writer: *std.Io.Writer,
+) !void {
+    const url = try resolveTargetUrl(repo, target);
+    defer repo.allocator.free(url);
+    try lsRemoteUrlWithSymref(repo.allocator, repo.io, url, heads_only, tags_only, show_symref, patterns, writer);
 }
 
 fn writeZlibStored(writer: *std.Io.Writer, data: []const u8) !void {

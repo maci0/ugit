@@ -356,11 +356,15 @@ pub fn listPorcelainWithSep(repo: Repo, sep: u8, writer: *std.Io.Writer) !void {
     const zero_oid: objects.Oid = @splat(0);
 
     try writer.print("worktree {s}{c}", .{ main_path, sep });
-    try writer.print("HEAD {s}{c}", .{ objects.formatOid(main_head.oid orelse zero_oid), sep });
-    if (main_head.branch) |b| {
-        try writer.print("branch {s}{c}", .{ b, sep });
+    if (repo.is_bare) {
+        try writer.print("bare{c}", .{sep});
     } else {
-        try writer.print("detached{c}", .{sep});
+        try writer.print("HEAD {s}{c}", .{ objects.formatOid(main_head.oid orelse zero_oid), sep });
+        if (main_head.branch) |b| {
+            try writer.print("branch {s}{c}", .{ b, sep });
+        } else {
+            try writer.print("detached{c}", .{sep});
+        }
     }
     try writer.writeByte(sep);
 

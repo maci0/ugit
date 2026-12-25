@@ -660,6 +660,142 @@ def main():
             checked([binary, '-C', paseo_repo, 'submodule', 'update', '--init', '--recursive'])
             total += 1
 
+            # 1. Parent-directory discovery & GIT_CEILING_DIRECTORIES + stderr diagnostic
+            assert checked([binary, '-C', paseo_repo / 'sub', 'rev-parse', '--show-toplevel']).strip() == str(paseo_repo.resolve()).encode()
+            env_ceil = dict(os.environ)
+            env_ceil['GIT_CEILING_DIRECTORIES'] = str(paseo_repo.resolve())
+            ceil_res = subprocess.run([str(binary), '-C', str(paseo_repo / 'sub'), 'rev-parse', '--show-toplevel'], env=env_ceil, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            assert ceil_res.returncode != 0 and b'not a git repository' in ceil_res.stderr.lower(), ceil_res.stderr
+            total += 2
+
+            # 2. Bare repository rev-parse and worktree list --porcelain
+            bare_repo = Path(scratch) / 'paseo-bare.git'
+            checked(['git', 'init', '--bare', '-b', 'main', bare_repo])
+            env_bare = dict(os.environ)
+            env_bare['GIT_DIR'] = str(bare_repo)
+            assert subprocess.run([str(binary), '-C', str(bare_repo), 'rev-parse', '--is-inside-work-tree'], env=env_bare, check=True, stdout=subprocess.PIPE).stdout == b'false\n'
+            assert subprocess.run([str(binary), '-C', str(bare_repo), 'rev-parse', '--show-toplevel'], env=env_bare, stdout=subprocess.PIPE, stderr=subprocess.PIPE).returncode != 0
+            assert subprocess.run([str(binary), '-C', str(bare_repo), 'rev-parse', '--git-common-dir'], env=env_bare, check=True, stdout=subprocess.PIPE).stdout.strip() == str(bare_repo.resolve()).encode()
+            wt_bare_out = subprocess.run([str(binary), '-C', str(bare_repo), 'worktree', 'list', '--porcelain'], env=env_bare, check=True, stdout=subprocess.PIPE).stdout
+            assert b'\nbare\n' in wt_bare_out, wt_bare_out
+            total += 4
+
+            # 3. Empty tree OID (4b825dc...) and tree OIDs in diff
+            empty_tree = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
+            compare_paseo('diff', '--name-status', empty_tree, 'HEAD')
+            head_tree_oid = checked(['git', '-C', paseo_repo, 'rev-parse', 'HEAD^{tree}']).strip().decode()
+            compare_paseo('diff', '--name-status', empty_tree, head_tree_oid)
+            total += 2
+
+            # 4. diff <rev> includes newly staged files in index
+            (paseo_repo / 'newly_staged.txt').write_text('brand new staged file\n')
+            checked(['git', '-C', paseo_repo, 'add', 'newly_staged.txt'])
+            compare_paseo('diff', '--name-status', 'HEAD')
+            checked(['git', '-C', paseo_repo, 'rm', '-f', 'newly_staged.txt'])
+            total += 1
+
+            # 5. -M rename detection & --diff-filter=R / RC across diff, show, and log
+            checked(['git', '-C', paseo_repo, 'mv', 'sub/nested.txt', 'sub/renamed.txt'])
+            compare_paseo('diff', '--cached', '-M', '--name-status', '-z')
+            compare_paseo('diff', '--cached', '-M', '--diff-filter=R', '--name-status', '-z')
+            compare_paseo('diff', '--cached', '-M', '--diff-filter=RC', '--patch')
+            checked(['git', '-C', paseo_repo, 'commit', '-m', 'rename nested'])
+            compare_paseo('show', 'HEAD', '--format=', '--name-status', '-z', '-M', '--diff-filter=R')
+            compare_paseo('log', '-1', '--raw', '--numstat', '-M', '--format=%H')
+            total += 5
+
+            # 6. diff -w omits whitespace-only changes
+            (paseo_repo / 'hello.txt').write_text('hello  \n  paseo\n')
+            assert checked([binary, '-C', paseo_repo, 'diff', '-w', '--name-status']) == b''
+            assert checked([binary, '-C', paseo_repo, 'diff', '-w', '--patch']) == b''
+            checked(['git', '-C', paseo_repo, 'checkout', '--', 'hello.txt'])
+            total += 2
+
+            # 7. Exact stderr diagnostics matched by Paseo
+            show_missing = subprocess.run([str(binary), '-C', str(paseo_repo), 'show', 'HEAD:./paseo.json'], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            assert show_missing.returncode == 128 and b"does not exist in 'HEAD'" in show_missing.stderr, show_missing.stderr
+            unborn_repo = Path(scratch) / 'paseo-unborn'
+            checked(['git', 'init', '-b', 'main', unborn_repo])
+            diff_unborn = subprocess.run([str(binary), '-C', str(unborn_repo), 'diff', '--name-status', 'HEAD'], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            assert diff_unborn.returncode == 128 and b"ambiguous argument 'HEAD'" in diff_unborn.stderr, diff_unborn.stderr
+            total += 2
+
+            # 8. check-ignore leading ./ stripping & -c core.ignoreCase=true
+            ci_dot = subprocess.run([str(binary), '-C', str(paseo_repo), 'check-ignore', '--stdin', '-z'], input=b'./debug.log\0./hello.txt\0', stdout=subprocess.PIPE, check=True)
+            assert ci_dot.stdout == b'./debug.log\0', ci_dot.stdout
+            ci_icase = subprocess.run([str(binary), '-C', str(paseo_repo), '-c', 'core.ignoreCase=true', 'check-ignore', '--stdin', '-z'], input=b'./DEBUG.LOG\0./HELLO.TXT\0', stdout=subprocess.PIPE, check=True)
+            assert ci_icase.stdout == b'./DEBUG.LOG\0', ci_icase.stdout
+            total += 2
+
+            # 9. config --list --show-origin -z with GIT_CONFIG_GLOBAL & GIT_CONFIG_NOSYSTEM=1
+            fake_global = Path(scratch) / 'paseo-global.gitconfig'
+            fake_global.write_text('[user]\n\tname = Paseo Global\n')
+            env_cfg = dict(os.environ)
+            env_cfg['GIT_CONFIG_GLOBAL'] = str(fake_global)
+            env_cfg['GIT_CONFIG_NOSYSTEM'] = '1'
+            cfg_out = subprocess.run([str(binary), '-C', str(paseo_repo), 'config', '--list', '--show-origin', '-z'], env=env_cfg, stdout=subprocess.PIPE, check=True).stdout
+            assert f'file:{fake_global}\x00user.name\nPaseo Global\x00'.encode() in cfg_out, cfg_out
+            total += 1
+
+            # 10. update-ref --stdin -z atomic validation (mid-batch CAS failure mutates nothing)
+            head_oid_b2 = checked(['git', '-C', paseo_repo, 'rev-parse', 'HEAD']).strip()
+            bad_batch = b'create refs/heads/paseo-atomic-ok\0' + head_oid_b2 + b'\0update refs/heads/nonexistent-cas\0' + head_oid_b2 + b'\0' + head_oid_b2 + b'\0'
+            assert subprocess.run([str(binary), '-C', str(paseo_repo), 'update-ref', '--stdin', '-z'], input=bad_batch, stdout=subprocess.PIPE, stderr=subprocess.PIPE).returncode != 0
+            assert run(['git', '-C', paseo_repo, 'show-ref', '--verify', '--quiet', 'refs/heads/paseo-atomic-ok']).returncode == 1
+            total += 1
+
+            # 11. ls-remote outside a Git repo + GIT_CONFIG_COUNT url.<real>.insteadOf + clone origin/HEAD
+            non_repo = Path(scratch) / 'not-a-repo'
+            non_repo.mkdir()
+            env_instead = dict(os.environ)
+            env_instead['GIT_CONFIG_COUNT'] = '1'
+            env_instead['GIT_CONFIG_KEY_0'] = f'url.{url}.insteadOf'
+            env_instead['GIT_CONFIG_VALUE_0'] = 'https://paseo.invalid/plugin.git'
+            ls_out = subprocess.run([str(binary), '-C', str(non_repo), 'ls-remote', '--symref', '--', 'https://paseo.invalid/plugin.git'], env=env_instead, stdout=subprocess.PIPE, check=True).stdout
+            assert b'refs/heads/main' in ls_out, ls_out
+            paseo_clone = Path(scratch) / 'paseo-plugin-clone'
+            subprocess.run([str(binary), 'clone', '--no-checkout', '--filter=blob:none', '--', 'https://paseo.invalid/plugin.git', str(paseo_clone)], env=env_instead, check=True)
+            assert checked([binary, '-C', paseo_clone, 'rev-parse', '--verify', 'refs/remotes/origin/HEAD^{commit}']).strip() != b''
+            total += 2
+
+            # 12. Quarantined fetch --dry-run --porcelain with GIT_OBJECT_DIRECTORY & GIT_ALTERNATE_OBJECT_DIRECTORIES
+            q_clone = Path(scratch) / 'paseo-qfetch'
+            checked(['git', 'clone', '-q', url, q_clone])
+            # Delete a remote tracking ref locally so fetch plans a '*' update
+            checked(['git', '-C', q_clone, 'update-ref', '-d', 'refs/remotes/origin/main'])
+            q_obj_dir = q_clone / '.git' / 'objects'
+            q_stage = q_obj_dir / 'tmp_objdir-paseo-fetch-test'
+            q_stage.mkdir()
+            env_q = dict(os.environ)
+            env_q['GIT_OBJECT_DIRECTORY'] = str(q_stage)
+            env_q['GIT_ALTERNATE_OBJECT_DIRECTORIES'] = f'"{q_obj_dir}"'
+            q_plan = subprocess.run([str(binary), '-C', str(q_clone), 'fetch', '--dry-run', '--porcelain', '--no-recurse-submodules', 'origin'], env=env_q, stdout=subprocess.PIPE, check=True).stdout
+            assert b'refs/remotes/origin/main' in q_plan, q_plan
+            # --dry-run must NOT have mutated refs/remotes/origin/main!
+            assert run(['git', '-C', q_clone, 'show-ref', '--verify', '--quiet', 'refs/remotes/origin/main']).returncode == 1
+            total += 2
+
+            # 13. status --porcelain & --porcelain=v2 unmerged conflicts (UU / u UU)
+            conf_repo = Path(scratch) / 'paseo-conflict'
+            checked(['git', 'init', '-b', 'main', conf_repo])
+            checked(['git', '-C', conf_repo, 'config', 'user.email', 't@example.com'])
+            checked(['git', '-C', conf_repo, 'config', 'user.name', 'T'])
+            (conf_repo / 'c.txt').write_text('base\n')
+            checked(['git', '-C', conf_repo, 'add', 'c.txt'])
+            checked(['git', '-C', conf_repo, 'commit', '-m', 'base'])
+            checked(['git', '-C', conf_repo, 'checkout', '-b', 'side'])
+            (conf_repo / 'c.txt').write_text('theirs\n')
+            checked(['git', '-C', conf_repo, 'commit', '-am', 'theirs'])
+            checked(['git', '-C', conf_repo, 'checkout', 'main'])
+            (conf_repo / 'c.txt').write_text('ours\n')
+            checked(['git', '-C', conf_repo, 'commit', '-am', 'ours'])
+            assert run([binary, '-C', conf_repo, 'merge', 'side']).returncode == 1
+            st_v1 = checked([binary, '-C', conf_repo, 'status', '--porcelain'])
+            assert st_v1 == b'UU c.txt\n', st_v1
+            st_v2 = checked([binary, '-C', conf_repo, 'status', '--porcelain=v2'])
+            assert st_v2.startswith(b'u UU N... '), st_v2
+            total += 2
+
             assert run([binary, 'archive']).returncode != 0
             assert run([binary, '-C', destination, 'rebase', 'main']).returncode != 0
             assert run([binary, '-C', destination, 'tag', '-f', 'v9.9.9']).returncode != 0
