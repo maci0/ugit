@@ -46,6 +46,32 @@ inline fn oidEql(a: objects.Oid, b: objects.Oid) bool {
     return @reduce(.And, va == vb) and @reduce(.And, ta == tb);
 }
 
+inline fn eqlFast(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    var i: usize = 0;
+    while (i + 16 <= a.len) : (i += 16) {
+        const va: @Vector(16, u8) = a[i..][0..16].*;
+        const vb: @Vector(16, u8) = b[i..][0..16].*;
+        if (!@reduce(.And, va == vb)) return false;
+    }
+    if (i + 8 <= a.len) {
+        const va: @Vector(8, u8) = a[i..][0..8].*;
+        const vb: @Vector(8, u8) = b[i..][0..8].*;
+        if (!@reduce(.And, va == vb)) return false;
+        i += 8;
+    }
+    if (i + 4 <= a.len) {
+        const va: @Vector(4, u8) = a[i..][0..4].*;
+        const vb: @Vector(4, u8) = b[i..][0..4].*;
+        if (!@reduce(.And, va == vb)) return false;
+        i += 4;
+    }
+    while (i < a.len) : (i += 1) {
+        if (a[i] != b[i]) return false;
+    }
+    return true;
+}
+
 fn entryLess(_: void, a: worktree.Entry, b: worktree.Entry) bool {
     return orderFast(a.path, b.path) == .lt;
 }
@@ -276,7 +302,8 @@ fn inspectTrackedInDir(
     entries: []const worktree.Entry,
     first_idx: usize,
     slice_end: usize,
-    full_path: []const u8,
+    name_offset: usize,
+    full_len: usize,
     index_mtime_ns: ?i96,
     wt_status: []u8,
 ) !void {
@@ -285,8 +312,11 @@ fn inspectTrackedInDir(
     const mode = stat.mode;
     var computed_oid: ?objects.Oid = null;
     var j: usize = first_idx;
-    while (j < slice_end and std.mem.eql(u8, entries[j].path, full_path)) : (j += 1) {
+    while (j < slice_end) : (j += 1) {
         const entry = entries[j];
+        if (j > first_idx) {
+            if (entry.path.len != full_len or !eqlFast(entry.path[name_offset..], name)) break;
+        }
         if ((mode & 0o170000) != (entry.mode & 0o170000)) {
             wt_status[j] = 'T';
             continue;
@@ -312,7 +342,7 @@ fn inspectTrackedInDir(
             computed_oid = hashed;
             break :blk hashed;
         };
-        wt_status[j] = if (std.mem.eql(u8, &oid, &entry.oid)) ' ' else 'M';
+        wt_status[j] = if (oidEql(oid, entry.oid)) ' ' else 'M';
     }
 }
 
@@ -404,11 +434,6 @@ fn walkStatusSubtree(
         const name_offset = try std.math.add(usize, frame.prefix_len, extra_slash);
         const full_len = try std.math.add(usize, name_offset, dir_entry.name.len);
         if (full_len > path_buf.len) return error.UnsafeTreePath;
-        if (extra_slash == 1) {
-            path_buf[frame.prefix_len] = '/';
-        }
-        objects.copyBytes(path_buf[name_offset..full_len], dir_entry.name);
-        const full_path = path_buf[0..full_len];
 
         var cached_stat: ?FastStat = null;
         var kind = dir_entry.kind;
@@ -420,6 +445,9 @@ fn walkStatusSubtree(
 
         const dir_slice = entries[frame.slice_start..frame.slice_end];
         if (kind == .directory) {
+            if (extra_slash == 1) path_buf[frame.prefix_len] = '/';
+            objects.copyBytes(path_buf[name_offset..full_len], dir_entry.name);
+            const full_path = path_buf[0..full_len];
             const sub_range = dirEntryRangeSuffix(entries, frame.slice_start, frame.slice_end, dir_entry.name, name_offset);
             var should_descend = false;
             if (sub_range.end > sub_range.start) {
@@ -472,10 +500,10 @@ fn walkStatusSubtree(
                 const local_idx = std.sort.lowerBound(worktree.Entry, dir_slice, suffix_key, compareSuffixToEntry);
                 if (local_idx < dir_slice.len and
                     dir_slice[local_idx].path.len == full_len and
-                    std.mem.eql(u8, dir_slice[local_idx].path[name_offset..], dir_entry.name))
+                    eqlFast(dir_slice[local_idx].path[name_offset..], dir_entry.name))
                 {
                     const first_idx = frame.slice_start + local_idx;
-                    if (pathspecs.len == 0 or try pathspecs.matches(full_path)) {
+                    if (pathspecs.len == 0 or try pathspecs.matches(dir_slice[local_idx].path)) {
                         try inspectTrackedInDir(
                             io,
                             frame.dir,
@@ -484,7 +512,8 @@ fn walkStatusSubtree(
                             entries,
                             first_idx,
                             frame.slice_end,
-                            full_path,
+                            name_offset,
+                            full_len,
                             index_mtime_ns,
                             wt_status,
                         );
@@ -492,6 +521,9 @@ fn walkStatusSubtree(
                     continue;
                 }
             }
+            if (extra_slash == 1) path_buf[frame.prefix_len] = '/';
+            objects.copyBytes(path_buf[name_offset..full_len], dir_entry.name);
+            const full_path = path_buf[0..full_len];
             if (try isIgnoredWithAncestors(matcher, full_path, false)) {
                 if (show_ignored and (pathspecs.len == 0 or try pathspecs.matches(full_path))) {
                     if (ignored_paths.items.len >= worktree.max_entries) return error.TooManyFiles;
@@ -860,7 +892,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                     } else {
                         const suffix_key: SuffixKey = .{ .name = dir_entry.name, .offset = 0 };
                         const local_idx = std.sort.lowerBound(worktree.Entry, entries, suffix_key, compareSuffixToEntry);
-                        if (local_idx < entries.len and std.mem.eql(u8, entries[local_idx].path, dir_entry.name)) {
+                        if (local_idx < entries.len and eqlFast(entries[local_idx].path, dir_entry.name)) {
                             if (pathspecs.len == 0 or try pathspecs.matches(dir_entry.name)) {
                                 try inspectTrackedInDir(
                                     io,
@@ -870,7 +902,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                                     entries,
                                     local_idx,
                                     entries.len,
-                                    dir_entry.name,
+                                    0,
+                                    dir_entry.name.len,
                                     idx.mtime_ns,
                                     wt_status,
                                 );

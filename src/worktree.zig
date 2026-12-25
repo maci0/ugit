@@ -821,15 +821,7 @@ fn findTreeSpace(rest: []const u8) ?usize {
     return null;
 }
 
-fn parseOctalMode(bytes: []const u8) !u32 {
-    if (bytes.len == 6) {
-        if (std.mem.eql(u8, bytes, "100644")) return 0o100644;
-        if (std.mem.eql(u8, bytes, "100755")) return 0o100755;
-        if (std.mem.eql(u8, bytes, "120000")) return 0o120000;
-        if (std.mem.eql(u8, bytes, "160000")) return 0o160000;
-    } else if (bytes.len == 5 and std.mem.eql(u8, bytes, "40000")) {
-        return 0o40000;
-    }
+fn parseOctalModeSlow(bytes: []const u8) !u32 {
     if (bytes.len == 0 or bytes.len > 7) return error.InvalidTree;
     var val: u32 = 0;
     for (bytes) |ch| {
@@ -837,6 +829,31 @@ fn parseOctalMode(bytes: []const u8) !u32 {
         val = (val << 3) | @as(u32, ch - '0');
     }
     return val;
+}
+
+inline fn parseOctalMode(bytes: []const u8) !u32 {
+    const native = comptime @import("builtin").cpu.arch.endian();
+    const k_1006 = comptime readIntFast(u32, "1006", native);
+    const k_1007 = comptime readIntFast(u32, "1007", native);
+    const k_1200 = comptime readIntFast(u32, "1200", native);
+    const k_1600 = comptime readIntFast(u32, "1600", native);
+    const k_4000 = comptime readIntFast(u32, "4000", native);
+    const k_44 = comptime readIntFast(u16, "44", native);
+    const k_55 = comptime readIntFast(u16, "55", native);
+    const k_00 = comptime readIntFast(u16, "00", native);
+    if (bytes.len == 6) {
+        const hi4 = readIntFast(u32, bytes[0..4], native);
+        const lo2 = readIntFast(u16, bytes[4..6], native);
+        if (hi4 == k_1006 and lo2 == k_44) return 0o100644;
+        if (hi4 == k_1007 and lo2 == k_55) return 0o100755;
+        if (hi4 == k_1200 and lo2 == k_00) return 0o120000;
+        if (hi4 == k_1600 and lo2 == k_00) return 0o160000;
+    } else if (bytes.len == 5) {
+        if (readIntFast(u32, bytes[0..4], native) == k_4000 and bytes[4] == '0') {
+            return 0o40000;
+        }
+    }
+    return parseOctalModeSlow(bytes);
 }
 
 const quote_lut_ascii: [256]u8 = blk: {
@@ -921,11 +938,59 @@ const LsTreeWorkContext = struct {
     git: std.Io.Dir,
     common: std.Io.Dir,
     tasks: []const LsTreeSubTask,
-    outputs: [][]u8,
+    outputs: []std.ArrayList(u8),
     name_only: bool,
     quote_path: bool,
     nul_terminated: bool,
     next_task: std.atomic.Value(usize),
+};
+
+const LsTreeSink = union(enum) {
+    writer: *FastOut,
+    list: struct {
+        allocator: std.mem.Allocator,
+        buf: *std.ArrayList(u8),
+    },
+
+    inline fn writeAll(self: *const LsTreeSink, data: []const u8) !void {
+        switch (self.*) {
+            .writer => |w| try w.writeAll(data),
+            .list => |l| {
+                try l.buf.ensureUnusedCapacity(l.allocator, data.len);
+                const start = l.buf.items.len;
+                l.buf.items.len = start + data.len;
+                objects.copyBytes(l.buf.items[start..][0..data.len], data);
+            },
+        }
+    }
+
+    fn writeFormattedEntry(
+        self: *const LsTreeSink,
+        mode: u32,
+        oid: objects.Oid,
+        path: []const u8,
+        entry_needs_quote: bool,
+        name_only: bool,
+        quote_path: bool,
+        nul_terminated: bool,
+    ) !void {
+        switch (self.*) {
+            .writer => |w| {
+                try w.flush();
+                try writeLsTreeEntry(w.writer, mode, oid, path, entry_needs_quote, name_only, quote_path, nul_terminated);
+            },
+            .list => |l| {
+                var tmp_buf: [16480]u8 = undefined;
+                var fixed = std.Io.Writer.fixed(&tmp_buf);
+                try writeLsTreeEntry(&fixed, mode, oid, path, entry_needs_quote, name_only, quote_path, nul_terminated);
+                const written = fixed.buffered();
+                try l.buf.ensureUnusedCapacity(l.allocator, written.len);
+                const start = l.buf.items.len;
+                l.buf.items.len = start + written.len;
+                objects.copyBytes(l.buf.items[start..][0..written.len], written);
+            },
+        }
+    }
 };
 
 fn writeLsTreeEntry(
@@ -975,7 +1040,7 @@ fn streamLsTreeSubtree(
     name_only: bool,
     quote_path: bool,
     nul_terminated: bool,
-    writer: *std.Io.Writer,
+    sink: *const LsTreeSink,
     visited: *usize,
 ) !void {
     const Frame = struct {
@@ -1004,7 +1069,6 @@ fn streamLsTreeSubtree(
     if (prefix.len > 4096) return error.UnsafeTreePath;
     if (prefix.len > 0) objects.copyBytes(path_buf[0..prefix.len], prefix);
     const term: u8 = if (nul_terminated) 0 else '\n';
-    var out: FastOut = .{ .writer = writer };
 
     while (depth > 0) {
         const top = &frames[depth - 1];
@@ -1056,13 +1120,11 @@ fn streamLsTreeSubtree(
 
         if (name_only and !entry_needs_quote) {
             path_buf[full_len] = term;
-            try out.writeAll(path_buf[0 .. full_len + 1]);
+            try sink.writeAll(path_buf[0 .. full_len + 1]);
         } else {
-            try out.flush();
-            try writeLsTreeEntry(writer, mode, oid, full_path, entry_needs_quote, name_only, quote_path, nul_terminated);
+            try sink.writeFormattedEntry(mode, oid, full_path, entry_needs_quote, name_only, quote_path, nul_terminated);
         }
     }
-    try out.flush();
 }
 
 fn formatTwoPartPath(buf: *[4096]u8, parent_name: []const u8, name: []const u8) ![]const u8 {
@@ -1072,9 +1134,9 @@ fn formatTwoPartPath(buf: *[4096]u8, parent_name: []const u8, name: []const u8) 
     }
     const total = try std.math.add(usize, try std.math.add(usize, parent_name.len, 1), name.len);
     if (total > buf.len) return error.UnsafeTreePath;
-    @memcpy(buf[0..parent_name.len], parent_name);
+    objects.copyBytes(buf[0..parent_name.len], parent_name);
     buf[parent_name.len] = '/';
-    @memcpy(buf[parent_name.len + 1 ..][0..name.len], name);
+    objects.copyBytes(buf[parent_name.len + 1 ..][0..name.len], name);
     return buf[0..total];
 }
 
@@ -1088,8 +1150,9 @@ fn lsTreeWorkerRun(ctx: *LsTreeWorkContext, repo: Repo, visited: *usize) !void {
         const obj = try repo.object(task.oid);
         defer repo.allocator.free(obj.data);
         if (obj.kind != .tree) return error.InvalidTree;
-        var out: std.Io.Writer.Allocating = .init(ctx.allocator);
-        errdefer out.deinit();
+        var out_list: std.ArrayList(u8) = .empty;
+        errdefer out_list.deinit(ctx.allocator);
+        var sink: LsTreeSink = .{ .list = .{ .allocator = ctx.allocator, .buf = &out_list } };
         try streamLsTreeSubtree(
             repo,
             obj.data,
@@ -1099,10 +1162,10 @@ fn lsTreeWorkerRun(ctx: *LsTreeWorkContext, repo: Repo, visited: *usize) !void {
             ctx.name_only,
             ctx.quote_path,
             ctx.nul_terminated,
-            &out.writer,
+            &sink,
             visited,
         );
-        ctx.outputs[idx] = try out.toOwnedSlice();
+        ctx.outputs[idx] = out_list;
     }
 }
 
@@ -1137,8 +1200,12 @@ pub fn streamLsTree(
     if (root_obj.kind != .tree) return error.InvalidTree;
 
     if (!recursive) {
+        var fast_out: FastOut = .{ .writer = writer };
+        var sink: LsTreeSink = .{ .writer = &fast_out };
         var visited: usize = 0;
-        return streamLsTreeSubtree(repo, root_obj.data, "", false, false, name_only, quote_path, nul_terminated, writer, &visited);
+        try streamLsTreeSubtree(repo, root_obj.data, "", false, false, name_only, quote_path, nul_terminated, &sink, &visited);
+        try fast_out.flush();
+        return;
     }
 
     // Expand root (and level-1 subtrees when root has <= 64 subdirs) for balanced 2-way work-stealing
@@ -1288,16 +1355,18 @@ pub fn streamLsTree(
     }
 
     if (!parse_ok or sub_tasks.items.len < 4) {
+        var fast_out: FastOut = .{ .writer = writer };
+        var sink: LsTreeSink = .{ .writer = &fast_out };
         var visited: usize = 0;
-        return streamLsTreeSubtree(repo, root_obj.data, "", false, true, name_only, quote_path, nul_terminated, writer, &visited);
+        try streamLsTreeSubtree(repo, root_obj.data, "", false, true, name_only, quote_path, nul_terminated, &sink, &visited);
+        try fast_out.flush();
+        return;
     }
 
-    const outputs = try repo.allocator.alloc([]u8, sub_tasks.items.len);
-    @memset(outputs, &.{});
+    const outputs = try repo.allocator.alloc(std.ArrayList(u8), sub_tasks.items.len);
+    @memset(outputs, .empty);
     defer {
-        for (outputs) |buf| {
-            if (buf.len > 0) repo.allocator.free(buf);
-        }
+        for (outputs) |*buf| buf.deinit(repo.allocator);
         repo.allocator.free(outputs);
     }
 
@@ -1324,15 +1393,18 @@ pub fn streamLsTree(
     try bg_res;
     if (try std.math.add(usize, main_visited, bg_visited) > max_entries) return error.TooManyFiles;
 
+    var fast_out: FastOut = .{ .writer = writer };
     var leaf_buf: [4096]u8 = undefined;
     for (emit_entries.items) |entry| {
         if (entry.sub_idx) |si| {
-            try writer.writeAll(outputs[si]);
+            try fast_out.writeAll(outputs[si].items);
         } else {
+            try fast_out.flush();
             const full_path = try formatTwoPartPath(&leaf_buf, entry.parent_name, entry.name);
             try writeLsTreeEntry(writer, entry.mode, entry.oid, full_path, entry.needs_quote, name_only, quote_path, nul_terminated);
         }
     }
+    try fast_out.flush();
 }
 
 pub const Parent = struct {
