@@ -35,7 +35,7 @@ and `submodule`):
 
 | Command | Caller forms |
 | --- | --- |
-| `--version` | prints `git version 2.47.0 (ugit 0.5.0)` |
+| `--version` | prints `git version 2.47.0 (ugit 0.6.0)` |
 | `update` / `upgrade` | `[-c\|--check] [-f\|--force] [-h\|--help] [-V\|--version]` (uses optional `GITHUB_TOKEN`; verifies `.sha256` and atomically replaces running executable) |
 | `status` | `--porcelain[=v1\|v2] [-b\|--branch] [--ignored] [--short] [-z] [--ahead-behind\|--no-ahead-behind] [--untracked-files=normal\|all\|no] [--ignore-submodules=none] [-- <pathspecs...>]` |
 | `branch` | `[--list] [--no-color] [-a\|--all] [-r\|--remotes] [--format=%(refname:short)] [-- <pattern...>]`; `--show-current`; `--set-upstream-to=<upstream> [<branch>]`; `--track <branch> <start>`; `-d\|-D [--] <name...>`; `-m [--] [<old>] <new>` |

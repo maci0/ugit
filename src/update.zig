@@ -6,7 +6,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-pub const current_version = "0.5.0";
+pub const current_version = "0.6.0";
 const default_repo = "maci0/ugit";
 const release_api_url = "https://api.github.com/repos/" ++ default_repo ++ "/releases/latest";
 

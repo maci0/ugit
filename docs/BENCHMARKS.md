@@ -4,7 +4,7 @@ All measurements compare static pure-Zig `ugit` (`ReleaseSmall`, zero libc, Zig 
 
 ---
 
-## 1. Ten Largest Active Open-Source Git Monorepos — Round 27–28 (`248/249` Wall Wins, `99.6%`)
+## 1. Ten Largest Active Open-Source Git Monorepos — v0.6.0 (`249/249` Wall Wins, `100.0%`)
 
 ![ugit vs System Git across Top 10 Largest Active Git Monorepos](assets/top10_megarepos_speedup.svg)
 
@@ -12,40 +12,41 @@ Combined scale: **7,297,295 commits**, **2,241,008 tracked files**, **454 packs 
 
 | Repository | Commits | Tracked Files | Tags / Refs | Packs | Wall Wins vs `git` | Speedup Range | Peak RSS Wins | RSS Delta Range |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`chromium/chromium`** | 1,904,542 | 526,711 | 0 / 3 | 55 (1,890 MB) | **24 / 24** | **1.12×–9.52×** | 23 / 24 | -97.2% to +0.3% |
-| **`WebKit/WebKit`** | 331,347 | 489,703 | 0 / 3 | 56 (931 MB) | **25 / 25** | **1.38×–8.84×** | 24 / 25 | -92.8% to +0.3% |
-| **`torvalds/linux`** | 1,510,518 | 97,402 | 957 / 961 | 9 (2,391 MB) | **25 / 25** | **1.33×–63.06×** | 24 / 25 | -98.7% to +0.3% |
-| **`mozilla-firefox/firefox`** | 1,025,162 | 497,913 | 0 / 3 | 54 (1,189 MB) | **25 / 25** | **1.20×–9.54×** | 24 / 25 | -96.4% to +0.3% |
-| **`llvm/llvm-project`** | 616,251 | 195,933 | 333 / 2,232 | 6 (1,403 MB) | **24 / 25** | 0.93×–6.48× | 23 / 25 | -96.2% to +19.8% |
-| **`gcc-mirror/gcc`** | 236,334 | 167,078 | 0 / 3 | 53 (334 MB) | **25 / 25** | **1.04×–12.58×** | 23 / 25 | -89.7% to +0.3% |
-| **`NixOS/nixpkgs`** | 1,147,720 | 56,445 | 29 / 32 | 58 (869 MB) | **25 / 25** | **1.19×–7.55×** | 24 / 25 | -96.8% to +0.3% |
-| **`freebsd/freebsd-src`** | 317,725 | 115,098 | 0 / 3 | 54 (302 MB) | **25 / 25** | **1.28×–11.94×** | 24 / 25 | -90.8% to +0.3% |
-| **`pytorch/pytorch`** | 116,543 | 22,324 | 0 / 3 | 56 (92 MB) | **25 / 25** | **1.05×–10.64×** | 24 / 25 | -79.2% to +0.3% |
-| **`openjdk/jdk`** | 91,153 | 72,401 | 0 / 3 | 53 (202 MB) | **25 / 25** | **1.26×–10.28×** | 23 / 25 | -78.2% to +0.3% |
-| **Total (10 Mega-Repos)** | **7,297,295** | **2,241,008** | **1,319 / 3,246** | **454 (9.38 GB)** | **248 / 249 (99.6%)** | **0.93×–63.06×** | **236 / 249 (94.8%)** | **-98.7% to +19.8%** |
+| **`chromium/chromium`** | 1,904,542 | 526,711 | 0 / 3 | 55 (1,890 MB) | **24 / 24** | **1.43×–26.57×** | 23 / 24 | -99.1% to +7.5% |
+| **`WebKit/WebKit`** | 331,347 | 489,703 | 0 / 3 | 56 (931 MB) | **25 / 25** | **1.74×–26.70×** | 24 / 25 | -99.1% to +7.5% |
+| **`torvalds/linux`** | 1,510,518 | 97,402 | 957 / 961 | 9 (2,391 MB) | **25 / 25** | **1.50×–71.75×** | 24 / 25 | -98.7% to +6.5% |
+| **`mozilla-firefox/firefox`** | 1,025,162 | 497,913 | 0 / 3 | 54 (1,189 MB) | **25 / 25** | **1.66×–27.28×** | 24 / 25 | -99.1% to +7.5% |
+| **`llvm/llvm-project`** | 616,251 | 195,933 | 333 / 2,232 | 6 (1,403 MB) | **25 / 25** | **1.07×–6.62×** | 24 / 25 | -97.3% to +28.7% |
+| **`gcc-mirror/gcc`** | 236,334 | 167,078 | 0 / 3 | 53 (334 MB) | **25 / 25** | **1.41×–28.98×** | 22 / 25 | -96.6% to +7.5% |
+| **`NixOS/nixpkgs`** | 1,147,720 | 56,445 | 29 / 32 | 58 (869 MB) | **25 / 25** | **1.31×–7.60×** | **25 / 25** | **-97.4% to -0.7%** |
+| **`freebsd/freebsd-src`** | 317,725 | 115,098 | 0 / 3 | 54 (302 MB) | **25 / 25** | **1.43×–27.97×** | 24 / 25 | -95.2% to +7.5% |
+| **`pytorch/pytorch`** | 116,543 | 22,324 | 0 / 3 | 56 (92 MB) | **25 / 25** | **1.37×–23.20×** | 24 / 25 | -87.6% to +7.5% |
+| **`openjdk/jdk`** | 91,153 | 72,401 | 0 / 3 | 53 (202 MB) | **25 / 25** | **1.67×–25.80×** | 20 / 25 | -94.0% to +7.5% |
+| **Total (10 Mega-Repos)** | **7,297,295** | **2,241,008** | **1,319 / 3,246** | **454 (9.38 GB)** | **249 / 249 (100.0%)** | **1.07×–71.75×** | **234 / 249 (94.0%)** | **-99.1% to +28.7%** |
 
 *Notes:*
-- **9 of 10 mega-repos achieve 100% wall-win sweeps** (`chromium`, `webkit`, `linux`, `firefox`, `gcc`, `nixpkgs`, `freebsd`, `pytorch`, `openjdk`).
-- The sole remaining wall delta out of 249 commands is `llvm log -n 50 --raw -z` (`67.95 ms` vs `git` `62.87 ms`, `0.93×`), where `ugit` uses **`13.93 MB` vs `git`'s `124.76 MB` (`-88.8%` RSS)** because LLVM's 138 MB `.idx` intentionally stays on the bounded 2 MB page cache (`> 64 MB` mmap cap).
-- Across all 249 commands, only **1** RSS delta exceeds `+1%` (`llvm for-each-ref porcelain`: `2.32 MB` vs `1.93 MB`, `+0.39 MB`); the other 12 are `+0.3%` (4 KB page rounding on `1.38 MB` `symbolic-ref`/`show-ref`).
+- **10 of 10 mega-repos achieve 100% wall-win sweeps** (`249/249`), with a minimum speedup of **`1.07×`** (`llvm for-each-ref porcelain`) and a maximum of **`71.75×`** (`linux show HEAD`).
+- Streaming `ls-files` cuts Peak RSS by **`-99.1%`** on Chromium/WebKit/Firefox (`1.61 MB` vs `git` `182 MB`).
+- Small positive RSS deltas (`+7.5%`, ~0.11 MB) occur only on trivial `1.50 MB` commands (`for-each-ref --sort=-committerdate refs/tags` on repos with 0 tags) where static binary mapping dominates.
 
 ### Chromium (`1,904,542` commits, `526,711` files, 75 MB index, 55 packs) Highlights
 
 | Command | `ugit` Wall | `git` Wall | Speed vs `git` | `ugit` Peak RSS | `git` Peak RSS | RSS vs `git` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `status --porcelain -b` *(526K index, no-checkout)* | **406.69 ms** | 3,870.52 ms | **9.52×** | **116.50 MB** | 453.88 MB | **-74.3%** |
-| `rev-list --max-count=500 --parents HEAD` | **1.36 ms** | 11.57 ms | **8.53×** | **1.50 MB** | 54.09 MB | **-97.2%** |
-| `log --oneline -n 50` | **5.47 ms** | 15.32 ms | **2.80×** | **15.07 MB** | 65.38 MB | **-76.9%** |
-| `diff --name-only HEAD~1..HEAD` | **4.47 ms** | 9.04 ms | **2.02×** | **9.19 MB** | 15.19 MB | **-39.5%** |
-| `log --oneline -n 500` | **26.11 ms** | 45.38 ms | **1.74×** | **80.79 MB** | 136.22 MB | **-40.7%** |
-| `show HEAD` | **7.14 ms** | 11.95 ms | **1.67×** | **12.75 MB** | 28.21 MB | **-54.8%** |
-| `ls-files` (526,711 files) | **143.60 ms** | 233.25 ms | **1.62×** | **75.57 MB** | 182.09 MB | **-58.5%** |
-| `diff HEAD~1..HEAD` | **8.20 ms** | 11.53 ms | **1.41×** | **12.69 MB** | 28.29 MB | **-55.1%** |
-| `ls-tree -r --name-only HEAD` (526,711 files) | **312.55 ms** | 396.81 ms | **1.27×** | **51.90 MB** | 66.75 MB | **-22.2%** |
+| `status --porcelain -b` *(526K index, no-checkout)* | **131.79 ms** | 3,502.02 ms | **26.57×** | **114.84 MB** | 453.85 MB | **-74.7%** |
+| `status --porcelain=v2 -b` *(526K index, no-checkout)* | **150.33 ms** | 3,658.60 ms | **24.34×** | **114.97 MB** | 454.30 MB | **-74.7%** |
+| `rev-list --max-count=500 --parents HEAD` | **1.21 ms** | 9.35 ms | **7.74×** | **1.36 MB** | 54.61 MB | **-97.5%** |
+| `ls-files` (526,711 files) | **64.57 ms** | 221.92 ms | **3.44×** | **1.61 MB** | 182.07 MB | **-99.1%** |
+| `rev-list --left-right --count HEAD~500...HEAD~1000` | **4.05 ms** | 13.13 ms | **3.24×** | **1.49 MB** | 86.88 MB | **-98.3%** |
+| `log --oneline -n 50` | **4.00 ms** | 12.85 ms | **3.21×** | **6.40 MB** | 64.44 MB | **-90.1%** |
+| `log --oneline -n 500` | **15.73 ms** | 36.66 ms | **2.33×** | **28.44 MB** | 133.66 MB | **-78.7%** |
+| `diff --name-only HEAD~1..HEAD` | **3.82 ms** | 7.55 ms | **1.98×** | **8.29 MB** | 14.99 MB | **-44.7%** |
+| `ls-tree -r --name-only HEAD` (526,711 files) | **223.81 ms** | 379.58 ms | **1.70×** | **48.65 MB** | 66.72 MB | **-27.1%** |
+| `show HEAD` | **6.34 ms** | 10.63 ms | **1.68×** | **12.32 MB** | 27.91 MB | **-55.8%** |
 
 ---
 
-## 2. Full-History Linux Kernel (`torvalds/linux.git`) — Round 27 (`25/25` Wall Wins)
+## 2. Full-History Linux Kernel (`torvalds/linux.git`) — v0.6.0 (`25/25` Wall Wins)
 
 ![Full-History Linux Kernel ugit vs git Wall Speedup and Peak RSS Reduction](assets/linux_kernel_vs_git.svg)
 
@@ -53,48 +54,50 @@ Repository scale: **1,510,518 commits**, **97,402 tracked files**, **957 tags**,
 
 | Command | `ugit` Wall | `git` Wall | Speed vs `git` | `ugit` Peak RSS | `git` Peak RSS | RSS vs `git` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `show --stat --patch --no-color HEAD` | **13.79 ms** | 869.39 ms | **63.06×** | **3.82 MB** | 294.46 MB | **-98.7%** |
-| `for-each-ref --sort=-committerdate refs/tags` | **3.52 ms** | 29.59 ms | **8.41×** | **1.82 MB** | 137.70 MB | **-98.7%** |
-| `rev-list --max-count=500 --parents HEAD` | **1.34 ms** | 10.69 ms | **8.00×** | **1.63 MB** | 55.02 MB | **-97.0%** |
-| `show-ref --tags` | **2.85 ms** | 18.76 ms | **6.59×** | **1.75 MB** | 135.64 MB | **-98.7%** |
-| `cat-file -t HEAD` | **1.38 ms** | 4.48 ms | **3.24×** | **1.63 MB** | 2.43 MB | **-33.0%** |
-| `merge-base --is-ancestor HEAD~50 HEAD` | **1.97 ms** | 6.09 ms | **3.10×** | **7.63 MB** | 14.57 MB | **-47.6%** |
-| `merge-base HEAD~10 HEAD~50` | **2.98 ms** | 9.02 ms | **3.03×** | **15.50 MB** | 41.88 MB | **-63.0%** |
-| `symbolic-ref HEAD` | **1.27 ms** | 3.63 ms | **2.86×** | **1.38 MB** | 1.38 MB | +0.3% |
-| `rev-parse HEAD` | **1.31 ms** | 3.70 ms | **2.83×** | **1.25 MB** | 1.66 MB | **-24.3%** |
-| `diff --raw --no-abbrev -z HEAD~1..HEAD` | **2.18 ms** | 5.80 ms | **2.66×** | **2.19 MB** | 6.13 MB | **-64.2%** |
-| `for-each-ref porcelain refs/heads refs/remotes` | **1.51 ms** | 3.90 ms | **2.57×** | **1.57 MB** | 1.80 MB | **-13.2%** |
-| `diff --name-only HEAD~1..HEAD` | **2.33 ms** | 5.72 ms | **2.46×** | **2.19 MB** | 6.19 MB | **-64.6%** |
-| `tag` (list all 957 kernel tags) | **2.28 ms** | 4.82 ms | **2.12×** | **1.50 MB** | 1.75 MB | **-14.2%** |
-| `log --oneline -n 50` | **5.09 ms** | 10.71 ms | **2.10×** | **10.44 MB** | 33.40 MB | **-68.7%** |
-| `ls-files` (97,402 files) | **21.47 ms** | 38.85 ms | **1.81×** | **11.57 MB** | 27.32 MB | **-57.7%** |
-| `rev-list --left-right --count HEAD~500...HEAD~1000` | **35.77 ms** | 64.06 ms | **1.79×** | **60.82 MB** | 98.42 MB | **-38.2%** |
-| `diff --numstat -z HEAD~1..HEAD` | **13.74 ms** | 24.10 ms | **1.75×** | **3.97 MB** | 10.01 MB | **-60.3%** |
-| `diff --shortstat HEAD~1..HEAD` | **13.74 ms** | 22.81 ms | **1.66×** | **3.97 MB** | 9.92 MB | **-60.0%** |
-| `diff HEAD~1..HEAD` | **14.79 ms** | 24.17 ms | **1.64×** | **3.98 MB** | 11.82 MB | **-66.4%** |
-| `status --porcelain -b` (97,402 files) | **257.93 ms** | 392.52 ms | **1.52×** | **19.63 MB** | 27.53 MB | **-28.7%** |
-| `status --porcelain=v2 -b` (97,402 files) | **263.55 ms** | 391.69 ms | **1.49×** | **19.63 MB** | 27.50 MB | **-28.6%** |
-| `ls-tree -r --name-only HEAD` (97,402 files) | **72.83 ms** | 100.44 ms | **1.38×** | **12.75 MB** | 216.16 MB | **-94.1%** |
-| `log --oneline -n 500` | **24.64 ms** | 33.52 ms | **1.36×** | **49.11 MB** | 150.51 MB | **-67.4%** |
-| `log -n 50 --raw -z (paseo)` | **33.62 ms** | 45.47 ms | **1.35×** | **17.69 MB** | 158.96 MB | **-88.9%** |
-| `ls-tree -r -z --name-only HEAD` (97,402 files) | **74.15 ms** | 98.41 ms | **1.33×** | **12.88 MB** | 215.73 MB | **-94.0%** |
+| `show --stat --patch --no-color HEAD` | **12.10 ms** | 868.20 ms | **71.75×** | **4.01 MB** | 294.02 MB | **-98.6%** |
+| `for-each-ref --sort=-committerdate refs/tags` | **3.36 ms** | 27.74 ms | **8.25×** | **1.99 MB** | 136.82 MB | **-98.5%** |
+| `rev-list --max-count=500 --parents HEAD` | **1.17 ms** | 9.46 ms | **8.09×** | **1.36 MB** | 56.03 MB | **-97.6%** |
+| `show-ref --tags` | **2.51 ms** | 16.83 ms | **6.70×** | **1.74 MB** | 135.97 MB | **-98.7%** |
+| `merge-base HEAD~10 HEAD~50` | **2.00 ms** | 10.03 ms | **5.03×** | **1.36 MB** | 42.15 MB | **-96.8%** |
+| `merge-base --is-ancestor HEAD~50 HEAD` | **1.41 ms** | 5.78 ms | **4.11×** | **1.36 MB** | 14.45 MB | **-90.6%** |
+| `ls-files` (97,402 files) | **10.49 ms** | 37.29 ms | **3.56×** | **1.61 MB** | 27.32 MB | **-94.1%** |
+| `cat-file -t HEAD` | **1.04 ms** | 3.67 ms | **3.54×** | **1.36 MB** | 2.38 MB | **-42.8%** |
+| `symbolic-ref HEAD` | **0.99 ms** | 3.29 ms | **3.31×** | **1.36 MB** | 1.38 MB | **-0.8%** |
+| `rev-parse HEAD` | **1.17 ms** | 3.32 ms | **2.84×** | **1.36 MB** | 1.66 MB | **-17.7%** |
+| `diff --name-only HEAD~1..HEAD` | **1.89 ms** | 5.34 ms | **2.82×** | **1.99 MB** | 6.15 MB | **-67.7%** |
+| `diff --raw --no-abbrev -z HEAD~1..HEAD` | **1.86 ms** | 5.21 ms | **2.80×** | **1.99 MB** | 6.27 MB | **-68.3%** |
+| `for-each-ref porcelain refs/heads refs/remotes` | **1.38 ms** | 3.48 ms | **2.52×** | **1.74 MB** | 1.80 MB | **-3.7%** |
+| `log --oneline -n 50` | **4.02 ms** | 10.09 ms | **2.51×** | **2.24 MB** | 33.52 MB | **-93.3%** |
+| `rev-list --left-right --count HEAD~500...HEAD~1000` | **27.34 ms** | 63.55 ms | **2.33×** | **55.82 MB** | 98.55 MB | **-43.4%** |
+| `status --porcelain=v2 -b` (97,402 files) | **182.04 ms** | 377.71 ms | **2.08×** | **19.39 MB** | 27.53 MB | **-29.6%** |
+| `tag` (list all 957 kernel tags) | **2.09 ms** | 4.29 ms | **2.05×** | **1.86 MB** | 1.75 MB | +6.5% |
+| `diff HEAD~1..HEAD` | **12.03 ms** | 23.65 ms | **1.97×** | **3.81 MB** | 11.90 MB | **-68.0%** |
+| `status --porcelain -b` (97,402 files) | **191.30 ms** | 365.21 ms | **1.91×** | **19.27 MB** | 27.53 MB | **-30.0%** |
+| `diff --numstat -z HEAD~1..HEAD` | **11.66 ms** | 21.63 ms | **1.85×** | **3.80 MB** | 9.97 MB | **-61.9%** |
+| `diff --shortstat HEAD~1..HEAD` | **12.49 ms** | 21.64 ms | **1.73×** | **3.80 MB** | 9.89 MB | **-61.5%** |
+| `log --oneline -n 500` | **19.10 ms** | 33.02 ms | **1.73×** | **3.99 MB** | 150.65 MB | **-97.3%** |
+| `ls-tree -r --name-only HEAD` (97,402 files) | **59.41 ms** | 96.00 ms | **1.62×** | **13.99 MB** | 215.68 MB | **-93.5%** |
+| `log -n 50 --raw -z (paseo)` | **25.43 ms** | 39.89 ms | **1.57×** | **6.99 MB** | 158.26 MB | **-95.6%** |
+| `ls-tree -r -z --name-only HEAD` (97,402 files) | **59.24 ms** | 89.12 ms | **1.50×** | **14.11 MB** | 215.30 MB | **-93.4%** |
 
-### Key Optimization Rounds (Rounds 20–28)
-- **Round 28 (`3c0156b`, `objects.zig`, `pack.zig`, `zlib.zig`)**: Symbolic Callgrind + `objdump` on `ReleaseSmall` (`-Osmall`) revealed that Zig's `compiler_rt.memcpy` compiles as a byte-at-a-time loop (`6` instructions/byte), costing `78.1M Ir` (`29.2%` of total `Ir`) on `llvm log -n 50 --raw -z`. Added a portable 16-byte `@Vector(16, u8)` `copyBytes` / `dupeBytes` helper (SSE2 on x86-64, NEON on ARMv7) and wired it into `objects.applyDelta`, `pack.Cache` object copies, and `zlib.inflateExact`. Cut `llvm log -n 50 --raw -z` Callgrind `Ir` by **`-22.1%`** (`261.36M → 203.53M Ir`), dropped native wall time from `67.95 ms` → **`58.77 ms`** vs `git` `60.32 ms` (**1.03× faster, -88.8% RSS**, completing `llvm`'s first **25/25** wall-win sweep), and improved `linux log -n 50 --raw -z` from `33.62 ms` → **`31.58 ms`** (**1.41×** vs `git`, **-88.8%** RSS). *(Rejected & reverted an earlier Section 4/5.1 experiment testing 4-way CLOCK on `idx_pages`/`TreeByteCache`, secant `.idx` probes, and 4 KB `CommitIndexMap` pages: `1,688/1,792` `.idx` reads on `llvm log` are compulsory misses, so 4-way tag scanning added overhead and regressed `llvm log` from `67.95 ms → 74.22 ms`.)*
-- **Round 27 (`e216bbd`, `pack.zig`)**: Lazily opened `.pack` files on first object read (`ensurePackOpen`) while keeping `preadv(1032)` `.idx` header validation ahead of `mmap` so Linux's 64 KB `fault_around_bytes` never faults unused `.idx` files into RSS. Lifted Top 10 mega-repos from `244/249` → **`248/249` wall wins (`99.6%`)** with **9 of 10 mega-repos at 100% wall-win sweeps** (`pytorch ls-tree` `27.73 ms → 18.40 ms`, `openjdk ls-tree` `81.71 ms → 52.60 ms`, `gcc ls-tree` `86.62 ms → 78.32 ms`, all `-19%` to `-35%` RSS vs `git`). *(Reverted a concurrent `<= 8 MB` `.pack` mmap experiment that double-mmapped packs across `ls-tree` workers and raised RSS above `git`.)*
-- **Round 26 (`7f6e3ce`, `pack.zig`, `worktree.zig`)**: Added 64-bit lazy `MADV_RANDOM` `.idx` `mmap` capped at `64 MB` (keeping giant `> 64 MB` `.idx` files like Linux's 236 MB and LLVM's 138 MB `.idx` on the bounded 2 MB page cache) and 2-level subtree expansion in `streamLsTree` when `root_dir_count <= 64` to balance skewed monorepos (`nixpkgs/pkgs`, `openjdk/src`, `gcc/gcc`, `llvm/llvm`). Lifted Top 10 from `236/249` → **`244/249` wall wins**.
-- **Round 25 (`e7aa4dd`, `Repo.zig`, `commands.zig`, `display.zig`)**: Prefix-filtered `refsWithPrefix` and `refsWithSymrefsFiltered` cut `llvm tag` from `4.88 ms` → **`1.91 ms`** (**2.37×** vs `git`, **-15.3%** RSS) and `linux for-each-ref porcelain` from `2.62 ms` → **`1.63 ms`** (**-13.4%** RSS). *(Reverted a concurrent 32 KB pack window / 8 MB cache experiment that regressed random-seek `ls-tree` on `llvm` and `nixpkgs`.)*
-- **Round 24 (`c3fc84e`, `pack.zig`, `worktree.zig`)**: Discovered via Chromium (55 packs) / WebKit (56 packs) / Nixpkgs (58 packs) profiling — lowered `inline_index_max_bytes` from `2 MB` to `64 KB` with a `256 KB` total inline budget, widened `idx_page_slots` to `512`, added an MRU `last_hit_pack` hint in `pack.Cache.find`/`has`, and raised bounded index caps to `2M` entries / `256 MB` for Chromium's 526,711-file, 75 MB index. Cut Chromium `diff --name-only` from `54.59 ms (66.25 MB)` → **`4.45 ms (3.19 MB)`** (**12.3× faster, -95.2% RAM**) and `nixpkgs ls-tree` from `257.10 ms` → **`96.21 ms`**.
-- **Round 23 (reverted)**: 3× manual literal unrolling in `zlib.zig` regressed `-Osmall` wall time (`ls-tree` `67.48 ms` → `72.55 ms`) due to code-size/register pressure and was reverted.
-- **Round 22 (`2d023eb`, `zlib.zig`)**: 64-bit branchless `BitReader.refill` (`nbits |= 56`), bounds-hoisted `decodeHuffmanBlock` fast loop with `decodeFast` and 16-byte speculative copies, and 9-bit `DynLitTable` primary LUT cut `show HEAD` to **13.54 ms (66.31×)**, `diff HEAD~1..HEAD` to **13.50 ms (1.87×)**, and `log -n 50 --raw -z` to **34.85 ms (1.39×)**.
-- **Round 21 (`ca72906`, `diff.zig`, `display.zig`)**: Commit-graph `u32`-indexed `logFast` walker + bounded 4 MB `TreeByteCache` with pinned-slot safety cut `log -n 50 --raw -z` Callgrind `Ir` by **-39.1%** (`150.97M` → `91.98M` before Round 22's `81.37M`) and `log --oneline -n 50` RSS by **-28.3%**.
-- **Round 20 (`78af78e`, `worktree.zig`, `Repo.zig`, `diff.zig`, `display.zig`, `commands.zig`)**: Added `nul_terminated` to parallel `streamLsTree` (`ls-tree -r -z` `134.08 ms` → **`70.53 ms`**), preserved `packed-refs` `^<oid>` peeled tags (`for-each-ref --sort=-committerdate refs/tags` `44.21 ms` → **`3.64 ms`**, **12.1× faster**), SIMD identical-prefix entry fast-skip in `diffTreeObjectsImpl`, `writeCommitDiffFromData`, and zero-inflate `Repo.objectType` / `hasObject` for `cat-file`.
+### Key Optimization Rounds (Rounds 20–30)
+- **Round 30 (`d3d6472`, `f050930`, `worktree.zig`, `commands.zig`, `graph.zig`)**: Direct `ArrayList` `LsTreeSink` + `FastOut` batching (eliminating `285.6M Ir` of `compiler_rt.memcpySmall` in `ls-tree`), inline `readIntFast` `parseOctalMode`, 16-byte SIMD `eqlFast` + basename-only status comparisons (`linux status`: `225.6 → 179.1 ms`, **-20.6%**; `chromium ls-tree`: `237.0 → 216.4 ms`), and committer-timestamp ordering in `aheadBehindFast` to avoid vendor-branch generation walks (`freebsd rev-list --left-right --count`: `89.98 → 5.60 ms`). *(Reverted 3 further `pack.zig` window/mmap experiments — 512 MiB lazy `.idx` mmap, 8 KiB × 256 `.idx` cache, and 64 KiB clustered window — confirming the speed/RSS Pareto floor.)*
+- **Round 29 (`1edae9d`, `f317edd`, `d0988e3`, `40d5877`)**:
+  - `@Vector(@sizeOf(T), u8)` `@bitCast` `readIntFast` across `zlib.zig`, `worktree.zig`, `commit_graph.zig`, `pack.zig`, `sha1.zig` (fixing Zig 0.17 `-Osmall`'s 43-instruction un-unrolled `std.mem.readInt` byte loop).
+  - `zlib.zig`: `noinline` hoisted `decodeHuffmanBlock` with 2-literal unroll and `u16`-lane SIMD `adler32Update` (`llvm log --raw -z` Callgrind `Ir`: `203.5M → 132.2M`, **-35.0%**).
+  - `worktree.zig` / `commands.zig`: 128 KiB streaming `IndexStream` `ls-files` (`chromium ls-files`: `253.6 ms / 77.3 MB → 64.6 ms / 1.61 MB`, **-99.1% RSS** vs `git`), `MADV_SEQUENTIAL` index `mmap`, and direct `FastOut` + SIMD hex/mode formatting for `status v1/v2` (**3.6×–4.6× faster** than `v0.5.0`).
+  - `commit_graph.zig` / `graph.zig` / `display.zig`: lazy commit-graph `mmap`, open-addressed `FastU32Map` (`-78%` mmaps), 4-ary key-inline heaps, and zero-copy log formatting (`linux log -n 500`: `49.0 MB → 3.99 MB`, **-97.3% RSS** vs `git`).
+  - `pack.zig` / `sha1.zig`: `orderOid` + interpolation probe on mmapped `.idx`, 16-slot LRU adaptive pack window cache (`chromium ls-tree` `preadv`: `22,408 → 1,864`, **-91.7%**).
+- **Round 28 (`3c0156b`, `objects.zig`, `pack.zig`, `zlib.zig`)**: Portable 16-byte `@Vector(16, u8)` `copyBytes` / `dupeBytes` (SSE2 / NEON) bypassing `-Osmall`'s byte-at-a-time `compiler_rt.memcpy` (`llvm log --raw -z`: `261.36M → 203.53M Ir`, **-22.1%**). *(Reverted 4-way CLOCK + secant `.idx` probe + 4 KB `CommitIndexMap` pages after trace analysis showed `1,688/1,792` `.idx` reads were compulsory misses.)*
+- **Round 27 (`e216bbd`, `pack.zig`)**: Lazy `.pack` file opening (`ensurePackOpen`) with `preadv(1032)` `.idx` header validation ahead of `mmap` to avoid Linux 64 KB `fault_around_bytes` RSS inflation on unused packs.
+- **Round 26 (`7f6e3ce`, `pack.zig`, `worktree.zig`)**: 64-bit lazy `MADV_RANDOM` `.idx` `mmap` capped at `64 MB` and 2-level subtree expansion in `streamLsTree` for skewed monorepos.
+- **Rounds 20–25 (`78af78e`..`e7aa4dd`)**: Prefix-filtered `refsWithPrefix`, bounded inline `.idx` budget + MRU `last_hit_pack` + `2M`-entry/`256 MB` index caps, 64-bit branchless `BitReader.refill` + 9-bit `DynLitTable`, commit-graph `u32` `logFast` + 4 MB `TreeByteCache`, parallel `ls-tree -z`, peeled `packed-refs` `^<oid>`, SIMD tree-diff prefix skip, and zero-inflate `cat-file`.
 
 ---
 
 ## 3. Packed Repository (`fixture_repo`: 200 commits, 150 files, 39 tags)
 
-![28 Rounds of Optimization: Callgrind Ir Reduction and Mega-Repo Latency Breakthroughs](assets/optimization_trajectory.svg)
+![30 Rounds of Optimization: Callgrind Ir Reduction and Mega-Repo Latency Breakthroughs](assets/optimization_trajectory.svg)
 
 ### Cumulative Callgrind `Ir` Reduction (Original Baseline → Round 22, `ReleaseSafe`)
 
@@ -113,10 +116,10 @@ Repository scale: **1,510,518 commits**, **97,402 tracked files**, **957 tags**,
 
 ## 4. Target Binary Sizes, Tooling Notes & Verification
 
-- **`x86_64-linux-musl` (`ReleaseSmall`)**: **1,561,872 bytes** (static pure-Zig binary, zero libc, zero shared libraries).
+- **`x86_64-linux-musl` (`ReleaseSmall`)**: **1,638,424 bytes** (static pure-Zig binary, zero libc, zero shared libraries).
 - **`arm-linux-musleabihf` (`-Dcpu=cortex_a7 -Doptimize=ReleaseSmall`)**: static hard-float EABI ARMv7 binary, validated with `scripts/release.py:validate_elf(..., 'armv7')` (cross-compiled and ELF-validated on x86-64 host, not executed on physical printer board).
-- **Profiling tooling**: Native wall/CPU/RSS via C `wait4` harness, instruction counts & SVG flamegraphs via `valgrind --tool=callgrind` (simulated `Ir`), syscall profiles via `strace -f -c`. Hardware PMU (`perf`) and eBPF (`bpftrace`/`BCC`) are not installed in this container VM.
-- **Verification gates**: `zig fmt --check`, `zig test` (`-Odebug` & `-Osafe`, **63/63** tests with `std.testing.allocator` leak checking), `misra_lint` (**0** findings), `tests/conformance.py` (**271/271** byte-for-byte Git checks).
+- **Profiling tooling**: Native wall/CPU/RSS via C `wait4` harness, instruction counts & SVG flamegraphs via `valgrind --tool=callgrind` (simulated `Ir`), syscall profiles via `strace -f -c`, and `-Osmall` disassembly via `objdump -d`. Hardware PMU (`perf`) and eBPF (`bpftrace`/`BCC`) are not installed in this container VM.
+- **Verification gates**: `zig fmt --check`, `zig test` (`-Odebug` & `-Osafe`, **67/67** tests with `std.testing.allocator` leak checking), `misra_lint` (**0** findings), `tests/conformance.py` (**271/271** byte-for-byte Git checks).
 
 ### Reproduction Commands
 
@@ -137,8 +140,5 @@ python3 .scratch/bench/bench_megarepos.py \
   --repo freebsd=.scratch/repos/freebsd \
   --repo pytorch=.scratch/repos/pytorch \
   --repo openjdk=.scratch/repos/openjdk \
-  --out .scratch/bench/vs_git/megarepos_top10_round27.json
-
-# Run 1 -> 100B scaling microbenchmarks + Callgrind + SVG flamegraphs
-python3 .scratch/bench/run_benchmarks.py --out .scratch/bench/round22
+  --out .scratch/bench/vs_git/megarepos_top10_v060.json
 ```

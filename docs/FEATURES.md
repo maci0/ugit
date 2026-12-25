@@ -109,7 +109,7 @@ Exact accepted flags and input bounds are specified in [CONTRACT.md](CONTRACT.md
 | `check-ignore` / `check-attr` | ✅ | `--stdin -z`, `--all` | Programmatic `.gitignore` and `.gitattributes` queries for tools and agents. |
 | `config` | ✅ | `--get`, `--get-all`, `--get-regexp`, `--type=bool`, `--list` (`-z`, `--show-origin`), `--add`, `--unset`, `<key> <value>`, `-c key=val` | Local/global config reads and writes needed by all callers. |
 | `fsck` | ✅ | `--full` pack/index SHA-1 checksum verification and object graph integrity | Required by updaters for corruption detection and recovery. |
-| `--version` | ✅ | Prints `git version 2.47.0 (ugit 0.5.0)` | Compatibility banner for callers probing Git availability. |
+| `--version` | ✅ | Prints `git version 2.47.0 (ugit 0.6.0)` | Compatibility banner for callers probing Git availability. |
 | `update` / `upgrade` | ✅ | `-c`/`--check`, `-f`/`--force`, `-h`/`--help`, `-V`/`--version`; optional `GITHUB_TOKEN` | Pure-Zig self-updater: checks GitHub Releases, verifies `.sha256` sidecar, extracts `bin/ugit` in memory, and atomically replaces the running executable. |
 | `gc` / `repack` / `prune` / `pack-objects` | ❌ | Not implemented (`buildPack` exists internally for `push` only) | Background repository repacking is an optimization maintenance task; keeping `ugit` free of multi-GB repack engines preserves small binary size and bounded RAM. |
 | `archive` / `bundle` / `fast-export` / `notes` | ❌ | Not implemented | Specialized interchange/annotation formats rarely used by updaters or coding agents. |

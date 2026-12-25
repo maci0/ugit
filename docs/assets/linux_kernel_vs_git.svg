@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 560" width="1040" height="560" role="img" aria-label="Full-History Linux Kernel ugit vs git Wall Speedup and Peak RSS Reduction">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 560" width="1040" height="560" role="img" aria-label="Full-History Linux Kernel ugit v0.6.0 vs git">
 <defs>
   <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1">
     <stop offset="0%" stop-color="#0d1117"/>
@@ -14,7 +14,7 @@
   </linearGradient>
 </defs>
 <rect width="1040" height="560" rx="14" fill="url(#bg2)" stroke="#30363d" stroke-width="1.2"/>
-<text x="32" y="42" fill="#f0f6fc" font-family="ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="20" font-weight="700">Full-History Linux Kernel (torvalds/linux) — 25/25 Wall Wins vs Git</text>
+<text x="32" y="42" fill="#f0f6fc" font-family="ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="20" font-weight="700">Full-History Linux Kernel (torvalds/linux) — 25/25 Wall Wins (1.50×–71.75×)</text>
 <text x="32" y="64" fill="#8b949e" font-family="ui-sans-serif,system-ui,sans-serif" font-size="13">1,510,518 commits · 97,402 tracked files · 957 tags · 2.39 GB packs (1.8 GB pack / 236 MB .idx)</text>
 
 <text x="275" y="94" fill="#56d364" font-family="ui-sans-serif,system-ui,sans-serif" font-size="12" font-weight="700">WALL-TIME SPEEDUP VS GIT (LOG SCALE)</text>
@@ -22,16 +22,16 @@
 
 <line x1="275.0" y1="104" x2="275.0" y2="514" stroke="#21262d" stroke-width="1" stroke-dasharray="3,4"/>
 <text x="275.0" y="530" text-anchor="middle" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">1×</text>
-<line x1="331.3" y1="104" x2="331.3" y2="514" stroke="#21262d" stroke-width="1" stroke-dasharray="3,4"/>
-<text x="331.3" y="530" text-anchor="middle" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">2×</text>
-<line x1="405.7" y1="104" x2="405.7" y2="514" stroke="#21262d" stroke-width="1" stroke-dasharray="3,4"/>
-<text x="405.7" y="530" text-anchor="middle" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">5×</text>
-<line x1="462.0" y1="104" x2="462.0" y2="514" stroke="#21262d" stroke-width="1" stroke-dasharray="3,4"/>
-<text x="462.0" y="530" text-anchor="middle" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">10×</text>
-<line x1="551.2" y1="104" x2="551.2" y2="514" stroke="#21262d" stroke-width="1" stroke-dasharray="3,4"/>
-<text x="551.2" y="530" text-anchor="middle" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">30×</text>
-<line x1="614.0" y1="104" x2="614.0" y2="514" stroke="#21262d" stroke-width="1" stroke-dasharray="3,4"/>
-<text x="614.0" y="530" text-anchor="middle" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">65×</text>
+<line x1="329.6" y1="104" x2="329.6" y2="514" stroke="#21262d" stroke-width="1" stroke-dasharray="3,4"/>
+<text x="329.6" y="530" text-anchor="middle" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">2×</text>
+<line x1="401.7" y1="104" x2="401.7" y2="514" stroke="#21262d" stroke-width="1" stroke-dasharray="3,4"/>
+<text x="401.7" y="530" text-anchor="middle" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">5×</text>
+<line x1="456.3" y1="104" x2="456.3" y2="514" stroke="#21262d" stroke-width="1" stroke-dasharray="3,4"/>
+<text x="456.3" y="530" text-anchor="middle" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">10×</text>
+<line x1="542.8" y1="104" x2="542.8" y2="514" stroke="#21262d" stroke-width="1" stroke-dasharray="3,4"/>
+<text x="542.8" y="530" text-anchor="middle" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">30×</text>
+<line x1="611.7" y1="104" x2="611.7" y2="514" stroke="#21262d" stroke-width="1" stroke-dasharray="3,4"/>
+<text x="611.7" y="530" text-anchor="middle" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">72×</text>
 <line x1="720.0" y1="104" x2="720.0" y2="514" stroke="#21262d" stroke-width="1" stroke-dasharray="3,4"/>
 <text x="720.0" y="530" text-anchor="middle" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">-0%</text>
 <line x1="778.8" y1="104" x2="778.8" y2="514" stroke="#21262d" stroke-width="1" stroke-dasharray="3,4"/>
@@ -44,80 +44,80 @@
 <text x="955.0" y="530" text-anchor="middle" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">-100%</text>
 <rect x="20" y="108" width="1000" height="27" rx="4" fill="#161b22" opacity="0.7"/>
 <text x="30" y="126" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5">show HEAD (--stat --patch)</text>
-<rect x="275" y="114" width="336.5" height="15" rx="3" fill="url(#spGrad)"/>
-<text x="617.5" y="126" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">63.06× (13.8ms)</text>
-<rect x="720" y="114" width="231.9" height="15" rx="3" fill="url(#rssGrad)"/>
-<text x="957.9" y="126" fill="#79c0ff" font-family="ui-monospace,monospace" font-size="11" font-weight="700">-98.7%</text>
+<rect x="275" y="114" width="336.4" height="15" rx="3" fill="url(#spGrad)"/>
+<text x="617.4" y="126" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">71.75× (12.1ms)</text>
+<rect x="720" y="114" width="231.8" height="15" rx="3" fill="url(#rssGrad)"/>
+<text x="957.8" y="126" fill="#79c0ff" font-family="ui-monospace,monospace" font-size="11" font-weight="700">-98.6%</text>
 <text x="30" y="155" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5">for-each-ref --sort refs/tags</text>
-<rect x="275" y="143" width="172.9" height="15" rx="3" fill="url(#spGrad)"/>
-<text x="453.9" y="155" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">8.41× (3.5ms)</text>
-<rect x="720" y="143" width="231.9" height="15" rx="3" fill="url(#rssGrad)"/>
-<text x="957.9" y="155" fill="#79c0ff" font-family="ui-monospace,monospace" font-size="11" font-weight="700">-98.7%</text>
+<rect x="275" y="143" width="166.1" height="15" rx="3" fill="url(#spGrad)"/>
+<text x="447.1" y="155" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">8.25× (3.4ms)</text>
+<rect x="720" y="143" width="231.6" height="15" rx="3" fill="url(#rssGrad)"/>
+<text x="957.6" y="155" fill="#79c0ff" font-family="ui-monospace,monospace" font-size="11" font-weight="700">-98.5%</text>
 <rect x="20" y="166" width="1000" height="27" rx="4" fill="#161b22" opacity="0.7"/>
 <text x="30" y="184" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5">rev-list -n 500 --parents</text>
-<rect x="275" y="172" width="168.9" height="15" rx="3" fill="url(#spGrad)"/>
-<text x="449.9" y="184" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">8.00× (1.3ms)</text>
-<rect x="720" y="172" width="228.0" height="15" rx="3" fill="url(#rssGrad)"/>
-<text x="954.0" y="184" fill="#79c0ff" font-family="ui-monospace,monospace" font-size="11" font-weight="700">-97.0%</text>
+<rect x="275" y="172" width="164.6" height="15" rx="3" fill="url(#spGrad)"/>
+<text x="445.6" y="184" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">8.09× (1.2ms)</text>
+<rect x="720" y="172" width="229.3" height="15" rx="3" fill="url(#rssGrad)"/>
+<text x="955.3" y="184" fill="#79c0ff" font-family="ui-monospace,monospace" font-size="11" font-weight="700">-97.6%</text>
 <text x="30" y="213" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5">show-ref --tags (957 tags)</text>
-<rect x="275" y="201" width="153.1" height="15" rx="3" fill="url(#spGrad)"/>
-<text x="434.1" y="213" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">6.59× (2.8ms)</text>
+<rect x="275" y="201" width="149.8" height="15" rx="3" fill="url(#spGrad)"/>
+<text x="430.8" y="213" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">6.70× (2.5ms)</text>
 <rect x="720" y="201" width="232.0" height="15" rx="3" fill="url(#rssGrad)"/>
 <text x="958.0" y="213" fill="#79c0ff" font-family="ui-monospace,monospace" font-size="11" font-weight="700">-98.7%</text>
 <rect x="20" y="224" width="1000" height="27" rx="4" fill="#161b22" opacity="0.7"/>
-<text x="30" y="242" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5">cat-file -t HEAD</text>
-<rect x="275" y="230" width="95.5" height="15" rx="3" fill="url(#spGrad)"/>
-<text x="376.5" y="242" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">3.24× (1.4ms)</text>
-<rect x="720" y="230" width="77.5" height="15" rx="3" fill="url(#rssGrad)"/>
-<text x="803.5" y="242" fill="#79c0ff" font-family="ui-monospace,monospace" font-size="11" font-weight="700">-33.0%</text>
-<text x="30" y="271" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5">merge-base HEAD~10 HEAD~50</text>
-<rect x="275" y="259" width="90.0" height="15" rx="3" fill="url(#spGrad)"/>
-<text x="371.0" y="271" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">3.03× (3.0ms)</text>
-<rect x="720" y="259" width="148.0" height="15" rx="3" fill="url(#rssGrad)"/>
-<text x="874.0" y="271" fill="#79c0ff" font-family="ui-monospace,monospace" font-size="11" font-weight="700">-63.0%</text>
+<text x="30" y="242" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5">ls-files (97,402 files)</text>
+<rect x="275" y="230" width="99.9" height="15" rx="3" fill="url(#spGrad)"/>
+<text x="380.9" y="242" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">3.56× (10.5ms)</text>
+<rect x="720" y="230" width="221.1" height="15" rx="3" fill="url(#rssGrad)"/>
+<text x="947.1" y="242" fill="#79c0ff" font-family="ui-monospace,monospace" font-size="11" font-weight="700">-94.1%</text>
+<text x="30" y="271" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5">merge-base --is-ancestor</text>
+<rect x="275" y="259" width="111.3" height="15" rx="3" fill="url(#spGrad)"/>
+<text x="392.3" y="271" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">4.11× (1.4ms)</text>
+<rect x="720" y="259" width="212.8" height="15" rx="3" fill="url(#rssGrad)"/>
+<text x="938.8" y="271" fill="#79c0ff" font-family="ui-monospace,monospace" font-size="11" font-weight="700">-90.6%</text>
 <rect x="20" y="282" width="1000" height="27" rx="4" fill="#161b22" opacity="0.7"/>
-<text x="30" y="300" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5">diff --raw -z HEAD~1..HEAD</text>
-<rect x="275" y="288" width="79.5" height="15" rx="3" fill="url(#spGrad)"/>
-<text x="360.5" y="300" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">2.66× (2.2ms)</text>
-<rect x="720" y="288" width="151.0" height="15" rx="3" fill="url(#rssGrad)"/>
-<text x="877.0" y="300" fill="#79c0ff" font-family="ui-monospace,monospace" font-size="11" font-weight="700">-64.2%</text>
-<text x="30" y="329" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5">diff --name-only HEAD~1..HEAD</text>
-<rect x="275" y="317" width="73.0" height="15" rx="3" fill="url(#spGrad)"/>
-<text x="354.0" y="329" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">2.46× (2.3ms)</text>
-<rect x="720" y="317" width="151.8" height="15" rx="3" fill="url(#rssGrad)"/>
-<text x="877.8" y="329" fill="#79c0ff" font-family="ui-monospace,monospace" font-size="11" font-weight="700">-64.6%</text>
+<text x="30" y="300" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5">merge-base HEAD~10 HEAD~50</text>
+<rect x="275" y="288" width="127.1" height="15" rx="3" fill="url(#spGrad)"/>
+<text x="408.1" y="300" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">5.03× (2.0ms)</text>
+<rect x="720" y="288" width="227.4" height="15" rx="3" fill="url(#rssGrad)"/>
+<text x="953.4" y="300" fill="#79c0ff" font-family="ui-monospace,monospace" font-size="11" font-weight="700">-96.8%</text>
+<text x="30" y="329" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5">cat-file -t HEAD</text>
+<rect x="275" y="317" width="99.6" height="15" rx="3" fill="url(#spGrad)"/>
+<text x="380.6" y="329" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">3.54× (1.0ms)</text>
+<rect x="720" y="317" width="100.6" height="15" rx="3" fill="url(#rssGrad)"/>
+<text x="826.6" y="329" fill="#79c0ff" font-family="ui-monospace,monospace" font-size="11" font-weight="700">-42.8%</text>
 <rect x="20" y="340" width="1000" height="27" rx="4" fill="#161b22" opacity="0.7"/>
 <text x="30" y="358" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5">log --oneline -n 50</text>
-<rect x="275" y="346" width="60.4" height="15" rx="3" fill="url(#spGrad)"/>
-<text x="341.4" y="358" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">2.10× (5.1ms)</text>
-<rect x="720" y="346" width="161.5" height="15" rx="3" fill="url(#rssGrad)"/>
-<text x="887.5" y="358" fill="#79c0ff" font-family="ui-monospace,monospace" font-size="11" font-weight="700">-68.7%</text>
-<text x="30" y="387" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5">ls-files (97,402 files)</text>
-<rect x="275" y="375" width="48.2" height="15" rx="3" fill="url(#spGrad)"/>
-<text x="329.2" y="387" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">1.81× (21.5ms)</text>
-<rect x="720" y="375" width="135.5" height="15" rx="3" fill="url(#rssGrad)"/>
-<text x="861.5" y="387" fill="#79c0ff" font-family="ui-monospace,monospace" font-size="11" font-weight="700">-57.7%</text>
+<rect x="275" y="346" width="72.5" height="15" rx="3" fill="url(#spGrad)"/>
+<text x="353.5" y="358" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">2.51× (4.0ms)</text>
+<rect x="720" y="346" width="219.3" height="15" rx="3" fill="url(#rssGrad)"/>
+<text x="945.3" y="358" fill="#79c0ff" font-family="ui-monospace,monospace" font-size="11" font-weight="700">-93.3%</text>
+<text x="30" y="387" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5">rev-list --left-right --count</text>
+<rect x="275" y="375" width="66.4" height="15" rx="3" fill="url(#spGrad)"/>
+<text x="347.4" y="387" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">2.33× (27.3ms)</text>
+<rect x="720" y="375" width="101.9" height="15" rx="3" fill="url(#rssGrad)"/>
+<text x="827.9" y="387" fill="#79c0ff" font-family="ui-monospace,monospace" font-size="11" font-weight="700">-43.4%</text>
 <rect x="20" y="398" width="1000" height="27" rx="4" fill="#161b22" opacity="0.7"/>
-<text x="30" y="416" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5">diff HEAD~1..HEAD</text>
-<rect x="275" y="404" width="39.9" height="15" rx="3" fill="url(#spGrad)"/>
-<text x="320.9" y="416" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">1.64× (14.8ms)</text>
-<rect x="720" y="404" width="155.9" height="15" rx="3" fill="url(#rssGrad)"/>
-<text x="881.9" y="416" fill="#79c0ff" font-family="ui-monospace,monospace" font-size="11" font-weight="700">-66.4%</text>
-<text x="30" y="445" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5">status --porcelain -b</text>
-<rect x="275" y="433" width="34.1" height="15" rx="3" fill="url(#spGrad)"/>
-<text x="315.1" y="445" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">1.52× (257.9ms)</text>
-<rect x="720" y="433" width="67.4" height="15" rx="3" fill="url(#rssGrad)"/>
-<text x="793.4" y="445" fill="#79c0ff" font-family="ui-monospace,monospace" font-size="11" font-weight="700">-28.7%</text>
+<text x="30" y="416" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5">status --porcelain -b</text>
+<rect x="275" y="404" width="50.9" height="15" rx="3" fill="url(#spGrad)"/>
+<text x="331.9" y="416" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">1.91× (191.3ms)</text>
+<rect x="720" y="404" width="70.5" height="15" rx="3" fill="url(#rssGrad)"/>
+<text x="796.5" y="416" fill="#79c0ff" font-family="ui-monospace,monospace" font-size="11" font-weight="700">-30.0%</text>
+<text x="30" y="445" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5">diff HEAD~1..HEAD</text>
+<rect x="275" y="433" width="53.3" height="15" rx="3" fill="url(#spGrad)"/>
+<text x="334.3" y="445" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">1.97× (12.0ms)</text>
+<rect x="720" y="433" width="159.7" height="15" rx="3" fill="url(#rssGrad)"/>
+<text x="885.7" y="445" fill="#79c0ff" font-family="ui-monospace,monospace" font-size="11" font-weight="700">-68.0%</text>
 <rect x="20" y="456" width="1000" height="27" rx="4" fill="#161b22" opacity="0.7"/>
-<text x="30" y="474" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5">log -n 50 --raw -z</text>
-<rect x="275" y="462" width="27.8" height="15" rx="3" fill="url(#spGrad)"/>
-<text x="308.8" y="474" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">1.41× (31.6ms)</text>
-<rect x="720" y="462" width="208.8" height="15" rx="3" fill="url(#rssGrad)"/>
-<text x="934.8" y="474" fill="#79c0ff" font-family="ui-monospace,monospace" font-size="11" font-weight="700">-88.8%</text>
-<text x="30" y="503" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5">ls-tree -r --name-only HEAD</text>
-<rect x="275" y="491" width="26.1" height="15" rx="3" fill="url(#spGrad)"/>
-<text x="307.1" y="503" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">1.38× (72.8ms)</text>
-<rect x="720" y="491" width="221.1" height="15" rx="3" fill="url(#rssGrad)"/>
-<text x="947.1" y="503" fill="#79c0ff" font-family="ui-monospace,monospace" font-size="11" font-weight="700">-94.1%</text>
-<text x="32" y="546" fill="#6e7681" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11">All 25/25 Linux kernel commands beat system git on wall time; 24/25 beat git on Peak RSS (symbolic-ref ties at 1.38 MB).</text>
+<text x="30" y="474" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5">ls-tree -r --name-only HEAD</text>
+<rect x="275" y="462" width="37.8" height="15" rx="3" fill="url(#spGrad)"/>
+<text x="318.8" y="474" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">1.62× (59.4ms)</text>
+<rect x="720" y="462" width="219.7" height="15" rx="3" fill="url(#rssGrad)"/>
+<text x="945.7" y="474" fill="#79c0ff" font-family="ui-monospace,monospace" font-size="11" font-weight="700">-93.5%</text>
+<text x="30" y="503" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,monospace" font-size="11.5">log -n 50 --raw -z</text>
+<rect x="275" y="491" width="35.4" height="15" rx="3" fill="url(#spGrad)"/>
+<text x="316.4" y="503" fill="#56d364" font-family="ui-monospace,monospace" font-size="11" font-weight="700">1.57× (25.4ms)</text>
+<rect x="720" y="491" width="224.6" height="15" rx="3" fill="url(#rssGrad)"/>
+<text x="950.6" y="503" fill="#79c0ff" font-family="ui-monospace,monospace" font-size="11" font-weight="700">-95.6%</text>
+<text x="32" y="546" fill="#6e7681" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11">All 25/25 Linux kernel commands beat system git by 1.50×–71.75×; 24/25 beat git on Peak RSS (up to -98.7%).</text>
 </svg>
