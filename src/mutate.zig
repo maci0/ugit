@@ -219,8 +219,7 @@ pub fn reset(repo: Repo, oid: objects.Oid, hard: bool, update_head: bool) !void 
         }
     }
     if (removed_any) {
-        dir_cache.deinit();
-        dir_cache = worktree.DirCache.init(repo);
+        dir_cache.clear();
     }
 
     // Pass 3: install new or changed files from target tree.
@@ -272,32 +271,36 @@ pub fn checkout(repo: Repo, name: []const u8) !void {
 }
 
 pub fn checkoutWithOptions(repo: Repo, name: []const u8, detach: bool, force: bool) !void {
-    const oid = try graph.peel(repo, try graph.resolveRev(repo, name));
-    const previous_oid = try repo.resolve("HEAD");
+    var branch_buf: [4096]u8 = undefined;
+    const branch_path = std.mem.print(&branch_buf, "refs/heads/{s}", .{name}) catch "";
+    const local_branch_oid: ?objects.Oid = if (!detach and branch_path.len > 0 and Repo.validRef(branch_path))
+        (repo.resolveExactRef(branch_path) catch |err| switch (err) {
+            error.UnknownRef, error.InvalidRef => null,
+            else => return err,
+        })
+    else
+        null;
+
+    const oid = if (local_branch_oid) |boid|
+        try graph.peel(repo, boid)
+    else
+        try graph.peel(repo, try graph.resolveRev(repo, name));
+    const previous_oid = repo.resolve("HEAD") catch |err| switch (err) {
+        error.UnknownRef => @as(objects.Oid, @splat(0)),
+        else => return err,
+    };
     const previous_name = try repo.head();
     defer if (previous_name) |value| repo.allocator.free(value);
     const message = try repo.allocator.print("checkout: moving from {s} to {s}", .{ if (previous_name) |value| value[11..] else "HEAD", name });
     defer repo.allocator.free(message);
     try reset(repo, oid, force, false);
 
-    if (!detach) {
-        var branch_buf: [4096]u8 = undefined;
-        const branch_path = std.mem.print(&branch_buf, "refs/heads/{s}", .{name}) catch return error.InvalidRef;
-        const is_local_branch = if (Repo.validRef(branch_path)) blk: {
-            _ = repo.resolve(branch_path) catch |err| switch (err) {
-                error.UnknownRef => break :blk false,
-                else => return err,
-            };
-            break :blk true;
-        } else false;
-
-        if (is_local_branch) {
-            var head_buf: [4104]u8 = undefined;
-            const head_line = std.mem.print(&head_buf, "ref: {s}\n", .{branch_path}) catch return error.InvalidRef;
-            try repo.write("HEAD", head_line);
-            try headLog(repo, previous_oid, oid, message);
-            return;
-        }
+    if (local_branch_oid != null) {
+        var head_buf: [4104]u8 = undefined;
+        const head_line = std.mem.print(&head_buf, "ref: {s}\n", .{branch_path}) catch return error.InvalidRef;
+        try repo.write("HEAD", head_line);
+        try headLog(repo, previous_oid, oid, message);
+        return;
     }
     var head_buf: [41]u8 = undefined;
     try repo.write("HEAD", try std.mem.print(&head_buf, "{s}\n", .{objects.formatOid(oid)}));
@@ -645,7 +648,7 @@ test "branch delete/rename, tag create/delete, and mergeFastForward compile and 
     try renameBranch(repo, null, "trunk");
     const head_after = try repo.head();
     defer if (head_after) |h| allocator.free(h);
-    try std.testing.expectEqualStrings("refs/heads/trunk", head_after.?);
+    try std.testing.expectEqualStrings("refs/heads/trunk", head_after orelse return error.TestUnexpectedResult);
     try renameBranch(repo, "trunk", "main");
 
     // Lightweight and annotated tags.

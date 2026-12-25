@@ -54,6 +54,10 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("fatal: bogus count in GIT_CONFIG_COUNT\n", .{});
             std.process.exit(128);
         };
+        if (cnt > invocation.config_overrides.len) {
+            std.debug.print("fatal: too many config overrides\n", .{});
+            std.process.exit(128);
+        }
         var env_ovs: [32]cli.ConfigOverride = @splat(.{ .key = "", .value = "" });
         var env_count: usize = 0;
         var ci: usize = 0;

@@ -861,10 +861,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                     break;
                 }
             }
-            const head_matches_index = if (!has_unmerged and head_tree_oid != null)
-                (if (idx.root_tree_oid) |root_oid| std.mem.eql(u8, &root_oid, &head_tree_oid.?) else false)
-            else
-                false;
+            const head_matches_index = if (!has_unmerged) blk: {
+                const ht = head_tree_oid orelse break :blk false;
+                const root_oid = idx.root_tree_oid orelse break :blk false;
+                break :blk std.mem.eql(u8, &root_oid, &ht);
+            } else false;
 
             const wt_status = try allocator.alloc(u8, entries.len);
             defer allocator.free(wt_status);
@@ -1392,12 +1393,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
             };
             const pathspecs = try diff.Pathspecs.parseWithLiteral(pathspec_args, invocation.literal_pathspecs);
             diff.runShow(repo, rev_arg, &pathspecs, opts, output) catch |err| {
-                if ((err == error.FileNotFound or err == error.UnknownObject) and rev_arg != null) {
-                    if (std.mem.findScalar(u8, rev_arg.?, ':')) |colon| {
-                        const rev_part = rev_arg.?[0..colon];
-                        const path_part = rev_arg.?[colon + 1 ..];
-                        std.debug.print("fatal: path '{s}' does not exist in '{s}'\n", .{ path_part, rev_part });
-                        return 128;
+                if (err == error.FileNotFound or err == error.UnknownObject) {
+                    if (rev_arg) |ra| {
+                        if (std.mem.findScalar(u8, ra, ':')) |colon| {
+                            const rev_part = ra[0..colon];
+                            const path_part = ra[colon + 1 ..];
+                            std.debug.print("fatal: path '{s}' does not exist in '{s}'\n", .{ path_part, rev_part });
+                            return 128;
+                        }
                     }
                 }
                 return err;
@@ -1840,7 +1843,7 @@ fn loadAllConfigEntries(
     repo.allocator.free(local_entries);
 
     for (invocation.config_overrides[0..invocation.config_override_count]) |ov| {
-        var norm_buf: [256]u8 = undefined;
+        var norm_buf: [cli.max_arg_bytes]u8 = undefined;
         const norm_key = normalizeConfigKey(&norm_buf, ov.key);
         const k_copy = try repo.allocator.dupe(u8, norm_key);
         errdefer repo.allocator.free(k_copy);
@@ -1977,7 +1980,7 @@ fn configCommand(repo: Repo, invocation: cli.Invocation, out: *std.Io.Writer) !u
             }
         }
         for (invocation.config_overrides[0..invocation.config_override_count]) |ov| {
-            var norm_buf: [256]u8 = undefined;
+            var norm_buf: [cli.max_arg_bytes]u8 = undefined;
             const norm_key = normalizeConfigKey(&norm_buf, ov.key);
             if (show_origin) {
                 try out.writeAll("command line:");
@@ -2838,7 +2841,10 @@ fn resolveIndexEntryOid(repo: Repo, stage_spec: []const u8) !?objects.Oid {
         want_stage = @intCast(rest[0] - '0');
         path = rest[2..];
     }
-    const idx = try worktree.indexBorrowed(repo);
+    const idx = worktree.indexBorrowed(repo) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
     defer idx.deinit(repo.allocator);
     for (idx.entries) |entry| {
         if (entry.stage == want_stage and std.mem.eql(u8, entry.path, path)) {
@@ -2990,7 +2996,7 @@ fn revParseCommand(repo: Repo, args: []const []const u8, output: *std.Io.Writer)
                 return 0;
             } else |_| {}
         }
-        return 0;
+        return error.UnknownRef;
     }
 
     if (args.len == 2 and (std.mem.eql(u8, args[0], "--short") or std.mem.startsWith(u8, args[0], "--short="))) {
@@ -3363,7 +3369,8 @@ fn hashSinglePath(repo: Repo, file_path: []const u8, write_object: bool, output:
             zero_reads = 0;
             filled += n;
         }
-        const oid = try repo.storeObject(.blob, data[0..filled]);
+        if (filled != data.len) return error.InputOutput;
+        const oid = try repo.storeObject(.blob, data);
         try output.print("{s}\n", .{objects.formatOid(oid)});
         return;
     }
@@ -3456,6 +3463,26 @@ fn unquoteCPath(quoted: []const u8, buf: *[4096]u8) ![]const u8 {
                 },
                 'r' => {
                     buf[out_len] = '\r';
+                    out_len += 1;
+                    i += 1;
+                },
+                'a' => {
+                    buf[out_len] = 0x07;
+                    out_len += 1;
+                    i += 1;
+                },
+                'b' => {
+                    buf[out_len] = 0x08;
+                    out_len += 1;
+                    i += 1;
+                },
+                'f' => {
+                    buf[out_len] = 0x0c;
+                    out_len += 1;
+                    i += 1;
+                },
+                'v' => {
+                    buf[out_len] = 0x0b;
                     out_len += 1;
                     i += 1;
                 },
@@ -3596,7 +3623,7 @@ fn applySingleRefUpdate(
             if (!Repo.validRef(next_ref) or next_ref.len > target_buf.len) return error.InvalidRef;
             @memcpy(target_buf[0..next_ref.len], next_ref);
             target_len = next_ref.len;
-        }
+        } else return error.InvalidRef;
     }
     const target_ref = target_buf[0..target_len];
 
@@ -3769,7 +3796,7 @@ fn updateRefCommand(repo: Repo, args: []const []const u8) !void {
                     if (!Repo.validRef(next_ref) or next_ref.len > target_buf.len) return error.InvalidRef;
                     @memcpy(target_buf[0..next_ref.len], next_ref);
                     target_len = next_ref.len;
-                }
+                } else return error.InvalidRef;
             }
             const target_ref = target_buf[0..target_len];
 
@@ -4301,9 +4328,11 @@ fn diffCommand(repo: Repo, invocation: cli.Invocation, output: *std.Io.Writer) !
     };
     const pathspecs = try diff.Pathspecs.parseWithLiteral(pathspec_args, invocation.literal_pathspecs);
     const has_diff = diff.runDiff(repo, rev_arg, &pathspecs, opts, output) catch |err| {
-        if (err == error.UnknownRef and rev_arg != null) {
-            std.debug.print("fatal: ambiguous argument '{s}': unknown revision or path not in the working tree.\n", .{rev_arg.?});
-            return 128;
+        if (err == error.UnknownRef) {
+            if (rev_arg) |ra| {
+                std.debug.print("fatal: ambiguous argument '{s}': unknown revision or path not in the working tree.\n", .{ra});
+                return 128;
+            }
         }
         return err;
     };
@@ -4338,12 +4367,20 @@ fn checkIgnoreCommand(repo: Repo, invocation: cli.Invocation, output: *std.Io.Wr
         if (trimmed.len == 0) continue;
         count += 1;
         if (count > worktree.max_entries) return error.TooManyFiles;
-        const is_dir = trimmed[trimmed.len - 1] == '/';
+        var is_dir = trimmed[trimmed.len - 1] == '/';
         var normalized = std.mem.trimEnd(u8, trimmed, "/");
         while (std.mem.startsWith(u8, normalized, "./")) {
             normalized = normalized[2..];
         }
         if (normalized.len == 0) continue;
+        if (!is_dir and worktree.validPath(normalized)) {
+            if (worktree.parent(repo, normalized, false)) |p| {
+                defer p.dir.close(repo.io);
+                if (p.dir.statFile(repo.io, p.name, .{ .follow_symlinks = false })) |st| {
+                    is_dir = st.kind == .directory;
+                } else |_| {}
+            } else |_| {}
+        }
         if (try isIgnoredWithAncestors(&matcher, normalized, is_dir)) {
             matched_any = true;
             if (!quiet) {
@@ -4730,10 +4767,16 @@ fn revListNotRemotes(repo: Repo, rev_spec: []const u8, output: *std.Io.Writer) !
     // Seed excluded tips from refs/remotes/*
     for (all_refs) |ref| {
         if (!std.mem.startsWith(u8, ref.name, "refs/remotes/")) continue;
-        const remote_commit = graph.peel(repo, ref.oid) catch continue;
+        const remote_commit = graph.peel(repo, ref.oid) catch |err| switch (err) {
+            error.NotCommit, error.UnknownObject, error.InvalidTag => continue,
+            else => return err,
+        };
         if (oid_to_idx.contains(remote_commit)) continue;
         if (nodes.items.len >= graph.max_commits) return error.TooManyCommits;
-        graph.loadCommitHeader(repo, remote_commit, &header) catch continue;
+        graph.loadCommitHeader(repo, remote_commit, &header) catch |err| switch (err) {
+            error.NotCommit, error.UnknownObject => continue,
+            else => return err,
+        };
         const new_idx = std.math.cast(u32, nodes.items.len) orelse return error.TooManyCommits;
         const p_start = edges.items.len;
         try edges.appendSlice(repo.allocator, header.parents[0..header.parent_count]);
@@ -5139,18 +5182,20 @@ fn lsRemoteCommand(repo: Repo, invocation: cli.Invocation, output: *std.Io.Write
     if (pos.items.len == 0) return error.InvalidArguments;
     const patterns: []const []const u8 = if (pos.items.len > 1) pos.items[1..] else &.{};
     const target = pos.items[0];
-    const resolved_url: ?[]u8 = if (std.mem.startsWith(u8, target, "http://") or std.mem.startsWith(u8, target, "https://"))
-        try rewriteUrlInsteadOf(repo.allocator, invocation, target)
-    else blk: {
+    const resolved_url: ?[]u8 = blk: {
         const cfg = repo.read("config") catch |err| switch (err) {
-            error.FileNotFound => break :blk null,
+            error.FileNotFound => null,
             else => return err,
         };
-        defer repo.allocator.free(cfg);
-        const section = try repo.allocator.print("remote \"{s}\"", .{target});
-        defer repo.allocator.free(section);
-        const raw_url = config_file.value(cfg, section, "url") orelse break :blk null;
-        break :blk try rewriteUrlInsteadOf(repo.allocator, invocation, raw_url);
+        defer if (cfg) |c| repo.allocator.free(c);
+        if (cfg) |c| {
+            const section = try repo.allocator.print("remote \"{s}\"", .{target});
+            defer repo.allocator.free(section);
+            if (config_file.value(c, section, "url")) |raw_url| {
+                break :blk try rewriteUrlInsteadOf(repo.allocator, invocation, raw_url);
+            }
+        }
+        break :blk try rewriteUrlInsteadOf(repo.allocator, invocation, target);
     };
     defer if (resolved_url) |u| repo.allocator.free(u);
     try transport.lsRemoteWithSymref(repo, resolved_url orelse target, heads_only, tags_only, show_symref, patterns, output);
@@ -5183,20 +5228,26 @@ fn pushCommand(repo: Repo, invocation: cli.Invocation) !void {
     var rewritten_url: ?[]u8 = null;
     defer if (rewritten_url) |u| repo.allocator.free(u);
     if (remote_arg) |arg| {
-        if (std.mem.startsWith(u8, arg, "http://") or std.mem.startsWith(u8, arg, "https://")) {
-            rewritten_url = try rewriteUrlInsteadOf(repo.allocator, invocation, arg);
-        } else {
-            const cfg = repo.read("config") catch |err| switch (err) {
-                error.FileNotFound => null,
-                else => return err,
-            };
-            defer if (cfg) |c| repo.allocator.free(c);
-            if (cfg) |c| {
-                const section = try repo.allocator.print("remote \"{s}\"", .{arg});
-                defer repo.allocator.free(section);
-                if (config_file.value(c, section, "pushurl") orelse config_file.value(c, section, "url")) |raw_url| {
-                    rewritten_url = try rewriteUrlInsteadOf(repo.allocator, invocation, raw_url);
-                }
+        const cfg = repo.read("config") catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        defer if (cfg) |c| repo.allocator.free(c);
+        var found_remote = false;
+        if (cfg) |c| {
+            const section = try repo.allocator.print("remote \"{s}\"", .{arg});
+            defer repo.allocator.free(section);
+            if (config_file.value(c, section, "pushurl") orelse config_file.value(c, section, "url")) |raw_url| {
+                rewritten_url = try rewriteUrlInsteadOf(repo.allocator, invocation, raw_url);
+                found_remote = true;
+            }
+        }
+        if (!found_remote) {
+            const candidate = try rewriteUrlInsteadOf(repo.allocator, invocation, arg);
+            if (std.mem.startsWith(u8, candidate, "http://") or std.mem.startsWith(u8, candidate, "https://")) {
+                rewritten_url = candidate;
+            } else {
+                repo.allocator.free(candidate);
             }
         }
     } else {

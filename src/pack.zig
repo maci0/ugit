@@ -952,11 +952,16 @@ pub const Cache = struct {
     pub fn verifyAll(self: *Cache, allocator: std.mem.Allocator, io: std.Io, common: std.Io.Dir) !void {
         try self.ensureLoaded(allocator, io, common);
         for (self.entries.items) |*entry| {
+            var idx_pack_checksum: objects.Oid = undefined;
             if (entry.indexSlice()) |index| {
                 try verifyIndexChecksum(index);
+                if (index.len < 40) return error.TruncatedIndex;
+                idx_pack_checksum = index[index.len - 40 ..][0..20].*;
             } else {
                 const idx_file = entry.idx_file orelse return error.InvalidIndex;
                 try verifyIndexFileChecksum(io, idx_file, entry.idx_len);
+                if (entry.idx_len < 40) return error.TruncatedIndex;
+                if (try idx_file.readPositionalAll(io, &idx_pack_checksum, entry.idx_len - 40) != 20) return error.TruncatedIndex;
             }
             try self.ensurePackOpen(io, entry);
             const file = entry.file orelse return error.InvalidPack;
@@ -982,6 +987,7 @@ pub const Cache = struct {
             };
             const actual = sha.finalResult();
             if (!std.mem.eql(u8, &actual, &expected)) return error.InvalidPackChecksum;
+            if (!std.mem.eql(u8, &idx_pack_checksum, &expected)) return error.InvalidPackChecksum;
         }
     }
 

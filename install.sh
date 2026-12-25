@@ -46,8 +46,12 @@ ARCHIVE="ugit-${TAG}-${TARGET}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
 
 TMP_DIR="$(mktemp -d)"
+TMP_BIN=""
 cleanup() {
     rm -rf "$TMP_DIR"
+    if [ -n "${TMP_BIN:-}" ]; then
+        rm -f "$TMP_BIN"
+    fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -72,6 +76,7 @@ TMP_BIN="${INSTALL_DIR}/.ugit.tmp.$$"
 cp "${TMP_DIR}/bin/ugit" "$TMP_BIN"
 chmod 0755 "$TMP_BIN"
 mv -f "$TMP_BIN" "${INSTALL_DIR}/ugit"
+TMP_BIN=""
 
 echo "Installed to ${INSTALL_DIR}/ugit"
 "${INSTALL_DIR}/ugit" --version

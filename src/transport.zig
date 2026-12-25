@@ -109,16 +109,23 @@ fn requestWithContentType(
                     if (location.len > url_buf.len) return error.UnsupportedTransport;
                     @memcpy(url_buf[0..location.len], location);
                     current_url = url_buf[0..location.len];
-                } else if (std.mem.startsWith(u8, location, "/")) {
+                } else if (std.mem.startsWith(u8, location, "/") and !std.mem.startsWith(u8, location, "//")) {
                     const host = switch (uri.host orelse return error.UnsupportedTransport) {
                         .raw => |h| h,
                         .percent_encoded => |h| h,
                     };
+                    const is_ipv6 = std.mem.findScalar(u8, host, ':') != null;
                     var next_buf: [4096]u8 = undefined;
                     const next_url = if (uri.port) |p|
-                        std.mem.print(&next_buf, "{s}://{s}:{d}{s}", .{ uri.scheme, host, p, location }) catch return error.UnsupportedTransport
+                        (if (is_ipv6)
+                            std.mem.print(&next_buf, "{s}://[{s}]:{d}{s}", .{ uri.scheme, host, p, location })
+                        else
+                            std.mem.print(&next_buf, "{s}://{s}:{d}{s}", .{ uri.scheme, host, p, location })) catch return error.UnsupportedTransport
                     else
-                        std.mem.print(&next_buf, "{s}://{s}{s}", .{ uri.scheme, host, location }) catch return error.UnsupportedTransport;
+                        (if (is_ipv6)
+                            std.mem.print(&next_buf, "{s}://[{s}]{s}", .{ uri.scheme, host, location })
+                        else
+                            std.mem.print(&next_buf, "{s}://{s}{s}", .{ uri.scheme, host, location })) catch return error.UnsupportedTransport;
                     @memcpy(url_buf[0..next_url.len], next_url);
                     current_url = url_buf[0..next_url.len];
                 } else {
@@ -301,6 +308,8 @@ pub fn fetchWithOptions(repo: Repo, url: []const u8, remote: []const u8, opts: F
         }
     }
 
+    // Quarantined fetches (GIT_OBJECT_DIRECTORY set) download into the quarantine directory
+    // even under --dry-run so callers can inspect fetched commits before updating refs.
     const should_download = !opts.dry_run or repo.objects_dir != null;
     if (should_download) {
         var wanted: std.ArrayList(objects.Oid) = .empty;

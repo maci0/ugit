@@ -671,7 +671,7 @@ pub fn remove(repo: Repo, path: []const u8, force: bool) !void {
     var abs_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const maybe_abs = try resolveExistingDirPath(repo.io, path, &abs_buf);
     const norm_path = trimTrailingSlashes(path);
-    if ((maybe_abs != null and std.mem.eql(u8, maybe_abs.?, main_path)) or std.mem.eql(u8, norm_path, main_path)) {
+    if ((if (maybe_abs) |abs| std.mem.eql(u8, abs, main_path) else false) or std.mem.eql(u8, norm_path, main_path)) {
         return error.CannotRemoveMainWorktree;
     }
 

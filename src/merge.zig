@@ -417,8 +417,9 @@ fn mergeTrees(
                 if (pending_installs.items.len >= worktree.max_entries) return error.TooManyFiles;
                 const data = try loadBlob(repo, te.oid);
                 errdefer repo.allocator.free(data);
-                try pending_installs.append(repo.allocator, .{ .entry = te, .data = data });
+                try pending_installs.ensureUnusedCapacity(repo.allocator, 1);
                 try appendEntry(repo, &new_index, path, te.oid, te.mode, 0);
+                pending_installs.appendAssumeCapacity(.{ .entry = te, .data = data });
             } else {
                 if (pending_deletes.items.len >= worktree.max_entries) return error.TooManyFiles;
                 try pending_deletes.append(repo.allocator, path);
@@ -465,8 +466,9 @@ fn mergeTrees(
                             .oid = merged_oid,
                             .mode = merged_mode,
                         };
-                        try pending_installs.append(repo.allocator, .{ .entry = merged_entry, .data = merged.data });
+                        try pending_installs.ensureUnusedCapacity(repo.allocator, 1);
                         try appendEntry(repo, &new_index, path, merged_oid, merged_mode, 0);
+                        pending_installs.appendAssumeCapacity(.{ .entry = merged_entry, .data = merged.data });
                         continue;
                     }
 
@@ -478,10 +480,11 @@ fn mergeTrees(
                         .oid = oe.oid,
                         .mode = merged_mode,
                     };
-                    try pending_installs.append(repo.allocator, .{ .entry = work_entry, .data = merged.data });
+                    try pending_installs.ensureUnusedCapacity(repo.allocator, 1);
                     if (b) |be| try appendEntry(repo, &new_index, path, be.oid, be.mode, 1);
                     try appendEntry(repo, &new_index, path, oe.oid, oe.mode, 2);
                     try appendEntry(repo, &new_index, path, te.oid, te.mode, 3);
+                    pending_installs.appendAssumeCapacity(.{ .entry = work_entry, .data = merged.data });
                     continue;
                 }
 
@@ -497,9 +500,10 @@ fn mergeTrees(
                         .oid = oe.oid,
                         .mode = oe.mode,
                     };
-                    try pending_installs.append(repo.allocator, .{ .entry = work_entry, .data = merged.data });
+                    try pending_installs.ensureUnusedCapacity(repo.allocator, 1);
                     try appendEntry(repo, &new_index, path, oe.oid, oe.mode, 2);
                     try appendEntry(repo, &new_index, path, te.oid, te.mode, 3);
+                    pending_installs.appendAssumeCapacity(.{ .entry = work_entry, .data = merged.data });
                     continue;
                 }
             }
@@ -521,8 +525,9 @@ fn mergeTrees(
             if (pending_installs.items.len >= worktree.max_entries) return error.TooManyFiles;
             const data = try loadBlob(repo, te.oid);
             errdefer repo.allocator.free(data);
-            try pending_installs.append(repo.allocator, .{ .entry = te, .data = data });
+            try pending_installs.ensureUnusedCapacity(repo.allocator, 1);
             try appendEntry(repo, &new_index, path, te.oid, te.mode, 3);
+            pending_installs.appendAssumeCapacity(.{ .entry = te, .data = data });
         }
     }
 
@@ -933,6 +938,7 @@ pub fn replayLinear(repo: Repo, onto_oid: objects.Oid) !MergeOutcome {
         defer repo.allocator.free(obj.data);
         if (obj.kind != .commit) return error.NotCommit;
         try graph.parseCommitHeader(obj.data, &header);
+        if (header.parent_count > 1) return error.UnsupportedMergeReplay;
         if (header.parent_count == 0) break;
         current = header.parents[0];
     } else {

@@ -223,11 +223,14 @@ pub fn openWithOptions(
             }
             cand_dir.close(io);
         }
-        if (found_dir != null and found_git != null) {
-            dir.close(io);
-            // misra-lint: allow use_after_close Assignment replaces the closed start dir with the discovered repo root.
-            dir = found_dir.?;
-            break :blk found_git.?;
+        if (found_dir) |d| {
+            if (found_git) |g| {
+                dir.close(io);
+                // misra-lint: allow use_after_close Assignment replaces the closed start dir with the discovered repo root.
+                dir = d;
+                break :blk g;
+            }
+            d.close(io);
         }
         return error.NotAGitRepository;
     };
@@ -954,6 +957,7 @@ pub fn storeObject(self: Repo, kind: objects.Kind, data: []const u8) !objects.Oi
 
 /// Stores `data` under pre-computed `oid` if not already present in loose or packed storage.
 pub fn storeObjectWithOid(self: Repo, kind: objects.Kind, data: []const u8, oid: objects.Oid) !void {
+    if (data.len > objects.max_object_bytes) return error.ObjectTooLarge;
     if (try self.hasObject(oid)) return;
     const hex = objects.formatOid(oid);
     var path_buffer: [64]u8 = undefined;
@@ -1085,7 +1089,7 @@ pub fn allOids(self: Repo) ![]objects.Oid {
 
 fn gitParent(self: Repo, path: []const u8) !struct { dir: std.Io.Dir, name: []const u8 } {
     const use_obj_dir = self.objects_dir != null and std.mem.startsWith(u8, path, "objects/");
-    const base_dir = if (use_obj_dir) self.objects_dir.? else self.metadataDir(path);
+    const base_dir = if (use_obj_dir) (self.objects_dir orelse self.metadataDir(path)) else self.metadataDir(path);
     const rel_path = if (use_obj_dir) path["objects/".len..] else path;
     var dir = try base_dir.openDir(self.io, ".", .{});
     errdefer dir.close(self.io);

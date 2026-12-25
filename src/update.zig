@@ -6,7 +6,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-pub const current_version = "0.6.1";
+pub const current_version = "0.6.2";
 const default_repo = "maci0/ugit";
 const release_api_url = "https://api.github.com/repos/" ++ default_repo ++ "/releases/latest";
 
@@ -164,6 +164,9 @@ pub fn trustedGithubUrl(url: []const u8) bool {
     const host = if (colon_at) |c| blk: {
         const port = authority[c + 1 ..];
         if (port.len == 0 or port.len > 5) return false;
+        for (port) |ch| {
+            if (!std.ascii.isDigit(ch)) return false;
+        }
         const port_num = std.fmt.parseInt(u16, port, 10) catch return false;
         if (port_num == 0) return false;
         break :blk authority[0..c];
@@ -424,7 +427,8 @@ fn fetchGithubBytes(
 
 fn writeTempBinary(io: std.Io, dir: std.Io.Dir, tmp_name: []const u8, new_binary: []const u8) !void {
     const perms: std.Io.File.Permissions = @fromBackingInt(@intCast(@as(std.posix.mode_t, 0o755)));
-    const file = try dir.createFile(io, tmp_name, .{ .truncate = true, .permissions = perms });
+    const file = try dir.createFile(io, tmp_name, .{ .exclusive = true, .permissions = perms });
+    errdefer dir.deleteFile(io, tmp_name) catch |err| std.log.err("remove update temp: {s}", .{@errorName(err)});
     defer file.close(io);
     var wbuf: [16384]u8 = undefined;
     var writer = file.writer(io, &wbuf);
@@ -442,12 +446,13 @@ fn atomicReplaceExecutable(io: std.Io, exe_path: []const u8, new_binary: []const
     var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
     defer dir.close(io);
 
+    const pid: usize = if (builtin.os.tag == .linux) (std.math.cast(usize, std.os.linux.getpid()) orelse 0) else 0;
     var tmp_buf: [256]u8 = undefined;
-    const tmp_name = std.mem.print(&tmp_buf, ".{s}.ugit-update.tmp", .{base_name}) catch return error.NameTooLong;
+    const tmp_name = std.mem.print(&tmp_buf, ".{s}.ugit-update-{d}.tmp", .{ base_name, pid }) catch return error.NameTooLong;
 
+    try writeTempBinary(io, dir, tmp_name, new_binary);
     var renamed = false;
     defer if (!renamed) dir.deleteFile(io, tmp_name) catch |err| std.log.err("remove update temp: {s}", .{@errorName(err)});
-    try writeTempBinary(io, dir, tmp_name, new_binary);
     try std.Io.Dir.rename(dir, tmp_name, dir, base_name, io);
     renamed = true;
 }
@@ -527,7 +532,11 @@ pub fn run(
 
     var exe_buf: [4096]u8 = undefined;
     const exe_len = try std.Io.Dir.cwd().readLink(io, "/proc/self/exe", &exe_buf);
-    const exe_path = exe_buf[0..exe_len];
+    const raw_exe_path = exe_buf[0..exe_len];
+    const exe_path = if (std.mem.endsWith(u8, raw_exe_path, " (deleted)"))
+        raw_exe_path[0 .. raw_exe_path.len - " (deleted)".len]
+    else
+        raw_exe_path;
 
     try atomicReplaceExecutable(io, exe_path, new_bin);
     try output.print("Installed {s} to {s}\n", .{ release.tag, exe_path });
@@ -556,6 +565,8 @@ test "trustedGithubUrl accepts official GitHub hosts and rejects spoofed or non-
     try std.testing.expect(!trustedGithubUrl("https://evil.com#.github.com/x"));
     try std.testing.expect(!trustedGithubUrl("https://evil.com\\@github.com/x"));
     try std.testing.expect(!trustedGithubUrl("https://github.com:99999/maci0/ugit"));
+    try std.testing.expect(!trustedGithubUrl("https://github.com:+443/maci0/ugit"));
+    try std.testing.expect(!trustedGithubUrl("https://github.com:4_43/maci0/ugit"));
 }
 
 test "parseSha256Sidecar, verifySha256, and extractUgitFromTarGz round-trip in memory" {

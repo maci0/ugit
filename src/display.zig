@@ -876,22 +876,6 @@ fn logFast(
     return error.TooManyCommits;
 }
 
-fn matchesRefPrefix(name: []const u8, prefix: []const u8) bool {
-    if (prefix.len == 0) return true;
-    const trimmed = std.mem.trimEnd(u8, prefix, "/");
-    if (trimmed.len == 0) return true;
-    if (!std.mem.startsWith(u8, name, trimmed)) return false;
-    return name.len == trimmed.len or name[trimmed.len] == '/';
-}
-
-fn matchesAnyPrefix(name: []const u8, prefixes: []const []const u8) bool {
-    if (prefixes.len == 0) return true;
-    for (prefixes) |prefix| {
-        if (matchesRefPrefix(name, prefix)) return true;
-    }
-    return false;
-}
-
 fn shortRefName(name: []const u8) []const u8 {
     if (std.mem.startsWith(u8, name, "refs/heads/")) return name["refs/heads/".len..];
     if (std.mem.startsWith(u8, name, "refs/remotes/")) return name["refs/remotes/".len..];
@@ -956,7 +940,7 @@ fn resolveBranchPush(
     }
     const push_default = config.value(cfg, "push", "default") orelse "simple";
     if ((std.mem.eql(u8, push_default, "upstream") or std.mem.eql(u8, push_default, "tracking")) and
-        upstream.remote_name != null and std.mem.eql(u8, upstream.remote_name.?, push_remote))
+        (if (upstream.remote_name) |rn| std.mem.eql(u8, rn, push_remote) else false))
     {
         return .{ .remote_name = push_remote, .full_ref = upstream.full_ref };
     }
@@ -1164,7 +1148,7 @@ pub fn tags(repo: Repo, args: []const []const u8, out: *std.Io.Writer) !void {
         }
     }
 
-    const is_moonraker_tag_mode = (format_spec != null and std.mem.eql(u8, format_spec.?, ref_format)) or
+    const is_moonraker_tag_mode = (if (format_spec) |fs| std.mem.eql(u8, fs, ref_format) else false) or
         contains != null or merged != null or sort_mode == .creatordate_desc;
 
     if (!is_moonraker_tag_mode) {

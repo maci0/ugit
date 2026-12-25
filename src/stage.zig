@@ -96,6 +96,9 @@ pub fn writeTree(repo: Repo) !objects.Oid {
     }
 
     ensureSorted(idx.entries);
+    for (idx.entries) |entry| {
+        if (entry.stage != 0) return error.UnmergedEntries;
+    }
     if (worktree.hasPathCollision(idx.entries)) return error.InvalidIndex;
 
     var frames: [max_tree_depth]TreeFrame = undefined;
@@ -868,6 +871,21 @@ pub fn commit(repo: Repo, opts: CommitOptions) !objects.Oid {
     } else if (head_oid) |oid| {
         parents[0] = oid;
         parent_count = 1;
+        const merge_head_bytes: ?[]u8 = repo.git.readFileAlloc(repo.io, "MERGE_HEAD", repo.allocator, .limited(4096)) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        defer if (merge_head_bytes) |mh| repo.allocator.free(mh);
+        if (merge_head_bytes) |mh| {
+            var mh_lines = std.mem.splitScalar(u8, mh, '\n');
+            while (mh_lines.next()) |raw_line| {
+                const line = std.mem.trim(u8, raw_line, " \t\r");
+                if (line.len == 0) continue;
+                if (parent_count >= graph.max_parents) return error.TooManyParents;
+                parents[parent_count] = try objects.parseOid(line);
+                parent_count += 1;
+            }
+        }
     }
 
     const config_bytes = repo.read("config") catch |err| switch (err) {
@@ -905,11 +923,22 @@ pub fn commit(repo: Repo, opts: CommitOptions) !objects.Oid {
     const oid_line = try std.mem.print(&oid_buf, "{s}\n", .{objects.formatOid(commit_oid)});
     try repo.write(head_ref orelse "HEAD", oid_line);
 
+    if (!opts.amend and parent_count > 1) {
+        for ([_][]const u8{ "MERGE_HEAD", "MERGE_MSG", "MERGE_MODE" }) |state_file| {
+            repo.git.deleteFile(repo.io, state_file) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            };
+        }
+    }
+
     const prev_oid: objects.Oid = head_oid orelse @splat(0);
     const log_prefix: []const u8 = if (opts.amend)
         "commit (amend): "
     else if (head_oid == null)
         "commit (initial): "
+    else if (parent_count > 1)
+        "commit (merge): "
     else
         "commit: ";
     try appendHeadLog(repo, prev_oid, commit_oid, user_name, user_email, timestamp, log_prefix, firstLine(trimmed_msg));
@@ -974,13 +1003,17 @@ pub fn restore(repo: Repo, staged: bool, paths: []const []const u8) !void {
     const idx = try worktree.indexWithMeta(repo);
     defer worktree.free(repo, idx.entries);
 
+    var matched_any = false;
     for (idx.entries) |entry| {
         if (!matchesAnyNormalized(entry.path, paths)) continue;
+        if (entry.stage != 0) return error.UnmergedEntries;
+        matched_any = true;
         const obj = try repo.object(entry.oid);
         defer repo.allocator.free(obj.data);
         if (obj.kind != .blob) return error.InvalidTree;
         try worktree.install(repo, entry, obj.data);
     }
+    if (!matched_any) return error.FileNotFound;
 }
 
 const TestRepo = struct {

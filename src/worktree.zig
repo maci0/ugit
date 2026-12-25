@@ -1506,6 +1506,10 @@ pub const DirCache = struct {
         self.path_len = 0;
     }
 
+    pub fn clear(self: *DirCache) void {
+        self.deinit();
+    }
+
     /// Resolves parent directory for `path` without following symlinks.
     /// Returned `dir` handle is borrowed from `self` until the next `resolveParent` or `deinit`.
     pub fn resolveParent(self: *DirCache, path: []const u8) !Parent {
