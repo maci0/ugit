@@ -123,12 +123,27 @@ conversion, and arbitrary revision expressions are not implemented. Existing
 repositories must use the target configuration; this is not a general
 replacement for Git.
 
+Shallow repositories made by Git work: the commits in `.git/shallow` count as
+having no parents, the commit-graph is not used, and `fetch` keeps the depth.
+`clone` and `fetch` have no `--depth`, so ugit does not create or deepen one.
+
+Sparse checkouts made by `git sparse-checkout` are kept: excluded files stay in
+the index with the skip-worktree flag, are not reported as deleted, and are not
+written by `checkout`, `reset`, `merge`, `pull`, or `stash pop`. An excluded file
+that exists anyway is treated like any other. Skip-worktree and assume-unchanged
+flags set by hand survive index writes.
+
 Network object IDs, packet lengths, inflated sizes, pack/index checksums, tree
 paths, delta offsets and reference paths are validated. Index/ref replacement
 uses exclusive lock files, file synchronization and rename. Worktree files are
 replaced through checked parent handles, and `reset` holds `index.lock` while
 it changes the working tree. An I/O failure can leave a partially changed
 working tree and returns an error; there is no whole-tree rollback journal.
+
+`merge` and `cherry-pick` fail before the first change when the index differs
+from `HEAD` or when a file they would write has local changes. The index records
+file times only for content that ugit wrote or checked, so an edited file stays
+modified after `restore --staged`, `reset -- <paths>`, and `read-tree`.
 
 `clean` preserves ignored files and nested repositories. Source files are
 checked before applying a tree. `.git`, traversal, duplicate tree entries and
