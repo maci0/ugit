@@ -614,35 +614,39 @@ pub fn refs(self: Repo) ![]Ref {
     return self.refsWithPrefix("");
 }
 
-/// Lists refs whose full name starts with `prefix` (or all refs when `prefix` is empty).
-/// Caller releases the result with freeRefs.
-pub fn refsWithPrefix(self: Repo, prefix: []const u8) ![]Ref {
+fn refLess(_: void, a: Repo.Ref, b: Repo.Ref) bool {
+    return std.mem.order(u8, a.name, b.name) == .lt;
+}
+
+fn freeRefSlice(allocator: std.mem.Allocator, items: []const Repo.Ref) void {
+    for (items) |ref| allocator.free(ref.name);
+}
+
+fn refsWithPrefixSlow(self: Repo, prefix: []const u8, packed_data: []const u8) ![]Ref {
     var list: std.ArrayList(Ref) = .empty;
     errdefer {
-        for (list.items) |ref| self.allocator.free(ref.name);
+        freeRefSlice(self.allocator, list.items);
         list.deinit(self.allocator);
     }
     var by_name: std.StringHashMapUnmanaged(usize) = .empty;
     defer by_name.deinit(self.allocator);
-    if (try self.packs.packedRefs(self.allocator, self.io, self.common)) |data| {
-        var lines = std.mem.splitScalar(u8, data, '\n');
-        while (lines.next()) |line| {
-            if (line.len == 0 or line[0] == '#' or line[0] == '^') continue;
-            if (line.len < 42 or line[40] != ' ') return error.InvalidRef;
-            const ref_name = line[41..];
-            if (prefix.len > 0 and !std.mem.startsWith(u8, ref_name, prefix)) continue;
-            if (!validPath(ref_name)) return error.InvalidRef;
-            const oid = try objects.parseOid(line[0..40]);
-            if (by_name.get(ref_name)) |idx| {
-                list.items[idx].oid = oid;
-            } else {
-                if (list.items.len >= max_refs) return error.TooManyRefs;
-                try list.ensureUnusedCapacity(self.allocator, 1);
-                try by_name.ensureUnusedCapacity(self.allocator, 1);
-                const name = try self.allocator.dupe(u8, ref_name);
-                list.appendAssumeCapacity(.{ .name = name, .oid = oid });
-                by_name.putAssumeCapacity(name, list.items.len - 1);
-            }
+    var lines = std.mem.splitScalar(u8, packed_data, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0 or line[0] == '#' or line[0] == '^') continue;
+        if (line.len < 42 or line[40] != ' ') return error.InvalidRef;
+        const ref_name = line[41..];
+        if (prefix.len > 0 and !std.mem.startsWith(u8, ref_name, prefix)) continue;
+        if (!validPath(ref_name)) return error.InvalidRef;
+        const oid = try objects.parseOid(line[0..40]);
+        if (by_name.get(ref_name)) |idx| {
+            list.items[idx].oid = oid;
+        } else {
+            if (list.items.len >= max_refs) return error.TooManyRefs;
+            try list.ensureUnusedCapacity(self.allocator, 1);
+            try by_name.ensureUnusedCapacity(self.allocator, 1);
+            const name = try self.allocator.dupe(u8, ref_name);
+            list.appendAssumeCapacity(.{ .name = name, .oid = oid });
+            by_name.putAssumeCapacity(name, list.items.len - 1);
         }
     }
     const walk_sub = if (std.mem.startsWith(u8, prefix, "refs/tags/"))
@@ -681,6 +685,115 @@ pub fn refsWithPrefix(self: Repo, prefix: []const u8) ![]Ref {
             by_name.putAssumeCapacity(owned, list.items.len - 1);
         }
     }
+    return list.toOwnedSlice(self.allocator);
+}
+
+/// Lists refs whose full name starts with `prefix` (or all refs when `prefix` is empty).
+/// Caller releases the result with freeRefs.
+pub fn refsWithPrefix(self: Repo, prefix: []const u8) ![]Ref {
+    var loose: std.ArrayList(Ref) = .empty;
+    var loose_moved: usize = 0;
+    errdefer {
+        freeRefSlice(self.allocator, loose.items[loose_moved..]);
+        loose.deinit(self.allocator);
+    }
+
+    const walk_sub = if (std.mem.startsWith(u8, prefix, "refs/tags/"))
+        "refs/tags"
+    else if (std.mem.startsWith(u8, prefix, "refs/heads/"))
+        "refs/heads"
+    else
+        "refs";
+    if (self.common.openDir(self.io, walk_sub, .{ .iterate = true })) |refs_dir| {
+        defer refs_dir.close(self.io);
+        var walker = try refs_dir.walk(self.allocator);
+        defer finishWalk(&walker, self.io);
+        var visits: usize = 0;
+        var path_buf: [4096]u8 = undefined;
+        while (try walker.next(self.io)) |entry| {
+            visits += 1;
+            if (visits > max_refs) return error.TooManyRefs;
+            if (entry.kind != .file) continue;
+            const path = try std.mem.print(&path_buf, "{s}/{s}", .{ walk_sub, entry.path });
+            if (prefix.len > 0 and !std.mem.startsWith(u8, path, prefix)) continue;
+            const bytes = try self.read(path);
+            defer self.allocator.free(bytes);
+            if (std.mem.startsWith(u8, bytes, "ref: ")) continue;
+            const oid = try objects.parseOid(std.mem.trim(u8, bytes, "\r\n"));
+            if (loose.items.len >= max_refs) return error.TooManyRefs;
+            try loose.ensureUnusedCapacity(self.allocator, 1);
+            const owned = try self.allocator.dupe(u8, path);
+            loose.appendAssumeCapacity(.{ .name = owned, .oid = oid });
+        }
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+
+    if (loose.items.len > 1) {
+        std.mem.sort(Ref, loose.items, {}, refLess);
+    }
+
+    const packed_data = (try self.packs.packedRefs(self.allocator, self.io, self.common)) orelse {
+        return loose.toOwnedSlice(self.allocator);
+    };
+
+    const est_packed: usize = @min(max_refs, packed_data.len / 64 + 16);
+    var list = try std.ArrayList(Ref).initCapacity(self.allocator, @min(max_refs, loose.items.len + est_packed));
+    errdefer {
+        freeRefSlice(self.allocator, list.items);
+        list.deinit(self.allocator);
+    }
+
+    var lines = std.mem.splitScalar(u8, packed_data, '\n');
+    var prev_packed_name: ?[]const u8 = null;
+    var unsorted = false;
+    while (lines.next()) |line| {
+        if (line.len == 0 or line[0] == '#' or line[0] == '^') continue;
+        if (line.len < 42 or line[40] != ' ') return error.InvalidRef;
+        const ref_name = line[41..];
+        if (prev_packed_name) |prev| {
+            if (std.mem.order(u8, prev, ref_name) != .lt) {
+                unsorted = true;
+                break;
+            }
+        }
+        prev_packed_name = ref_name;
+        if (prefix.len > 0 and !std.mem.startsWith(u8, ref_name, prefix)) continue;
+        if (!validPath(ref_name)) return error.InvalidRef;
+        const oid = try objects.parseOid(line[0..40]);
+
+        while (loose_moved < loose.items.len and std.mem.order(u8, loose.items[loose_moved].name, ref_name) == .lt) {
+            if (list.items.len >= max_refs) return error.TooManyRefs;
+            try list.append(self.allocator, loose.items[loose_moved]);
+            loose_moved += 1;
+        }
+        if (loose_moved < loose.items.len and std.mem.eql(u8, loose.items[loose_moved].name, ref_name)) {
+            if (list.items.len >= max_refs) return error.TooManyRefs;
+            try list.append(self.allocator, loose.items[loose_moved]);
+            loose_moved += 1;
+            continue;
+        }
+        if (list.items.len >= max_refs) return error.TooManyRefs;
+        try list.ensureUnusedCapacity(self.allocator, 1);
+        const name = try self.allocator.dupe(u8, ref_name);
+        list.appendAssumeCapacity(.{ .name = name, .oid = oid });
+    }
+
+    if (unsorted) {
+        freeRefSlice(self.allocator, list.items);
+        list.deinit(self.allocator);
+        freeRefSlice(self.allocator, loose.items[loose_moved..]);
+        loose.deinit(self.allocator);
+        return self.refsWithPrefixSlow(prefix, packed_data);
+    }
+
+    while (loose_moved < loose.items.len) {
+        if (list.items.len >= max_refs) return error.TooManyRefs;
+        try list.append(self.allocator, loose.items[loose_moved]);
+        loose_moved += 1;
+    }
+    loose.deinit(self.allocator);
     return list.toOwnedSlice(self.allocator);
 }
 

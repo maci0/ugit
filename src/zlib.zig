@@ -42,8 +42,6 @@ const dist_extra = [30]u4{
     9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
 };
 
-const invalid_lut_entry: u16 = 0x1ff0;
-
 inline fn readIntFast(comptime T: type, bytes: *const [@sizeOf(T)]u8, comptime endian: std.builtin.Endian) T {
     const vec: @Vector(@sizeOf(T), u8) = bytes.*;
     const v: T = @bitCast(vec);
@@ -157,113 +155,136 @@ fn DirectTable(comptime table_bits: u4) type {
     };
 }
 
-/// Two-level Huffman lookup table: primary table of 2^primary_bits entries plus secondary overflow table.
-/// Entry encoding (u16):
-/// - Direct hit (bit 15 == 0): bits 0..3 = code_len (1..primary_bits, or 0 = invalid with sym=511), bits 4..12 = symbol.
-/// - Subtable pointer (bit 15 == 1): bits 0..3 = sub_bits (1..6), bits 4..14 = sub_offset in secondary.
-fn TwoLevelTable(comptime primary_bits: u4, comptime secondary_cap: usize) type {
+const entry_flag_literal: u32 = 0x8000_0000;
+const entry_flag_subtable: u32 = 0x4000_0000;
+const entry_flag_eob: u32 = 0x2000_0000;
+const entry_flag_invalid: u32 = 0x1000_0000;
+
+fn encodePredecodedEntry(comptime is_dist: bool, sym: usize, len: u4) u32 {
+    if (is_dist) {
+        if (sym >= 30) return entry_flag_invalid;
+        return (@as(u32, dist_base[sym]) << 8) | (@as(u32, dist_extra[sym]) << 4) | @as(u32, len);
+    }
+    if (sym < 256) {
+        const sym_u32 = std.math.cast(u32, sym) orelse return entry_flag_invalid;
+        return entry_flag_literal | (sym_u32 << 8) | @as(u32, len);
+    }
+    if (sym == 256) {
+        return entry_flag_eob | @as(u32, len);
+    }
+    if (sym <= 285) {
+        const idx = sym - 257;
+        return (@as(u32, len_base[idx]) << 8) | (@as(u32, len_extra[idx]) << 4) | @as(u32, len);
+    }
+    return entry_flag_invalid;
+}
+
+/// Direct pre-decoded u32 lookup table (for fixed Huffman tables).
+fn PredecodedDirectTable(comptime table_bits: u4, comptime is_dist: bool) type {
+    const table_size: usize = @as(usize, 1) << table_bits;
+    const table_mask: u64 = table_size - 1;
+
+    return struct {
+        const Self = @This();
+        lut: [table_size]u32,
+
+        inline fn peekPrimary(self: *const Self, bits: u64) u32 {
+            return self.lut[@as(usize, @truncate(bits & table_mask))];
+        }
+
+        inline fn resolveSubFast(self: *const Self, br: *BitReader, entry: u32) InflateError!u32 {
+            _ = self;
+            _ = br;
+            return entry;
+        }
+
+        inline fn decodeTail(self: *const Self, br: *BitReader) InflateError!u32 {
+            const entry = self.lut[@as(usize, @truncate(br.bits & table_mask))];
+            if ((entry & entry_flag_invalid) != 0) {
+                if (br.nbits == 0) return error.TruncatedInput;
+                return if (is_dist) error.InvalidDistance else error.InvalidSymbol;
+            }
+            const code_len: u6 = @truncate(entry & 0x0f);
+            if (code_len > br.nbits) return error.TruncatedInput;
+            br.bits >>= code_len;
+            br.nbits -= code_len;
+            return entry;
+        }
+    };
+}
+
+/// Two-level pre-decoded u32 Huffman lookup table.
+/// Entry encoding (u32):
+/// - Literal (bit 31): bits 0..3 = code_len, bits 8..15 = literal byte.
+/// - Subtable (bit 30): bits 0..3 = sub_bits, bits 8..18 = sub_offset in secondary.
+/// - EOB (bit 29): bits 0..3 = code_len.
+/// - Invalid (bit 28): invalid/empty entry.
+/// - Match length / distance (top 4 bits 0): bits 0..3 = code_len, bits 4..7 = extra_bits, bits 8..23 = base.
+fn TwoLevelTable(comptime primary_bits: u4, comptime secondary_cap: usize, comptime is_dist: bool) type {
     const primary_size: usize = @as(usize, 1) << primary_bits;
     const primary_mask: u64 = primary_size - 1;
 
     return struct {
         const Self = @This();
-        primary: [primary_size]u16,
-        secondary: [secondary_cap]u16,
+        primary: [primary_size]u32,
+        secondary: [secondary_cap]u32,
 
-        inline fn peekPrimary(self: *const Self, bits: u64) u16 {
+        inline fn peekPrimary(self: *const Self, bits: u64) u32 {
             return self.primary[@as(usize, @truncate(bits & primary_mask))];
         }
 
-        inline fn decode(self: *const Self, br: *BitReader) InflateError!u16 {
+        /// Resolves a subtable pointer entry (`entry & entry_flag_subtable != 0`). Caller guarantees `br.nbits >= 15`.
+        inline fn resolveSubFast(self: *const Self, br: *BitReader, entry: u32) InflateError!u32 {
+            br.bits >>= primary_bits;
+            br.nbits -= primary_bits;
+            const sub_bits: u6 = @truncate(entry & 0x0f);
+            const sub_off: usize = (entry >> 8) & 0x7ff;
+            const sub_mask: u64 = (@as(u64, 1) << sub_bits) - 1;
+            const sub_idx = sub_off + @as(usize, @truncate(br.bits & sub_mask));
+            if (sub_idx >= secondary_cap) return error.InvalidHuffmanTree;
+            return self.secondary[sub_idx];
+        }
+
+        inline fn decodeTail(self: *const Self, br: *BitReader) InflateError!u32 {
             const entry = self.primary[@as(usize, @truncate(br.bits & primary_mask))];
-            if ((entry & 0x8000) == 0) {
-                const code_len: u6 = @truncate(entry & 0x0f);
-                if (code_len == 0) {
+            if ((entry & entry_flag_subtable) == 0) {
+                if ((entry & entry_flag_invalid) != 0) {
                     if (br.nbits == 0) return error.TruncatedInput;
-                    return error.InvalidSymbol;
+                    return if (is_dist) error.InvalidDistance else error.InvalidSymbol;
                 }
+                const code_len: u6 = @truncate(entry & 0x0f);
                 if (code_len > br.nbits) return error.TruncatedInput;
                 br.bits >>= code_len;
                 br.nbits -= code_len;
-                return entry >> 4;
+                return entry;
             }
             if (br.nbits <= primary_bits) return error.TruncatedInput;
             br.bits >>= primary_bits;
             br.nbits -= primary_bits;
             const sub_bits: u6 = @truncate(entry & 0x0f);
-            const sub_off: usize = (entry >> 4) & 0x7ff;
+            const sub_off: usize = (entry >> 8) & 0x7ff;
             const sub_mask: u64 = (@as(u64, 1) << sub_bits) - 1;
             const sub_idx = sub_off + @as(usize, @truncate(br.bits & sub_mask));
             if (sub_idx >= secondary_cap) return error.InvalidHuffmanTree;
             const sub_entry = self.secondary[sub_idx];
-            const sub_len: u6 = @truncate(sub_entry & 0x0f);
-            if (sub_len == 0) {
+            if ((sub_entry & entry_flag_invalid) != 0) {
                 if (br.nbits == 0) return error.TruncatedInput;
-                return error.InvalidSymbol;
+                return if (is_dist) error.InvalidDistance else error.InvalidSymbol;
             }
+            const sub_len: u6 = @truncate(sub_entry & 0x0f);
             if (sub_len > br.nbits) return error.TruncatedInput;
             br.bits >>= sub_len;
             br.nbits -= sub_len;
-            return sub_entry >> 4;
-        }
-
-        /// Caller guarantees `br.nbits >= 15`.
-        inline fn decodeFast(self: *const Self, br: *BitReader) InflateError!u16 {
-            const entry = self.primary[@as(usize, @truncate(br.bits & primary_mask))];
-            if ((entry & 0x8000) == 0) {
-                const code_len: u6 = @truncate(entry & 0x0f);
-                if (code_len == 0) return error.InvalidSymbol;
-                br.bits >>= code_len;
-                br.nbits -= code_len;
-                return entry >> 4;
-            }
-            br.bits >>= primary_bits;
-            br.nbits -= primary_bits;
-            const sub_bits: u6 = @truncate(entry & 0x0f);
-            const sub_off: usize = (entry >> 4) & 0x7ff;
-            const sub_mask: u64 = (@as(u64, 1) << sub_bits) - 1;
-            const sub_idx = sub_off + @as(usize, @truncate(br.bits & sub_mask));
-            if (sub_idx >= secondary_cap) return error.InvalidHuffmanTree;
-            const sub_entry = self.secondary[sub_idx];
-            const sub_len: u6 = @truncate(sub_entry & 0x0f);
-            if (sub_len == 0) return error.InvalidSymbol;
-            br.bits >>= sub_len;
-            br.nbits -= sub_len;
-            return sub_entry >> 4;
-        }
-
-        /// Finishes decoding a non-literal or subtable primary entry (`entry >= 0x1000`).
-        /// Caller guarantees `br.nbits >= 15`.
-        inline fn decodeFastSlowEntry(self: *const Self, br: *BitReader, entry: u16) InflateError!u16 {
-            if ((entry & 0x8000) == 0) {
-                const code_len: u6 = @truncate(entry & 0x0f);
-                if (code_len == 0) return error.InvalidSymbol;
-                br.bits >>= code_len;
-                br.nbits -= code_len;
-                return entry >> 4;
-            }
-            br.bits >>= primary_bits;
-            br.nbits -= primary_bits;
-            const sub_bits: u6 = @truncate(entry & 0x0f);
-            const sub_off: usize = (entry >> 4) & 0x7ff;
-            const sub_mask: u64 = (@as(u64, 1) << sub_bits) - 1;
-            const sub_idx = sub_off + @as(usize, @truncate(br.bits & sub_mask));
-            if (sub_idx >= secondary_cap) return error.InvalidHuffmanTree;
-            const sub_entry = self.secondary[sub_idx];
-            const sub_len: u6 = @truncate(sub_entry & 0x0f);
-            if (sub_len == 0) return error.InvalidSymbol;
-            br.bits >>= sub_len;
-            br.nbits -= sub_len;
-            return sub_entry >> 4;
+            return sub_entry;
         }
     };
 }
 
 const PrecodeTable = DirectTable(7);
-const FixedLitTable = DirectTable(9);
-const FixedDstTable = DirectTable(5);
-const DynLitTable = TwoLevelTable(9, 512);
-const DynDstTable = TwoLevelTable(7, 640);
+const FixedLitTable = PredecodedDirectTable(9, false);
+const FixedDstTable = PredecodedDirectTable(5, true);
+const DynLitTable = TwoLevelTable(9, 512, false);
+const DynDstTable = TwoLevelTable(7, 640, true);
 
 fn buildDirectTable(
     comptime table_bits: u4,
@@ -314,10 +335,60 @@ fn buildDirectTable(
     }
 }
 
+fn buildPredecodedDirectTable(
+    comptime table_bits: u4,
+    comptime is_dist: bool,
+    out: *PredecodedDirectTable(table_bits, is_dist),
+    lengths: []const u4,
+) InflateError!void {
+    const table_size: usize = @as(usize, 1) << table_bits;
+
+    var bl_count: [max_code_bits + 1]u16 = @splat(0);
+    var max_len: usize = 0;
+    for (lengths) |len| {
+        if (len > table_bits) return error.InvalidHuffmanTree;
+        if (len > 0) {
+            bl_count[len] += 1;
+            if (len > max_len) max_len = len;
+        }
+    }
+    if (max_len == 0) return error.InvalidHuffmanTree;
+
+    var left: i32 = 1;
+    for (1..max_len + 1) |len| {
+        left <<= 1;
+        left -= @as(i32, bl_count[len]);
+        if (left < 0) return error.InvalidHuffmanTree;
+    }
+    if (left != 0) return error.InvalidHuffmanTree;
+
+    var next_code: [max_code_bits + 1]u16 = @splat(0);
+    var code: u16 = 0;
+    for (1..max_len + 1) |len| {
+        code = (code + bl_count[len - 1]) << 1;
+        next_code[len] = code;
+    }
+
+    for (lengths, 0..) |len, sym| {
+        if (len == 0) continue;
+        const c = next_code[len];
+        next_code[len] += 1;
+        const shift: u4 = @truncate(16 - @as(u5, len));
+        const rev: usize = @bitReverse(c) >> shift;
+        const step: usize = @as(usize, 1) << len;
+        const entry = encodePredecodedEntry(is_dist, sym, len);
+        var idx: usize = rev;
+        while (idx < table_size) : (idx += step) {
+            out.lut[idx] = entry;
+        }
+    }
+}
+
 fn buildTwoLevelTable(
     comptime primary_bits: u4,
     comptime secondary_cap: usize,
-    out: *TwoLevelTable(primary_bits, secondary_cap),
+    comptime is_dist: bool,
+    out: *TwoLevelTable(primary_bits, secondary_cap, is_dist),
     lengths: []const u4,
     allow_empty: bool,
     allow_single: bool,
@@ -336,7 +407,7 @@ fn buildTwoLevelTable(
     }
     if (max_len == 0) {
         if (allow_empty) {
-            out.primary = @splat(invalid_lut_entry);
+            out.primary = @splat(entry_flag_invalid);
             return;
         }
         return error.InvalidHuffmanTree;
@@ -352,7 +423,7 @@ fn buildTwoLevelTable(
         if (!(allow_single and max_len == 1 and bl_count[1] == 1)) {
             return error.InvalidHuffmanTree;
         }
-        out.primary = @splat(invalid_lut_entry);
+        out.primary = @splat(entry_flag_invalid);
     }
 
     var next_code: [max_code_bits + 1]u16 = @splat(0);
@@ -370,8 +441,7 @@ fn buildTwoLevelTable(
             const shift: u4 = @truncate(16 - @as(u5, len));
             const rev: usize = @bitReverse(c) >> shift;
             const step: usize = @as(usize, 1) << len;
-            const sym_u16 = std.math.cast(u16, sym) orelse return error.InvalidHuffmanTree;
-            const entry: u16 = (sym_u16 << 4) | @as(u16, len);
+            const entry = encodePredecodedEntry(is_dist, sym, len);
             var idx: usize = rev;
             while (idx < primary_size) : (idx += step) {
                 out.primary[idx] = entry;
@@ -391,8 +461,7 @@ fn buildTwoLevelTable(
         const rev: usize = @bitReverse(c) >> shift;
         if (len <= primary_bits) {
             const step: usize = @as(usize, 1) << len;
-            const sym_u16 = std.math.cast(u16, sym) orelse return error.InvalidHuffmanTree;
-            const entry: u16 = (sym_u16 << 4) | @as(u16, len);
+            const entry = encodePredecodedEntry(is_dist, sym, len);
             var idx: usize = rev;
             while (idx < primary_size) : (idx += step) {
                 out.primary[idx] = entry;
@@ -412,9 +481,9 @@ fn buildTwoLevelTable(
         if (sb == 0) continue;
         const sub_size: usize = @as(usize, 1) << sb;
         if (sub_size > secondary_cap - sub_used) return error.InvalidHuffmanTree;
-        const off_u16 = std.math.cast(u16, sub_used) orelse return error.InvalidHuffmanTree;
-        if (off_u16 > 0x7ff) return error.InvalidHuffmanTree;
-        out.primary[prefix] = 0x8000 | (off_u16 << 4) | @as(u16, sb);
+        const off_u32 = std.math.cast(u32, sub_used) orelse return error.InvalidHuffmanTree;
+        if (off_u32 > 0x7ff) return error.InvalidHuffmanTree;
+        out.primary[prefix] = entry_flag_subtable | (off_u32 << 8) | @as(u32, sb);
         sub_used += sub_size;
     }
 
@@ -428,13 +497,12 @@ fn buildTwoLevelTable(
         const prefix = rev & primary_mask;
         const prim = out.primary[prefix];
         const sb: u4 = @truncate(prim & 0x0f);
-        const sub_off: usize = (prim >> 4) & 0x7ff;
+        const sub_off: usize = (prim >> 8) & 0x7ff;
         const sub_size: usize = @as(usize, 1) << sb;
         const sub_len: u4 = len - primary_bits;
         const sub_rev: usize = rev >> primary_bits;
         const step: usize = @as(usize, 1) << sub_len;
-        const sym_u16 = std.math.cast(u16, sym) orelse return error.InvalidHuffmanTree;
-        const entry: u16 = (sym_u16 << 4) | @as(u16, sub_len);
+        const entry = encodePredecodedEntry(is_dist, sym, sub_len);
         var idx: usize = sub_rev;
         while (idx < sub_size) : (idx += step) {
             out.secondary[sub_off + idx] = entry;
@@ -450,7 +518,7 @@ const fixed_lit_table: FixedLitTable = blk: {
     for (256..280) |i| lengths[i] = 7;
     for (280..288) |i| lengths[i] = 8;
     var table: FixedLitTable = undefined;
-    buildDirectTable(9, &table, &lengths) catch @compileError("invalid fixed literal table");
+    buildPredecodedDirectTable(9, false, &table, &lengths) catch @compileError("invalid fixed literal table");
     break :blk table;
 };
 
@@ -458,7 +526,7 @@ const fixed_dst_table: FixedDstTable = blk: {
     @setEvalBranchQuota(4000);
     const lengths: [32]u4 = @splat(5);
     var table: FixedDstTable = undefined;
-    buildDirectTable(5, &table, &lengths) catch @compileError("invalid fixed distance table");
+    buildPredecodedDirectTable(5, true, &table, &lengths) catch @compileError("invalid fixed distance table");
     break :blk table;
 };
 
@@ -480,94 +548,106 @@ noinline fn decodeHuffmanBlock(
     // 64-bit refill guarantees >= 56 bits (enough for lit + extra_len + dist + extra_dist <= 48 bits)
     // and no match or 16-byte speculative copy can overrun output. Every continuing iteration
     // advances `pos` by >= 1, so `pos <= out_fast_end` strictly bounds the loop.
-    if (local_br.input.len >= 8 and output.len >= 258) {
+    if (local_br.input.len >= 8 and output.len >= 274) {
         const in_fast_end = local_br.input.len - 8;
-        const out_fast_end = output.len - 258;
+        const out_fast_end = output.len - 274;
         while (local_br.pos <= in_fast_end and pos <= out_fast_end) {
             if (local_br.nbits < 56) local_br.refillFast();
-            const entry = lit_table.peekPrimary(local_br.bits);
-            if (entry < 0x1000) {
+            var entry = lit_table.peekPrimary(local_br.bits);
+            if ((entry & entry_flag_literal) != 0) {
                 const code_len: u6 = @truncate(entry & 0x0f);
                 local_br.bits >>= code_len;
                 local_br.nbits -= code_len;
-                output[pos] = @truncate(entry >> 4);
+                output[pos] = @truncate(entry >> 8);
                 pos += 1;
 
                 const entry2 = lit_table.peekPrimary(local_br.bits);
-                if (entry2 < 0x1000) {
+                if ((entry2 & entry_flag_literal) != 0) {
                     const code_len2: u6 = @truncate(entry2 & 0x0f);
                     local_br.bits >>= code_len2;
                     local_br.nbits -= code_len2;
-                    output[pos] = @truncate(entry2 >> 4);
+                    output[pos] = @truncate(entry2 >> 8);
                     pos += 1;
 
                     const entry3 = lit_table.peekPrimary(local_br.bits);
-                    if (entry3 < 0x1000) {
+                    if ((entry3 & entry_flag_literal) != 0) {
                         const code_len3: u6 = @truncate(entry3 & 0x0f);
                         local_br.bits >>= code_len3;
                         local_br.nbits -= code_len3;
-                        output[pos] = @truncate(entry3 >> 4);
+                        output[pos] = @truncate(entry3 >> 8);
                         pos += 1;
 
                         const entry4 = lit_table.peekPrimary(local_br.bits);
-                        if (entry4 < 0x1000) {
+                        if ((entry4 & entry_flag_literal) != 0) {
                             const code_len4: u6 = @truncate(entry4 & 0x0f);
                             local_br.bits >>= code_len4;
                             local_br.nbits -= code_len4;
-                            output[pos] = @truncate(entry4 >> 4);
+                            output[pos] = @truncate(entry4 >> 8);
                             pos += 1;
                         }
                     }
                 }
                 continue;
             }
-            const sym = try lit_table.decodeFastSlowEntry(&local_br, entry);
-            if (sym < 256) {
-                output[pos] = @truncate(sym);
-                pos += 1;
-                continue;
+            if ((entry & entry_flag_subtable) != 0) {
+                entry = try lit_table.resolveSubFast(&local_br, entry);
+                if ((entry & entry_flag_literal) != 0) {
+                    const code_len: u6 = @truncate(entry & 0x0f);
+                    local_br.bits >>= code_len;
+                    local_br.nbits -= code_len;
+                    output[pos] = @truncate(entry >> 8);
+                    pos += 1;
+                    continue;
+                }
             }
-            if (sym == 256) {
+            if ((entry & entry_flag_eob) != 0) {
+                const code_len: u6 = @truncate(entry & 0x0f);
+                local_br.bits >>= code_len;
+                local_br.nbits -= code_len;
                 out_pos.* = pos;
                 return;
             }
-            if (sym > 285) return error.InvalidSymbol;
+            if ((entry & entry_flag_invalid) != 0) return error.InvalidSymbol;
 
-            const len_idx: usize = sym - 257;
-            const extra_len_bits: u6 = len_extra[len_idx];
+            const len_code_bits: u6 = @truncate(entry & 0x0f);
+            local_br.bits >>= len_code_bits;
+            local_br.nbits -= len_code_bits;
+            const extra_len_bits: u6 = @truncate((entry >> 4) & 0x0f);
             const extra_len_mask: u64 = (@as(u64, 1) << extra_len_bits) - 1;
             const extra_len: usize = @truncate(local_br.bits & extra_len_mask);
             local_br.bits >>= extra_len_bits;
             local_br.nbits -= extra_len_bits;
-            const length: usize = @as(usize, len_base[len_idx]) + extra_len;
+            const length: usize = @as(usize, (entry >> 8) & 0x1ff) + extra_len;
 
-            const dist_sym = try dst_table.decodeFast(&local_br);
-            if (dist_sym >= 30) return error.InvalidDistance;
-            const extra_dist_bits: u6 = dist_extra[dist_sym];
+            var d_entry = dst_table.peekPrimary(local_br.bits);
+            if ((d_entry & entry_flag_subtable) != 0) {
+                d_entry = try dst_table.resolveSubFast(&local_br, d_entry);
+            }
+            if ((d_entry & entry_flag_invalid) != 0) return error.InvalidDistance;
+            const dist_code_bits: u6 = @truncate(d_entry & 0x0f);
+            local_br.bits >>= dist_code_bits;
+            local_br.nbits -= dist_code_bits;
+            const extra_dist_bits: u6 = @truncate((d_entry >> 4) & 0x0f);
             const extra_dist_mask: u64 = (@as(u64, 1) << extra_dist_bits) - 1;
             const extra_dist: usize = @truncate(local_br.bits & extra_dist_mask);
             local_br.bits >>= extra_dist_bits;
             local_br.nbits -= extra_dist_bits;
-            const dist: usize = @as(usize, dist_base[dist_sym]) + extra_dist;
+            const dist: usize = @as(usize, (d_entry >> 8) & 0xffff) + extra_dist;
             if (dist > pos) return error.InvalidDistance;
 
-            if (dist >= length) {
-                if (length <= 16 and dist >= 16) {
-                    output[pos..][0..16].* = output[pos - dist ..][0..16].*;
-                } else if (length <= 8 and dist >= 8) {
-                    output[pos..][0..8].* = output[pos - dist ..][0..8].*;
-                } else {
-                    copyBytes(output[pos..][0..length], output[pos - dist ..][0..length]);
+            if (dist >= 16) {
+                var copied: usize = 0;
+                while (copied < length) : (copied += 16) {
+                    const v: @Vector(16, u8) = output[pos - dist + copied ..][0..16].*;
+                    output[pos + copied ..][0..16].* = v;
+                }
+            } else if (dist >= 8) {
+                var copied: usize = 0;
+                while (copied < length) : (copied += 8) {
+                    output[pos + copied ..][0..8].* = output[pos - dist + copied ..][0..8].*;
                 }
             } else if (dist == 1) {
                 @memset(output[pos..][0..length], output[pos - 1]);
-            } else if (dist >= 4) {
-                var copied: usize = 0;
-                while (copied < length) {
-                    const step_len = @min(dist, length - copied);
-                    copyBytes(output[pos + copied ..][0..step_len], output[pos + copied - dist ..][0..step_len]);
-                    copied += step_len;
-                }
             } else {
                 var i: usize = 0;
                 while (i < length) : (i += 1) {
@@ -582,20 +662,18 @@ noinline fn decodeHuffmanBlock(
     var tail_step: usize = 0;
     while (tail_step <= tail_max) : (tail_step += 1) {
         if (local_br.nbits < 15) local_br.refill();
-        const sym = try lit_table.decode(&local_br);
-        if (sym < 256) {
+        const entry = try lit_table.decodeTail(&local_br);
+        if ((entry & entry_flag_literal) != 0) {
             if (pos >= output.len) return error.OutputTooLarge;
-            output[pos] = @truncate(sym);
+            output[pos] = @truncate(entry >> 8);
             pos += 1;
             continue;
         }
-        if (sym == 256) {
+        if ((entry & entry_flag_eob) != 0) {
             out_pos.* = pos;
             return;
         }
-        if (sym > 285) return error.InvalidSymbol;
-        const len_idx: usize = sym - 257;
-        const extra_len_bits: u6 = len_extra[len_idx];
+        const extra_len_bits: u6 = @truncate((entry >> 4) & 0x0f);
         if (extra_len_bits > 0) {
             if (local_br.nbits < extra_len_bits) local_br.refill();
             if (extra_len_bits > local_br.nbits) return error.TruncatedInput;
@@ -604,19 +682,18 @@ noinline fn decodeHuffmanBlock(
         const extra_len: usize = @truncate(local_br.bits & extra_len_mask);
         local_br.bits >>= extra_len_bits;
         local_br.nbits -= extra_len_bits;
-        const length: usize = @as(usize, len_base[len_idx]) + extra_len;
+        const length: usize = @as(usize, (entry >> 8) & 0x1ff) + extra_len;
         if (length > output.len - pos) return error.OutputTooLarge;
 
         if (local_br.nbits < 28) local_br.refill();
-        const dist_sym = try dst_table.decode(&local_br);
-        if (dist_sym >= 30) return error.InvalidDistance;
-        const extra_dist_bits: u6 = dist_extra[dist_sym];
+        const d_entry = try dst_table.decodeTail(&local_br);
+        const extra_dist_bits: u6 = @truncate((d_entry >> 4) & 0x0f);
         if (extra_dist_bits > local_br.nbits) return error.TruncatedInput;
         const extra_dist_mask: u64 = (@as(u64, 1) << extra_dist_bits) - 1;
         const extra_dist: usize = @truncate(local_br.bits & extra_dist_mask);
         local_br.bits >>= extra_dist_bits;
         local_br.nbits -= extra_dist_bits;
-        const dist: usize = @as(usize, dist_base[dist_sym]) + extra_dist;
+        const dist: usize = @as(usize, (d_entry >> 8) & 0xffff) + extra_dist;
         if (dist > pos) return error.InvalidDistance;
 
         if (dist >= length) {
@@ -713,9 +790,9 @@ fn decodeDynamicBlock(br: *BitReader, output: []u8, out_pos: *usize) InflateErro
     if (code_lengths[256] == 0) return error.InvalidHuffmanTree;
 
     var lit_table: DynLitTable = undefined;
-    try buildTwoLevelTable(9, 512, &lit_table, code_lengths[0..hlit], false, true);
+    try buildTwoLevelTable(9, 512, false, &lit_table, code_lengths[0..hlit], false, true);
     var dst_table: DynDstTable = undefined;
-    try buildTwoLevelTable(7, 640, &dst_table, code_lengths[hlit .. hlit + hdist], true, true);
+    try buildTwoLevelTable(7, 640, true, &dst_table, code_lengths[hlit .. hlit + hdist], true, true);
     try decodeHuffmanBlock(DynLitTable, DynDstTable, br, &lit_table, &dst_table, output, out_pos);
 }
 

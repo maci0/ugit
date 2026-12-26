@@ -2687,9 +2687,18 @@ fn latestTaggedCommit(repo: Repo, out: *std.Io.Writer) !void {
 }
 
 fn sortRefsByName(refs: []Repo.Ref) void {
+    if (refs.len < 2) return;
+    var already_sorted = true;
+    for (0..refs.len - 1) |i| {
+        if (orderFast(refs[i].name, refs[i + 1].name) == .gt) {
+            already_sorted = false;
+            break;
+        }
+    }
+    if (already_sorted) return;
     std.mem.sort(Repo.Ref, refs, {}, struct {
         fn less(_: void, a: Repo.Ref, b: Repo.Ref) bool {
-            return std.mem.order(u8, a.name, b.name) == .lt;
+            return orderFast(a.name, b.name) == .lt;
         }
     }.less);
 }
@@ -3241,7 +3250,8 @@ fn tagCommand(repo: Repo, args: []const []const u8, output: *std.Io.Writer) !voi
         defer repo.freeRefs(refs);
         sortRefsByName(refs);
         for (refs) |ref| {
-            try output.print("{s}\n", .{ref.name[10..]});
+            try output.writeAll(ref.name[10..]);
+            try output.writeByte('\n');
         }
         return;
     }

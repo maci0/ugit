@@ -2,78 +2,94 @@
 const std = @import("std");
 const cli = @import("cli.zig");
 
-pub fn main(init: std.process.Init) !void {
-    const argv = try init.minimal.args.toSlice(init.arena.allocator());
-    const cli_args: []const []const u8 = if (argv.len > 1) argv[1..] else &.{};
-    var invocation = cli.parse(cli_args) catch |err| {
-        std.debug.print("ugit: {s}\n", .{@errorName(err)});
-        std.process.exit(128);
-    };
-    if (init.environ_map.get("GIT_DIR")) |gd| {
-        if (gd.len > 0) invocation.git_dir_env = gd;
-    }
-    if (init.environ_map.get("GIT_INDEX_FILE")) |idx| {
-        if (idx.len > 0) invocation.index_file_env = idx;
-    }
-    if (init.environ_map.get("GIT_OBJECT_DIRECTORY")) |od| {
-        if (od.len > 0) invocation.object_dir_env = od;
-    }
-    if (init.environ_map.get("GIT_ALTERNATE_OBJECT_DIRECTORIES")) |aod| {
-        if (aod.len > 0) invocation.alt_object_dirs_env = aod;
-    }
-    if (init.environ_map.get("GIT_CEILING_DIRECTORIES")) |cd| {
-        if (cd.len > 0) invocation.ceiling_dirs_env = cd;
-    }
-    if (init.environ_map.get("GIT_CONFIG_GLOBAL")) |cg| {
-        invocation.config_global_env = cg;
-    }
-    if (init.environ_map.get("GIT_CONFIG_SYSTEM")) |cs| {
-        invocation.config_system_env = cs;
-    }
-    if (init.environ_map.get("GIT_CONFIG_NOSYSTEM")) |ns| {
-        if (ns.len > 0 and !std.mem.eql(u8, ns, "0") and !std.ascii.eqlIgnoreCase(ns, "false")) {
-            invocation.config_nosystem_env = true;
+const max_stack_args: usize = 256;
+
+fn needsThreadedIo(cmd: cli.Command) bool {
+    return cmd == .status or
+        cmd == .ls_tree or
+        cmd == .fetch or
+        cmd == .pull or
+        cmd == .push or
+        cmd == .clone or
+        cmd == .ls_remote or
+        cmd == .update;
+}
+
+const EnvError = error{
+    BogusConfigCount,
+    TooManyConfigOverrides,
+};
+
+fn applyEnv(invocation: *cli.Invocation, environ: std.process.Environ) EnvError!void {
+    const view = environ.block.view();
+    var git_config_count_val: ?[]const u8 = null;
+    for (view.slice) |raw| {
+        const entry = std.mem.span(raw);
+        const eq = std.mem.findScalar(u8, entry, '=') orelse continue;
+        const key = entry[0..eq];
+        const val = entry[eq + 1 ..];
+        if (std.mem.eql(u8, key, "GIT_DIR")) {
+            if (val.len > 0) invocation.git_dir_env = val;
+        } else if (std.mem.eql(u8, key, "GIT_INDEX_FILE")) {
+            if (val.len > 0) invocation.index_file_env = val;
+        } else if (std.mem.eql(u8, key, "GIT_OBJECT_DIRECTORY")) {
+            if (val.len > 0) invocation.object_dir_env = val;
+        } else if (std.mem.eql(u8, key, "GIT_ALTERNATE_OBJECT_DIRECTORIES")) {
+            if (val.len > 0) invocation.alt_object_dirs_env = val;
+        } else if (std.mem.eql(u8, key, "GIT_CEILING_DIRECTORIES")) {
+            if (val.len > 0) invocation.ceiling_dirs_env = val;
+        } else if (std.mem.eql(u8, key, "GIT_CONFIG_GLOBAL")) {
+            invocation.config_global_env = val;
+        } else if (std.mem.eql(u8, key, "GIT_CONFIG_SYSTEM")) {
+            invocation.config_system_env = val;
+        } else if (std.mem.eql(u8, key, "GIT_CONFIG_NOSYSTEM")) {
+            if (val.len > 0 and !std.mem.eql(u8, val, "0") and !std.ascii.eqlIgnoreCase(val, "false")) {
+                invocation.config_nosystem_env = true;
+            }
+        } else if (std.mem.eql(u8, key, "HOME")) {
+            if (val.len > 0) invocation.home_env = val;
+        } else if (std.mem.eql(u8, key, "XDG_CONFIG_HOME")) {
+            if (val.len > 0) invocation.xdg_config_home_env = val;
+        } else if (std.mem.eql(u8, key, "GIT_LITERAL_PATHSPECS")) {
+            if (std.mem.eql(u8, val, "1") or std.ascii.eqlIgnoreCase(val, "true")) {
+                invocation.literal_pathspecs = true;
+            }
+        } else if (std.mem.eql(u8, key, "GITHUB_TOKEN")) {
+            if (val.len > 0) invocation.github_token_env = val;
+        } else if (std.mem.eql(u8, key, "GIT_CONFIG_COUNT")) {
+            git_config_count_val = val;
         }
     }
-    if (init.environ_map.get("HOME")) |home| {
-        if (home.len > 0) invocation.home_env = home;
-    }
-    if (init.environ_map.get("XDG_CONFIG_HOME")) |xdg| {
-        if (xdg.len > 0) invocation.xdg_config_home_env = xdg;
-    }
-    if (init.environ_map.get("GIT_LITERAL_PATHSPECS")) |lit| {
-        if (std.mem.eql(u8, lit, "1") or std.ascii.eqlIgnoreCase(lit, "true")) {
-            invocation.literal_pathspecs = true;
-        }
-    }
-    if (init.environ_map.get("GITHUB_TOKEN")) |tok| {
-        if (tok.len > 0) invocation.github_token_env = tok;
-    }
-    if (init.environ_map.get("GIT_CONFIG_COUNT")) |cnt_str| {
-        const cnt = std.fmt.parseInt(usize, cnt_str, 10) catch {
-            std.debug.print("fatal: bogus count in GIT_CONFIG_COUNT\n", .{});
-            std.process.exit(128);
-        };
-        if (cnt > invocation.config_overrides.len) {
-            std.debug.print("fatal: too many config overrides\n", .{});
-            std.process.exit(128);
-        }
+
+    if (git_config_count_val) |cnt_str| {
+        const cnt = std.fmt.parseInt(usize, cnt_str, 10) catch return error.BogusConfigCount;
+        if (cnt > invocation.config_overrides.len) return error.TooManyConfigOverrides;
         var env_ovs: [32]cli.ConfigOverride = @splat(.{ .key = "", .value = "" });
         var env_count: usize = 0;
         var ci: usize = 0;
         while (ci < cnt) : (ci += 1) {
             if (env_count + invocation.config_override_count >= invocation.config_overrides.len) {
-                std.debug.print("fatal: too many config overrides\n", .{});
-                std.process.exit(128);
+                return error.TooManyConfigOverrides;
             }
             var kbuf: [32]u8 = undefined;
             var vbuf: [32]u8 = undefined;
             const kname = std.mem.print(&kbuf, "GIT_CONFIG_KEY_{d}", .{ci}) catch continue;
             const vname = std.mem.print(&vbuf, "GIT_CONFIG_VALUE_{d}", .{ci}) catch continue;
-            const k = init.environ_map.get(kname) orelse continue;
-            const v = init.environ_map.get(vname) orelse "";
-            if (k.len > 0) {
-                env_ovs[env_count] = .{ .key = k, .value = v };
+            var k: ?[]const u8 = null;
+            var v: []const u8 = "";
+            for (view.slice) |raw| {
+                const entry = std.mem.span(raw);
+                const eq = std.mem.findScalar(u8, entry, '=') orelse continue;
+                const ek = entry[0..eq];
+                if (std.mem.eql(u8, ek, kname)) {
+                    k = entry[eq + 1 ..];
+                } else if (std.mem.eql(u8, ek, vname)) {
+                    v = entry[eq + 1 ..];
+                }
+            }
+            const key_val = k orelse continue;
+            if (key_val.len > 0) {
+                env_ovs[env_count] = .{ .key = key_val, .value = v };
                 env_count += 1;
             }
         }
@@ -89,19 +105,85 @@ pub fn main(init: std.process.Init) !void {
             invocation.config_override_count = env_count + cli_count;
         }
     }
-    var buffer: [32768]u8 = undefined;
-    var writer = std.Io.File.stdout().writer(init.io, &buffer);
-    const code = @import("commands.zig").run(init.gpa, init.io, invocation, &writer.interface) catch |err| {
-        switch (err) {
-            error.NotAGitRepository => std.debug.print("fatal: not a git repository (or any of the parent directories): .git\n", .{}),
-            error.NotInWorkTree => std.debug.print("fatal: this operation must be run in a work tree\n", .{}),
-            error.InvalidObject, error.InvalidPack, error.InvalidIndex, error.InvalidPackChecksum, error.InvalidIndexChecksum, error.InvalidTree, error.InvalidCommit => std.debug.print("fatal: corrupt repository ({s})\n", .{@errorName(err)}),
-            else => std.debug.print("fatal: {s}\n", .{@errorName(err)}),
+}
+
+pub fn main(init: std.process.Init.Minimal) !void {
+    var stack_args: [max_stack_args][]const u8 = @splat("");
+    var heap_args: std.ArrayList([]const u8) = .empty;
+    defer heap_args.deinit(std.heap.smp_allocator);
+
+    var arg_it = init.args.iterate();
+    _ = arg_it.next(); // skip argv[0]
+    var arg_count: usize = 0;
+    var overflowed = false;
+    while (arg_it.next()) |arg| {
+        if (!overflowed) {
+            if (arg_count < max_stack_args) {
+                stack_args[arg_count] = arg;
+                arg_count += 1;
+            } else {
+                try heap_args.ensureTotalCapacity(std.heap.smp_allocator, max_stack_args + 16);
+                heap_args.appendSliceAssumeCapacity(stack_args[0..max_stack_args]);
+                heap_args.appendAssumeCapacity(arg);
+                overflowed = true;
+            }
+        } else {
+            try heap_args.append(std.heap.smp_allocator, arg);
         }
+    }
+    const cli_args: []const []const u8 = if (overflowed) heap_args.items else stack_args[0..arg_count];
+
+    var invocation = cli.parse(cli_args) catch |err| {
+        std.debug.print("ugit: {s}\n", .{@errorName(err)});
+        std.process.exit(128);
+    };
+    applyEnv(&invocation, init.environ) catch |err| switch (err) {
+        error.BogusConfigCount => {
+            std.debug.print("fatal: bogus count in GIT_CONFIG_COUNT\n", .{});
+            std.process.exit(128);
+        },
+        error.TooManyConfigOverrides => {
+            std.debug.print("fatal: too many config overrides\n", .{});
+            std.process.exit(128);
+        },
+    };
+
+    var buffer: [32768]u8 = undefined;
+    if (needsThreadedIo(invocation.command)) {
+        var threaded: std.Io.Threaded = .init(std.heap.smp_allocator, .{ .environ = init.environ });
+        defer threaded.deinit();
+        const io = threaded.io();
+        var writer = std.Io.File.stdout().writer(io, &buffer);
+        const code = @import("commands.zig").run(std.heap.smp_allocator, io, invocation, &writer.interface) catch |err| {
+            reportCommandError(err);
+            std.process.exit(128);
+        };
+        try writer.interface.flush();
+        if (code != 0) std.process.exit(code);
+        return;
+    }
+
+    var stack_buf: [262144]u8 = undefined;
+    var bfa = std.heap.BufferFirstAllocator.init(&stack_buf, std.heap.smp_allocator);
+    const gpa = bfa.allocator();
+    var threaded_st: std.Io.Threaded = .init_single_threaded;
+    const io = threaded_st.io();
+    var writer = std.Io.File.stdout().writer(io, &buffer);
+    const code = @import("commands.zig").run(gpa, io, invocation, &writer.interface) catch |err| {
+        reportCommandError(err);
         std.process.exit(128);
     };
     try writer.interface.flush();
     if (code != 0) std.process.exit(code);
+}
+
+fn reportCommandError(err: anyerror) void {
+    switch (err) {
+        error.NotAGitRepository => std.debug.print("fatal: not a git repository (or any of the parent directories): .git\n", .{}),
+        error.NotInWorkTree => std.debug.print("fatal: this operation must be run in a work tree\n", .{}),
+        error.InvalidObject, error.InvalidPack, error.InvalidIndex, error.InvalidPackChecksum, error.InvalidIndexChecksum, error.InvalidTree, error.InvalidCommit => std.debug.print("fatal: corrupt repository ({s})\n", .{@errorName(err)}),
+        else => std.debug.print("fatal: {s}\n", .{@errorName(err)}),
+    }
 }
 
 test {

@@ -307,7 +307,8 @@ fn entryOffsetFromSlice(index: []const u8, layout: IndexLayout, entry_index: usi
 }
 
 fn idxPageSlot(pack_index: usize, page_offset: u64) usize {
-    const page_num: usize = @truncate(page_offset >> 12);
+    const page_shift = comptime std.math.log2_int(usize, idx_page_size);
+    const page_num: usize = @truncate(page_offset >> page_shift);
     return ((pack_index *% 17) ^ page_num) & (idx_page_slots - 1);
 }
 
@@ -333,16 +334,21 @@ fn readIdxCached(
     };
     const pages = c.idx_pages orelse blk: {
         const buf = try alloc.alloc(u8, idx_page_cache_bytes);
+        errdefer alloc.free(buf);
+        const tags = try alloc.alloc(IdxPageTag, idx_page_slots);
+        @memset(tags, .{});
         c.idx_pages = buf;
+        c.idx_page_tags = tags;
         break :blk buf;
     };
+    const page_tags = c.idx_page_tags orelse return error.InvalidIndex;
     var done: usize = 0;
     var cur_off: u64 = offset;
     while (done < out_buf.len) {
         const page_off: u64 = cur_off & ~@as(u64, idx_page_size - 1);
         const in_page = std.math.cast(usize, cur_off - page_off) orelse return error.Overflow;
         const slot_idx = idxPageSlot(pack_index, page_off);
-        const tag = &c.idx_page_tags[slot_idx];
+        const tag = &page_tags[slot_idx];
         const page_slice = pages[slot_idx * idx_page_size ..][0..idx_page_size];
         if (!tag.valid or tag.pack_index != pack_index or tag.page_offset != page_off) {
             const got = try idx_file.readPositionalAll(io, page_slice, page_off);
@@ -687,10 +693,10 @@ pub const Cache = struct {
     pack_dir: ?std.Io.Dir,
     loaded: bool,
     last_hit_pack: usize,
-    obj_cache: [obj_cache_slots]ObjSlot,
+    obj_cache: ?[]ObjSlot,
     cached_bytes: usize,
     idx_pages: ?[]u8,
-    idx_page_tags: [idx_page_slots]IdxPageTag,
+    idx_page_tags: ?[]IdxPageTag,
     pack_wins: [pack_win_slots]PackWindow,
     pack_win_clock: u64,
     last_win_slot: usize,
@@ -704,10 +710,10 @@ pub const Cache = struct {
         .pack_dir = null,
         .loaded = false,
         .last_hit_pack = 0,
-        .obj_cache = @splat(.{}),
+        .obj_cache = null,
         .cached_bytes = 0,
         .idx_pages = null,
-        .idx_page_tags = @splat(.{}),
+        .idx_page_tags = null,
         .pack_wins = @splat(.{}),
         .pack_win_clock = 0,
         .last_win_slot = 0,
@@ -784,20 +790,21 @@ pub const Cache = struct {
     }
 
     fn lookupObjCache(self: *const Cache, pack_index: usize, offset: u64) ?*const ObjSlot {
-        const slot = &self.obj_cache[objCacheSlot(pack_index, offset)];
+        const cache = self.obj_cache orelse return null;
+        const slot = &cache[objCacheSlot(pack_index, offset)];
         if (slot.valid and slot.pack_index == pack_index and slot.offset == offset) {
             return slot;
         }
         return null;
     }
 
-    fn evictForSpace(self: *Cache, allocator: std.mem.Allocator, target_idx: usize, needed: usize) void {
-        const target_len: usize = if (self.obj_cache[target_idx].valid) self.obj_cache[target_idx].data.len else 0;
+    fn evictForSpace(self: *Cache, allocator: std.mem.Allocator, cache: []ObjSlot, target_idx: usize, needed: usize) void {
+        const target_len: usize = if (cache[target_idx].valid) cache[target_idx].data.len else 0;
         var i: usize = 1;
         while (i < obj_cache_slots) : (i += 1) {
             if (needed <= max_obj_cache_bytes - (self.cached_bytes - target_len)) return;
             const pos = (target_idx + i) & (obj_cache_slots - 1);
-            const s = &self.obj_cache[pos];
+            const s = &cache[pos];
             if (s.valid) {
                 self.cached_bytes -= s.data.len;
                 allocator.free(s.data);
@@ -816,15 +823,21 @@ pub const Cache = struct {
         verified_oid: ?objects.Oid,
     ) void {
         if (data.len > max_cached_obj_bytes) return;
+        const cache = self.obj_cache orelse blk: {
+            const buf = allocator.alloc(ObjSlot, obj_cache_slots) catch return;
+            @memset(buf, .{});
+            self.obj_cache = buf;
+            break :blk buf;
+        };
         const idx = objCacheSlot(pack_index, offset);
-        const slot = &self.obj_cache[idx];
+        const slot = &cache[idx];
         if (slot.valid and slot.pack_index == pack_index and slot.offset == offset) {
             if (verified_oid != null) slot.verified_oid = verified_oid;
             return;
         }
         const existing_len: usize = if (slot.valid) slot.data.len else 0;
         if (data.len > max_obj_cache_bytes - (self.cached_bytes - existing_len)) {
-            self.evictForSpace(allocator, idx, data.len);
+            self.evictForSpace(allocator, cache, idx, data.len);
         }
         const existing_after: usize = if (slot.valid) slot.data.len else 0;
         if (data.len > max_obj_cache_bytes - (self.cached_bytes - existing_after)) return;
@@ -847,7 +860,8 @@ pub const Cache = struct {
     }
 
     pub fn markVerified(self: *Cache, pack_index: usize, offset: u64, oid: objects.Oid) void {
-        const slot = &self.obj_cache[objCacheSlot(pack_index, offset)];
+        const cache = self.obj_cache orelse return;
+        const slot = &cache[objCacheSlot(pack_index, offset)];
         if (slot.valid and slot.pack_index == pack_index and slot.offset == offset) {
             slot.verified_oid = oid;
         }
@@ -1005,18 +1019,24 @@ pub const Cache = struct {
     }
 
     pub fn invalidate(self: *Cache, allocator: std.mem.Allocator, io: std.Io) void {
-        for (&self.obj_cache) |*slot| {
-            if (slot.valid) {
-                allocator.free(slot.data);
-                slot.* = .{};
+        if (self.obj_cache) |cache| {
+            for (cache) |*slot| {
+                if (slot.valid) {
+                    allocator.free(slot.data);
+                }
             }
+            allocator.free(cache);
+            self.obj_cache = null;
         }
         self.cached_bytes = 0;
         if (self.idx_pages) |pages| {
             allocator.free(pages);
             self.idx_pages = null;
         }
-        self.idx_page_tags = @splat(.{});
+        if (self.idx_page_tags) |tags| {
+            allocator.free(tags);
+            self.idx_page_tags = null;
+        }
         for (&self.pack_wins) |*win| {
             if (win.buf) |buf| allocator.free(buf);
             win.* = .{};

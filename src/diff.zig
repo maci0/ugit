@@ -574,8 +574,24 @@ const TrimmedBytes = struct {
     line_offset: usize,
 };
 
+fn findDiffFast(a: []const u8, b: []const u8) ?usize {
+    const n = @min(a.len, b.len);
+    var i: usize = 0;
+    while (i + 16 <= n) : (i += 16) {
+        const va: @Vector(16, u8) = a[i..][0..16].*;
+        const vb: @Vector(16, u8) = b[i..][0..16].*;
+        const diff_mask: u16 = ~@as(u16, @bitCast(va == vb));
+        if (diff_mask != 0) return i + @as(usize, @ctz(diff_mask));
+    }
+    while (i < n) : (i += 1) {
+        if (a[i] != b[i]) return i;
+    }
+    if (a.len != b.len) return n;
+    return null;
+}
+
 fn trimCommonBytes(old_data: []const u8, new_data: []const u8, context_lines: usize) TrimmedBytes {
-    const first_diff = std.mem.findDiff(u8, old_data, new_data) orelse {
+    const first_diff = findDiffFast(old_data, new_data) orelse {
         return .{ .old_slice = &.{}, .new_slice = &.{}, .old_prefix = &.{}, .line_offset = 0 };
     };
     var start = first_diff;
