@@ -93,31 +93,14 @@ fn installWithCache(repo: Repo, dir_cache: *worktree.DirCache, entry: worktree.E
     }
 }
 
-fn copyStatMeta(dst: *worktree.Entry, src: worktree.Entry) void {
-    dst.ctime_sec = src.ctime_sec;
-    dst.ctime_nsec = src.ctime_nsec;
-    dst.mtime_sec = src.mtime_sec;
-    dst.mtime_nsec = src.mtime_nsec;
-    dst.dev = src.dev;
-    dst.ino = src.ino;
-    dst.uid = src.uid;
-    dst.gid = src.gid;
-    dst.file_size = src.file_size;
-    dst.has_stat = src.has_stat;
-}
-
-fn sameContent(a: worktree.Entry, b: worktree.Entry) bool {
-    return a.mode == b.mode and oidEqual(a.oid, b.oid);
-}
-
 fn unchanged(prev: worktree.Entry, entry: worktree.Entry) bool {
-    return sameContent(prev, entry) and prev.skipWorktree() == entry.skipWorktree();
+    return prev.sameContent(entry) and prev.skipWorktree() == entry.skipWorktree();
 }
 
 /// True when `entry` stays out of the worktree. Without sparse checkout, skip-worktree was set by hand;
 /// Git then leaves the file alone only while its content in the index stays the same.
 fn staysOut(is_sparse: bool, prev: worktree.Entry, entry: worktree.Entry) bool {
-    return entry.skipWorktree() and (is_sparse or sameContent(prev, entry));
+    return entry.skipWorktree() and (is_sparse or prev.sameContent(entry));
 }
 
 fn requireBlob(repo: Repo, oid: objects.Oid) !void {
@@ -146,7 +129,7 @@ pub fn applyTree(repo: Repo, target: []worktree.Entry, hard: bool, index_lock: s
     defer worktree.free(repo, old_idx.entries);
     const old = old_idx.entries;
     ensureSorted(old);
-    const is_sparse = try sparse.carryFlags(repo, target, old);
+    const is_sparse = try sparse.carryOver(repo, target, old);
 
     var dir_cache = worktree.DirCache.init(repo);
     defer dir_cache.deinit();
@@ -185,15 +168,12 @@ pub fn applyTree(repo: Repo, target: []worktree.Entry, hard: bool, index_lock: s
                     }
                 },
                 .eq => {
-                    const entry = &target[ti];
+                    const entry = target[ti];
                     const prev = old[oi];
                     ti += 1;
                     oi += 1;
-                    if (!hard and unchanged(prev, entry.*)) {
-                        copyStatMeta(entry, prev);
-                        continue;
-                    }
-                    const stays_out = staysOut(is_sparse, prev, entry.*);
+                    if (!hard and unchanged(prev, entry)) continue;
+                    const stays_out = staysOut(is_sparse, prev, entry);
                     if (!stays_out) try requireBlob(repo, entry.oid);
                     if (!hard) {
                         const inspected = try worktree.inspectFile(repo, &dir_cache, prev, old_idx.mtime_ns);
@@ -253,17 +233,18 @@ pub fn applyTree(repo: Repo, target: []worktree.Entry, hard: bool, index_lock: s
                 oi += 1;
                 continue;
             }
-            const entry = target[ti];
+            const entry = &target[ti];
             ti += 1;
             if (cmp == .eq) {
                 const prev = old[oi];
                 oi += 1;
-                if (!hard and unchanged(prev, entry)) continue;
-                if (staysOut(is_sparse, prev, entry)) continue;
+                if (!hard and unchanged(prev, entry.*)) continue;
+                if (staysOut(is_sparse, prev, entry.*)) continue;
             } else if (entry.skipWorktree()) continue;
             const object = try blob(repo, entry.oid);
             defer repo.allocator.free(object.data);
-            try installWithCache(repo, &dir_cache, entry, object.data);
+            try installWithCache(repo, &dir_cache, entry.*, object.data);
+            try worktree.recordStat(repo, &dir_cache, entry);
         }
     }
 

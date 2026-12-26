@@ -49,6 +49,24 @@ pub const Entry = struct {
         if (skip) self.extended_flags |= skip_worktree_flag else self.extended_flags &= ~skip_worktree_flag;
     }
 
+    pub fn sameContent(self: Entry, other: Entry) bool {
+        return self.mode == other.mode and std.mem.eql(u8, &self.oid, &other.oid);
+    }
+
+    /// Takes over the stat data of `src`, which must have the same content.
+    pub fn copyStat(self: *Entry, src: Entry) void {
+        self.ctime_sec = src.ctime_sec;
+        self.ctime_nsec = src.ctime_nsec;
+        self.mtime_sec = src.mtime_sec;
+        self.mtime_nsec = src.mtime_nsec;
+        self.dev = src.dev;
+        self.ino = src.ino;
+        self.uid = src.uid;
+        self.gid = src.gid;
+        self.file_size = src.file_size;
+        self.has_stat = src.has_stat;
+    }
+
     /// True when Git takes the file as unchanged without looking at it.
     pub fn ignoresWorktree(self: Entry) bool {
         return self.assume_valid or self.skipWorktree();
@@ -2165,10 +2183,29 @@ fn splitTimestamp(ns: i96) struct { sec: u32, nsec: u32 } {
     };
 }
 
+/// Records times and size of a file that was just written from `entry`, so that later scans need not hash
+/// it. Any other file could differ from the entry and would then count as unchanged.
+pub fn recordStat(repo: Repo, dir_cache: *DirCache, entry: *Entry) !void {
+    const p = try dir_cache.resolveParent(entry.path);
+    const stat = try p.dir.statFile(repo.io, p.name, .{ .follow_symlinks = false });
+    const ctime = splitTimestamp(stat.ctime.nanoseconds);
+    const mtime = splitTimestamp(stat.mtime.nanoseconds);
+    entry.ctime_sec = ctime.sec;
+    entry.ctime_nsec = ctime.nsec;
+    entry.mtime_sec = mtime.sec;
+    entry.mtime_nsec = mtime.nsec;
+    entry.dev = 0;
+    entry.ino = @truncate(stat.inode);
+    entry.uid = 0;
+    entry.gid = 0;
+    entry.file_size = @truncate(stat.size);
+    entry.has_stat = true;
+}
+
+/// Writes `entries` through `lock` and renames it to the index. An entry without stat data is written
+/// without it: the next scan hashes that file.
 pub fn writeIndex(repo: Repo, entries: []const Entry, lock: std.Io.File) !void {
     var writer = IndexWriter.init(repo.io, lock);
-    var dir_cache = DirCache.init(repo);
-    defer dir_cache.deinit();
 
     var file_header: [12]u8 = undefined;
     const version: u32 = for (entries) |entry| {
@@ -2193,28 +2230,6 @@ pub fn writeIndex(repo: Repo, entries: []const Entry, lock: std.Io.File) !void {
             std.mem.writeInt(u32, header[28..32], entry.uid, .big);
             std.mem.writeInt(u32, header[32..36], entry.gid, .big);
             std.mem.writeInt(u32, header[36..40], entry.file_size, .big);
-        } else if (entry.stage == 0) {
-            if (dir_cache.resolveParent(entry.path)) |p| {
-                const stat_opt: ?std.Io.File.Stat = p.dir.statFile(repo.io, p.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
-                    error.FileNotFound => null,
-                    else => return err,
-                };
-                if (stat_opt) |stat| {
-                    if (stat.kind == .file or stat.kind == .sym_link) {
-                        const ctime = splitTimestamp(stat.ctime.nanoseconds);
-                        const mtime = splitTimestamp(stat.mtime.nanoseconds);
-                        std.mem.writeInt(u32, header[0..4], ctime.sec, .big);
-                        std.mem.writeInt(u32, header[4..8], ctime.nsec, .big);
-                        std.mem.writeInt(u32, header[8..12], mtime.sec, .big);
-                        std.mem.writeInt(u32, header[12..16], mtime.nsec, .big);
-                        std.mem.writeInt(u32, header[20..24], @truncate(stat.inode), .big);
-                        std.mem.writeInt(u32, header[36..40], @truncate(stat.size), .big);
-                    }
-                }
-            } else |err| switch (err) {
-                error.FileNotFound, error.NotDir, error.SymLinkLoop => {},
-                else => return err,
-            }
         }
 
         std.mem.writeInt(u32, header[24..28], entry.mode, .big);

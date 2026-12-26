@@ -53,17 +53,19 @@ pub fn clearPresent(repo: Repo, entries: []worktree.Entry) !void {
     }
 }
 
-/// Gives `target` the index flags that stay with a path in `old`, then applies the sparse patterns.
-/// Both slices are sorted by path. Returns true when the patterns decided the skip-worktree flags.
-pub fn carryFlags(repo: Repo, target: []worktree.Entry, old: []const worktree.Entry) !bool {
+/// Gives `target` what the index entries in `old` know about the same paths (stat data of unchanged content
+/// and flags), then applies the sparse patterns. Both slices are sorted by path. Returns true when the patterns decided the skip-worktree flags.
+pub fn carryOver(repo: Repo, target: []worktree.Entry, old: []const worktree.Entry) !bool {
     var oi: usize = 0;
     for (target) |*entry| {
         while (oi < old.len and std.mem.order(u8, old[oi].path, entry.path) == .lt) oi += 1;
         if (oi == old.len) break;
         const prev = old[oi];
-        if (entry.stage != 0 or !std.mem.eql(u8, prev.path, entry.path)) continue;
+        if (entry.stage != 0 or prev.stage != 0 or !std.mem.eql(u8, prev.path, entry.path)) continue;
         entry.setSkipWorktree(prev.skipWorktree());
-        entry.assume_valid = prev.assume_valid and prev.mode == entry.mode and std.mem.eql(u8, &prev.oid, &entry.oid);
+        if (!prev.sameContent(entry.*)) continue;
+        entry.assume_valid = prev.assume_valid;
+        entry.copyStat(prev);
     }
     var patterns = try loadPatterns(repo) orelse return false;
     defer patterns.deinit(repo.allocator);

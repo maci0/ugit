@@ -5368,7 +5368,7 @@ fn resetCommand(repo: Repo, args: []const []const u8) !void {
                 else => return err,
             };
             defer worktree.free(repo, cur_index);
-            _ = try sparse.carryFlags(repo, target_tree, cur_index);
+            _ = try sparse.carryOver(repo, target_tree, cur_index);
 
             var next: std.ArrayList(worktree.Entry) = .empty;
             defer {
@@ -5379,26 +5379,17 @@ fn resetCommand(repo: Repo, args: []const []const u8) !void {
                 if (pathMatchesAny(e.path, paths, true)) continue;
                 const copy_path = try repo.allocator.dupe(u8, e.path);
                 errdefer repo.allocator.free(copy_path);
-                try next.append(repo.allocator, .{
-                    .path = copy_path,
-                    .oid = e.oid,
-                    .mode = e.mode,
-                    .stage = e.stage,
-                    .extended_flags = e.extended_flags,
-                    .assume_valid = e.assume_valid,
-                });
+                var copy = e;
+                copy.path = copy_path;
+                try next.append(repo.allocator, copy);
             }
             for (target_tree) |te| {
                 if (!pathMatchesAny(te.path, paths, true)) continue;
                 const copy_path = try repo.allocator.dupe(u8, te.path);
                 errdefer repo.allocator.free(copy_path);
-                try next.append(repo.allocator, .{
-                    .path = copy_path,
-                    .oid = te.oid,
-                    .mode = te.mode,
-                    .extended_flags = te.extended_flags,
-                    .assume_valid = te.assume_valid,
-                });
+                var copy = te;
+                copy.path = copy_path;
+                try next.append(repo.allocator, copy);
             }
             std.mem.sort(worktree.Entry, next.items, {}, struct {
                 fn less(_: void, a: worktree.Entry, b: worktree.Entry) bool {
@@ -5657,14 +5648,9 @@ fn mvCommand(repo: Repo, args: []const []const u8) !void {
         else
             try repo.allocator.dupe(u8, entry.path);
         errdefer repo.allocator.free(new_path);
-        try next.append(repo.allocator, .{
-            .path = new_path,
-            .oid = entry.oid,
-            .mode = entry.mode,
-            .stage = entry.stage,
-            .extended_flags = entry.extended_flags,
-            .assume_valid = entry.assume_valid,
-        });
+        var copy = entry;
+        copy.path = new_path;
+        try next.append(repo.allocator, copy);
     }
     std.mem.sort(worktree.Entry, next.items, {}, struct {
         fn less(_: void, a: worktree.Entry, b: worktree.Entry) bool {
@@ -5699,14 +5685,9 @@ fn updateIndexCommand(repo: Repo, args: []const []const u8) !void {
     for (existing) |e| {
         const copy_path = try repo.allocator.dupe(u8, e.path);
         errdefer repo.allocator.free(copy_path);
-        try entries.append(repo.allocator, .{
-            .path = copy_path,
-            .oid = e.oid,
-            .mode = e.mode,
-            .stage = e.stage,
-            .extended_flags = e.extended_flags,
-            .assume_valid = e.assume_valid,
-        });
+        var copy = e;
+        copy.path = copy_path;
+        try entries.append(repo.allocator, copy);
     }
 
     const delim: u8 = if (nul_terminated) 0 else '\n';
@@ -5965,7 +5946,7 @@ fn stashPopCommand(repo: Repo, args: []const []const u8) !void {
     {
         const cur_index = try worktree.index(repo);
         defer worktree.free(repo, cur_index);
-        _ = try sparse.carryFlags(repo, stash_entries, cur_index);
+        _ = try sparse.carryOver(repo, stash_entries, cur_index);
     }
     for (stash_entries) |entry| {
         if (entry.skipWorktree()) continue;

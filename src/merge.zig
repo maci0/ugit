@@ -532,29 +532,60 @@ fn mergeTrees(
         }
     }
 
-    const old_index = try worktree.index(repo);
-    defer worktree.free(repo, old_index);
-    const is_sparse = try sparse.carryFlags(repo, new_index.items, old_index);
+    const old = try worktree.indexWithMeta(repo);
+    defer worktree.free(repo, old.entries);
+    // Everything below overwrites: a staged change, or an edit in a file that the merge touches, must stop it.
+    if (old.entries.len != ours_entries.len) return error.WorktreeConflict;
+    for (old.entries, ours_entries) |entry, committed| {
+        if (entry.stage != 0 or !std.mem.eql(u8, entry.path, committed.path) or !entry.sameContent(committed)) return error.WorktreeConflict;
+    }
+    const is_sparse = try sparse.carryOver(repo, new_index.items, old.entries);
+    var dir_cache = worktree.DirCache.init(repo);
+    defer dir_cache.deinit();
+    for (pending_deletes.items) |path| {
+        try requireUnedited(repo, &dir_cache, old, path);
+    }
+    for (pending_installs.items) |item| {
+        try requireUnedited(repo, &dir_cache, old, item.entry.path);
+    }
 
     for (pending_deletes.items) |path| {
         try removeWorktreeFile(repo, path);
     }
+    dir_cache.clear();
     for (pending_installs.items) |item| {
-        if (is_sparse and isSkipped(new_index.items, item.entry.path)) continue;
+        // Null for a conflict: its file goes to the worktree even outside the sparse checkout, without stat data.
+        const merged = findMerged(new_index.items, item.entry.path);
+        if (merged) |entry| {
+            if (is_sparse and entry.skipWorktree()) continue;
+        }
         try worktree.install(repo, item.entry, item.data);
+        if (merged) |entry| try worktree.recordStat(repo, &dir_cache, entry);
     }
 
     try writeIndexLocked(repo, new_index.items);
     return total_conflicts;
 }
 
-fn isSkipped(sorted_entries: []const worktree.Entry, path: []const u8) bool {
-    const found = std.sort.binarySearch(worktree.Entry, sorted_entries, path, struct {
-        fn order(key: []const u8, entry: worktree.Entry) std.math.Order {
-            return std.mem.order(u8, key, entry.path);
-        }
-    }.order) orelse return false;
-    return sorted_entries[found].skipWorktree();
+fn comparePathToEntry(key: []const u8, entry: worktree.Entry) std.math.Order {
+    return std.mem.order(u8, key, entry.path);
+}
+
+fn findMerged(sorted_entries: []worktree.Entry, path: []const u8) ?*worktree.Entry {
+    const found = std.sort.binarySearch(worktree.Entry, sorted_entries, path, comparePathToEntry) orelse return null;
+    return if (sorted_entries[found].stage == 0) &sorted_entries[found] else null;
+}
+
+/// Fails when the file at `path` has content that the index does not. A missing file loses nothing.
+fn requireUnedited(repo: Repo, dir_cache: *worktree.DirCache, old: worktree.IndexData, path: []const u8) !void {
+    const found = std.sort.binarySearch(worktree.Entry, old.entries, path, comparePathToEntry) orelse {
+        const untracked = try worktree.inspectFile(repo, dir_cache, .{ .path = path, .oid = @splat(0), .mode = 0 }, null);
+        if (untracked.oid != null) return error.UntrackedConflict;
+        return;
+    };
+    const inspected = try worktree.inspectFile(repo, dir_cache, old.entries[found], old.mtime_ns);
+    const actual = inspected.oid orelse return;
+    if (!oidEqual(actual, old.entries[found].oid)) return error.WorktreeConflict;
 }
 
 fn firstLine(text: []const u8) []const u8 {
@@ -1250,4 +1281,43 @@ test "cherryPick and replayLinear with abortRebase operate cleanly" {
     try abortRebase(tr.repo);
     try std.testing.expectEqual(main_c, try tr.repo.resolve("HEAD"));
     try std.testing.expectError(error.NoRebaseInProgress, abortRebase(tr.repo));
+}
+
+test "merge refuses to overwrite local changes" {
+    var tr = try TestRepo.init();
+    defer tr.deinit();
+
+    try tr.writeFile("a.txt", "1\n");
+    try tr.writeFile("b.txt", "1\n");
+    _ = try tr.commitAll("base");
+    try mutate.checkoutNewBranch(tr.repo, "side", null);
+    try tr.writeFile("a.txt", "2\n");
+    try tr.writeFile("new.txt", "side\n");
+    _ = try tr.commitAll("side");
+    try mutate.checkout(tr.repo, "main");
+    try tr.writeFile("b.txt", "3\n");
+    const main_c = try tr.commitAll("main");
+
+    // An edit in a file that the merge changes, an untracked file in its way, and a staged change.
+    try tr.writeFile("a.txt", "mine\n");
+    try std.testing.expectError(error.WorktreeConflict, merge(tr.repo, "side", .normal, null));
+    const mine = try tr.readFile("a.txt");
+    defer tr.repo.allocator.free(mine);
+    try std.testing.expectEqualStrings("mine\n", mine);
+    try tr.writeFile("a.txt", "1\n");
+    try tr.writeFile("new.txt", "untracked\n");
+    try std.testing.expectError(error.UntrackedConflict, merge(tr.repo, "side", .normal, null));
+    try tr.repo.dir.deleteFile(tr.repo.io, "new.txt");
+    try tr.writeFile("b.txt", "staged\n");
+    try stage.add(tr.repo, true, &.{});
+    try std.testing.expectError(error.WorktreeConflict, merge(tr.repo, "side", .normal, null));
+    try std.testing.expectEqual(main_c, try tr.repo.resolve("HEAD"));
+
+    // An edit in a file that the merge leaves alone stays, and stays visible.
+    try mutate.reset(tr.repo, main_c, true, true);
+    try tr.writeFile("b.txt", "edited\n");
+    try std.testing.expectEqual(MergeOutcome.merged, try merge(tr.repo, "side", .normal, null));
+    const edited = try tr.readFile("b.txt");
+    defer tr.repo.allocator.free(edited);
+    try std.testing.expectEqualStrings("edited\n", edited);
 }

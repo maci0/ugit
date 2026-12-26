@@ -133,6 +133,46 @@ def check_sparse(binary, source, revisions, target, cone):
     return 60
 
 
+def check_edits_stay_visible(binary, directory):
+    """Index writes and merges must not hide or overwrite an edited file. Its times are set back: they were
+    recorded as those of the committed content, which only shows once the index is newer than the file."""
+    target = directory / 'edits'
+    checked(['git', 'init', '-b', 'main', target])
+    def git(*argv):
+        return checked(['git', '-C', target, *argv])
+    def write(name, text):
+        (target / name).write_text(text)
+        os.utime(target / name, (1700000000, 1700000000))
+    git('config', 'user.name', 'Fixture')
+    git('config', 'user.email', 'fixture@example.invalid')
+    write('a', '1\n')
+    write('b', '1\n')
+    git('add', '.')
+    git('commit', '-m', 'base')
+    git('checkout', '-b', 'side')
+    write('a', '2\n')
+    git('commit', '-am', 'side')
+    git('checkout', 'main')
+    write('b', '3\n')
+    git('commit', '-am', 'main')
+    count = 0
+    for command in (('restore', '--staged', 'a'), ('reset', '-q', 'HEAD', '--', 'a'), ('read-tree', 'HEAD')):
+        write('a', 'mine\n')
+        git('add', 'a')
+        checked([binary, '-C', target, *command])
+        assert checked([binary, '-C', target, 'status', '--porcelain']) == b' M a\n', command
+        compare_at(binary, target, 'status', '--porcelain')
+        assert run([binary, '-C', target, 'merge', '--no-ff', 'side']).returncode != 0
+        assert (target / 'a').read_text() == 'mine\n'
+        count += 3
+    git('checkout', '--', 'a')
+    write('b', 'mine\n')
+    checked([binary, '-C', target, 'merge', '--no-ff', 'side'])
+    assert ((target / 'a').read_text(), (target / 'b').read_text()) == ('2\n', 'mine\n')
+    compare_at(binary, target, 'status', '--porcelain')
+    return count + 1
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--binary', type=Path, default=ROOT / 'zig-out/bin/ugit')
@@ -418,6 +458,7 @@ def main():
         compare('rev-parse', '--abbrev-ref', 'HEAD')
         checked([binary, '-C', repo, 'fsck', '--full'])
         total += 4
+        total += check_edits_stay_visible(binary, directory)
         history, revisions = make_history(directory)
         shallow = directory / 'shallow'
         checked(['git', 'clone', '--depth', '2', '--branch', 'main', history.as_uri(), shallow])

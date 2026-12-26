@@ -293,7 +293,7 @@ pub fn readTree(repo: Repo, tree_rev: []const u8, update_worktree: bool, reset_w
     defer worktree.free(repo, target);
 
     if (!update_worktree) {
-        _ = try sparse.carryFlags(repo, target, &.{});
+        _ = try sparse.carryOver(repo, target, &.{});
         try writeIndexLocked(repo, target);
         return;
     }
@@ -840,7 +840,7 @@ pub fn restore(repo: Repo, staged: bool, paths: []const []const u8) !void {
             defer worktree.free(repo, head_entries);
             const old = try worktree.index(repo);
             defer worktree.free(repo, old);
-            _ = try sparse.carryFlags(repo, head_entries, old);
+            _ = try sparse.carryOver(repo, head_entries, old);
             for (head_entries) |entry| {
                 if (matchesAnyNormalized(entry.path, paths)) {
                     try putIndexEntry(repo, &map, entry.path, entry);
@@ -1245,4 +1245,26 @@ test "flags set by hand survive index rewrites and do not hide changes from a re
     try std.testing.expectEqualStrings("default\n", replaced);
     const flags = try testFlags(tr.repo, "local.cfg");
     try std.testing.expect(flags.skipWorktree() and !flags.assume_valid);
+}
+
+test "unstaging keeps an edited file modified" {
+    var tr = try TestRepo.init();
+    defer tr.deinit();
+
+    try tr.writeFile("a.txt", "base\n");
+    try tr.writeFile("b.txt", "same\n");
+    try add(tr.repo, true, &.{});
+    const first = try commit(tr.repo, .{ .message = "first" });
+    try tr.writeFile("a.txt", "edited\n");
+    try add(tr.repo, true, &.{});
+    // The recorded times would hide the edit in any index written later than this file.
+    const first_hex = objects.formatOid(first);
+    for ([_]bool{ true, false }) |unstage| {
+        if (unstage) try restore(tr.repo, true, &.{"a.txt"}) else try readTree(tr.repo, &first_hex, false, false);
+        try std.testing.expect(!(try testFlags(tr.repo, "a.txt")).has_stat);
+        try std.testing.expectEqual(unstage, (try testFlags(tr.repo, "b.txt")).has_stat);
+    }
+    try mutate.reset(tr.repo, first, true, true);
+    try std.testing.expect((try testFlags(tr.repo, "a.txt")).has_stat);
+    try std.testing.expect((try testFlags(tr.repo, "b.txt")).has_stat);
 }
