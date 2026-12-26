@@ -38,8 +38,7 @@ ugit update --check  # report latest release without installing
 
 ```sh
 zig build
-zig build -Doptimize=small
-zig build -Dtarget=arm-linux-musleabihf -Dcpu=cortex_a7 -Doptimize=small --prefix zig-out/arm
+zig build -Dtarget=arm-linux-musleabihf -Dcpu=cortex_a7 --prefix zig-out/arm
 ```
 
 The executable is `zig-out/bin/ugit`. An updater invokes it with Git's argv,

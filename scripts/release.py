@@ -87,7 +87,7 @@ def build(profile, output):
     prefix = ROOT / '.scratch' / 'release-build' / profile
     target, cpu = PROFILES[profile][:2]
     subprocess.run(['zig', 'build', f'-Dtarget={target}', f'-Dcpu={cpu}',
-                    '-Doptimize=small', '-j2', '--prefix', str(prefix)], cwd=ROOT, check=True)
+                    '-Doptimize=fast', '-j2', '--prefix', str(prefix)], cwd=ROOT, check=True)
     executable = prefix / 'bin/ugit'
     if executable.stat().st_size > MAX_BINARY:
         raise ValueError('oversized release binary')
