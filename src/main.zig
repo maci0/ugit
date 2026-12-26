@@ -6,6 +6,8 @@ const max_stack_args: usize = 256;
 
 fn needsThreadedIo(cmd: cli.Command) bool {
     return cmd == .status or
+        cmd == .diff or
+        cmd == .log or
         cmd == .ls_tree or
         cmd == .fetch or
         cmd == .pull or

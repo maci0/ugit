@@ -5,6 +5,7 @@ const Repo = @import("Repo.zig");
 const graph = @import("graph.zig");
 const objects = @import("objects.zig");
 const worktree = @import("worktree.zig");
+const pack = @import("pack.zig");
 
 pub const max_pathspecs: usize = 1024;
 pub const max_diff_lines: usize = 200_000;
@@ -26,6 +27,7 @@ pub const Pathspecs = struct {
     items: [max_pathspecs]Pathspec = undefined,
     len: usize = 0,
     has_positive: bool = false,
+    has_exclude: bool = false,
 
     /// Parses Git pathspec arguments without heap allocation; returned slices borrow `args`.
     pub fn parse(args: []const []const u8) !Pathspecs {
@@ -39,16 +41,22 @@ pub const Pathspecs = struct {
             const spec = try parseOnePathspec(raw, force_literal);
             result.items[result.len] = spec;
             result.len += 1;
-            if (!spec.exclude) result.has_positive = true;
+            if (spec.exclude) {
+                result.has_exclude = true;
+            } else {
+                result.has_positive = true;
+            }
         }
         return result;
     }
 
-    pub fn matches(self: *const Pathspecs, path: []const u8) !bool {
+    pub inline fn matches(self: *const Pathspecs, path: []const u8) !bool {
         if (path.len > max_path_len) return error.PathTooLong;
-        for (self.items[0..self.len]) |spec| {
-            if (!spec.exclude) continue;
-            if (try matchPathspec(spec, path)) return false;
+        if (self.has_exclude) {
+            for (self.items[0..self.len]) |spec| {
+                if (!spec.exclude) continue;
+                if (try matchPathspec(spec, path)) return false;
+            }
         }
         if (!self.has_positive) return true;
         for (self.items[0..self.len]) |spec| {
@@ -170,11 +178,12 @@ fn sliceEqual(a: []const u8, b: []const u8, icase: bool) bool {
     return true;
 }
 
-fn matchPathspec(spec: Pathspec, path: []const u8) !bool {
+inline fn matchPathspec(spec: Pathspec, path: []const u8) !bool {
     const pattern = spec.pattern;
     if (pattern.len == 0) return true;
     if (!spec.has_glob) {
         if (path.len < pattern.len) return false;
+        if (!spec.icase and path[0] != pattern[0]) return false;
         if (!sliceEqual(path[0..pattern.len], pattern, spec.icase)) return false;
         return path.len == pattern.len or path[pattern.len] == '/';
     }
@@ -1824,8 +1833,28 @@ fn diffEntriesAgainstWorktree(
     var total_del: usize = 0;
     var has_changes = false;
 
-    for (entries) |entry| {
-        if (!try pathspecs.matches(entry.path)) continue;
+    const pre_status: []u8 = if (entries.len >= 4096 and !opts.quiet)
+        try repo.allocator.alloc(u8, entries.len)
+    else
+        &.{};
+    defer if (pre_status.len > 0) repo.allocator.free(pre_status);
+    if (pre_status.len > 0) {
+        const Scanner = worktree.TrackedScanner(Pathspecs);
+        @memset(pre_status, ' ');
+        const mid = entries.len / 2;
+        var bg = repo.io.async(Scanner.scanRange, .{ repo, entries[mid..], pre_status[mid..], index_mtime_ns, pathspecs });
+        const main_res = Scanner.scanRange(repo, entries[0..mid], pre_status[0..mid], index_mtime_ns, pathspecs);
+        const bg_res = bg.await(repo.io);
+        try main_res;
+        try bg_res;
+    }
+
+    for (entries, 0..) |entry, ei| {
+        if (pre_status.len > 0) {
+            if (pre_status[ei] == ' ') continue;
+        } else if (!try pathspecs.matches(entry.path)) {
+            continue;
+        }
         const inspected = try worktree.inspectEntry(repo, &dir_cache, entry, index_mtime_ns);
         const new_mode: ?u32 = inspected.mode;
         const new_oid: objects.Oid = if (new_mode != null)
@@ -2145,6 +2174,131 @@ fn writeRawRenameEntry(ch: TreeChange, opts: DiffOptions, writer: *std.Io.Writer
     }
 }
 
+fn makeWorkerRepo(repo: Repo, worker_packs: *pack.Cache) Repo {
+    worker_packs.pack_subpath = repo.packs.pack_subpath;
+    return .{
+        .allocator = repo.allocator,
+        .io = repo.io,
+        .dir = repo.dir,
+        .git = repo.git,
+        .common = repo.common,
+        .packs = worker_packs,
+        .cg = null,
+        .index_file = repo.index_file,
+        .is_bare = repo.is_bare,
+        .objects_dir = repo.objects_dir,
+        .alt_objects = repo.alt_objects,
+    };
+}
+
+fn emitPatchRange(
+    repo: Repo,
+    changes: []const TreeChange,
+    dir_cache: ?*worktree.DirCache,
+    opts: DiffOptions,
+    writer: *std.Io.Writer,
+) !bool {
+    var emitted_any = false;
+    for (changes) |ch| {
+        if (opts.filter_renames_only and ch.rename_score == 0) continue;
+        const same_oid = std.mem.eql(u8, &ch.old_oid, &ch.new_oid);
+        const old_data = if (ch.old_mode == null or same_oid)
+            try repo.allocator.alloc(u8, 0)
+        else
+            try loadBlobBytes(repo, ch.old_oid);
+        defer repo.allocator.free(old_data);
+        const new_data = if (ch.new_mode == null or same_oid)
+            try repo.allocator.alloc(u8, 0)
+        else
+            try loadSideBytes(repo, dir_cache, ch.path, ch.new_mode, ch.new_oid);
+        defer repo.allocator.free(new_data);
+        const st = try writeFileDiffWithStats(repo.allocator, .{
+            .path = ch.path,
+            .old_path = ch.old_path,
+            .rename_score = ch.rename_score,
+            .old_mode = ch.old_mode,
+            .new_mode = ch.new_mode,
+            .old_oid = ch.old_oid,
+            .new_oid = ch.new_oid,
+            .old_data = old_data,
+            .new_data = new_data,
+            .ignore_all_space = opts.ignore_all_space,
+        }, opts.quote_path, writer);
+        if (st.emitted) emitted_any = true;
+    }
+    return emitted_any;
+}
+
+fn emitPatchRangeBg(
+    repo: Repo,
+    changes: []const TreeChange,
+    opts: DiffOptions,
+    bg_out: *std.Io.Writer.Allocating,
+) !bool {
+    var worker_packs: pack.Cache = .init;
+    defer worker_packs.deinit(repo.allocator, repo.io);
+    const worker_repo = makeWorkerRepo(repo, &worker_packs);
+    return emitPatchRange(worker_repo, changes, null, opts, &bg_out.writer);
+}
+
+const StatBatch = struct {
+    stats: std.ArrayList(FileStatEntry) = .empty,
+    max_path_width: usize = 0,
+    max_changes: usize = 0,
+    total_ins: usize = 0,
+    total_del: usize = 0,
+    emitted_any: bool = false,
+
+    fn deinit(self: *StatBatch, allocator: std.mem.Allocator) void {
+        for (self.stats.items) |entry| allocator.free(entry.display_path);
+        self.stats.deinit(allocator);
+    }
+};
+
+fn collectStatRange(
+    repo: Repo,
+    changes: []const TreeChange,
+    dir_cache: ?*worktree.DirCache,
+    opts: DiffOptions,
+    batch: *StatBatch,
+) !void {
+    for (changes) |ch| {
+        if (opts.filter_renames_only and ch.rename_score == 0) continue;
+        const same_oid = std.mem.eql(u8, &ch.old_oid, &ch.new_oid);
+        const old_data = if (ch.old_mode == null or same_oid)
+            try repo.allocator.alloc(u8, 0)
+        else
+            try loadBlobBytes(repo, ch.old_oid);
+        defer repo.allocator.free(old_data);
+        const new_data = if (ch.new_mode == null or same_oid)
+            try repo.allocator.alloc(u8, 0)
+        else
+            try loadSideBytes(repo, dir_cache, ch.path, ch.new_mode, ch.new_oid);
+        defer repo.allocator.free(new_data);
+        if (opts.ignore_all_space and ch.rename_score == 0 and ch.old_mode == ch.new_mode and !same_oid and !isBinary(old_data) and !isBinary(new_data)) {
+            const oc = try stripAllSpaceAlloc(repo.allocator, old_data);
+            defer repo.allocator.free(oc);
+            const nc = try stripAllSpaceAlloc(repo.allocator, new_data);
+            defer repo.allocator.free(nc);
+            if (std.mem.eql(u8, oc, nc)) continue;
+        }
+        try appendFileStat(repo.allocator, &batch.stats, ch.path, opts.quote_path, opts.mode == .stat, same_oid, old_data, new_data, &batch.max_path_width, &batch.max_changes, &batch.total_ins, &batch.total_del);
+        batch.emitted_any = true;
+    }
+}
+
+fn collectStatRangeBg(
+    repo: Repo,
+    changes: []const TreeChange,
+    opts: DiffOptions,
+    batch: *StatBatch,
+) !void {
+    var worker_packs: pack.Cache = .init;
+    defer worker_packs.deinit(repo.allocator, repo.io);
+    const worker_repo = makeWorkerRepo(repo, &worker_packs);
+    try collectStatRange(worker_repo, changes, null, opts, batch);
+}
+
 fn emitTreeChangesWithWorktree(
     repo: Repo,
     raw_changes: []const TreeChange,
@@ -2170,72 +2324,49 @@ fn emitTreeChangesWithWorktree(
 
     switch (opts.mode) {
         .patch => {
-            for (changes) |ch| {
-                if (opts.filter_renames_only and ch.rename_score == 0) continue;
-                const same_oid = std.mem.eql(u8, &ch.old_oid, &ch.new_oid);
-                const old_data = if (ch.old_mode == null or same_oid)
-                    try repo.allocator.alloc(u8, 0)
-                else
-                    try loadBlobBytes(repo, ch.old_oid);
-                defer repo.allocator.free(old_data);
-                const new_data = if (ch.new_mode == null or same_oid)
-                    try repo.allocator.alloc(u8, 0)
-                else
-                    try loadSideBytes(repo, dir_cache, ch.path, ch.new_mode, ch.new_oid);
-                defer repo.allocator.free(new_data);
-                const st = try writeFileDiffWithStats(repo.allocator, .{
-                    .path = ch.path,
-                    .old_path = ch.old_path,
-                    .rename_score = ch.rename_score,
-                    .old_mode = ch.old_mode,
-                    .new_mode = ch.new_mode,
-                    .old_oid = ch.old_oid,
-                    .new_oid = ch.new_oid,
-                    .old_data = old_data,
-                    .new_data = new_data,
-                    .ignore_all_space = opts.ignore_all_space,
-                }, opts.quote_path, writer);
-                if (st.emitted) emitted_any = true;
+            if (dir_cache == null and changes.len >= 2) {
+                const mid = changes.len / 2;
+                var bg_out: std.Io.Writer.Allocating = .init(repo.allocator);
+                defer bg_out.deinit();
+                var bg = repo.io.async(emitPatchRangeBg, .{ repo, changes[mid..], opts, &bg_out });
+                const main_res = emitPatchRange(repo, changes[0..mid], null, opts, writer);
+                const bg_res = bg.await(repo.io);
+                const main_emitted = try main_res;
+                const bg_emitted = try bg_res;
+                try writer.writeAll(bg_out.written());
+                emitted_any = main_emitted or bg_emitted;
+            } else {
+                emitted_any = try emitPatchRange(repo, changes, dir_cache, opts, writer);
             }
         },
         .stat, .shortstat => {
-            var stats: std.ArrayList(FileStatEntry) = .empty;
-            defer {
-                for (stats.items) |entry| repo.allocator.free(entry.display_path);
-                stats.deinit(repo.allocator);
+            var main_batch: StatBatch = .{};
+            defer main_batch.deinit(repo.allocator);
+            if (dir_cache == null and changes.len >= 2) {
+                const mid = changes.len / 2;
+                var bg_batch: StatBatch = .{};
+                defer bg_batch.deinit(repo.allocator);
+                var bg = repo.io.async(collectStatRangeBg, .{ repo, changes[mid..], opts, &bg_batch });
+                const main_res = collectStatRange(repo, changes[0..mid], null, opts, &main_batch);
+                const bg_res = bg.await(repo.io);
+                try main_res;
+                try bg_res;
+                try main_batch.stats.appendSlice(repo.allocator, bg_batch.stats.items);
+                bg_batch.stats.clearRetainingCapacity();
+                if (bg_batch.max_path_width > main_batch.max_path_width) main_batch.max_path_width = bg_batch.max_path_width;
+                if (bg_batch.max_changes > main_batch.max_changes) main_batch.max_changes = bg_batch.max_changes;
+                main_batch.total_ins = try std.math.add(usize, main_batch.total_ins, bg_batch.total_ins);
+                main_batch.total_del = try std.math.add(usize, main_batch.total_del, bg_batch.total_del);
+                emitted_any = main_batch.emitted_any or bg_batch.emitted_any;
+            } else {
+                try collectStatRange(repo, changes, dir_cache, opts, &main_batch);
+                emitted_any = main_batch.emitted_any;
             }
-            var max_path_width: usize = 0;
-            var max_changes: usize = 0;
-            var total_ins: usize = 0;
-            var total_del: usize = 0;
-            for (changes) |ch| {
-                if (opts.filter_renames_only and ch.rename_score == 0) continue;
-                const same_oid = std.mem.eql(u8, &ch.old_oid, &ch.new_oid);
-                const old_data = if (ch.old_mode == null or same_oid)
-                    try repo.allocator.alloc(u8, 0)
-                else
-                    try loadBlobBytes(repo, ch.old_oid);
-                defer repo.allocator.free(old_data);
-                const new_data = if (ch.new_mode == null or same_oid)
-                    try repo.allocator.alloc(u8, 0)
-                else
-                    try loadSideBytes(repo, dir_cache, ch.path, ch.new_mode, ch.new_oid);
-                defer repo.allocator.free(new_data);
-                if (opts.ignore_all_space and ch.rename_score == 0 and ch.old_mode == ch.new_mode and !same_oid and !isBinary(old_data) and !isBinary(new_data)) {
-                    const oc = try stripAllSpaceAlloc(repo.allocator, old_data);
-                    defer repo.allocator.free(oc);
-                    const nc = try stripAllSpaceAlloc(repo.allocator, new_data);
-                    defer repo.allocator.free(nc);
-                    if (std.mem.eql(u8, oc, nc)) continue;
-                }
-                try appendFileStat(repo.allocator, &stats, ch.path, opts.quote_path, opts.mode == .stat, same_oid, old_data, new_data, &max_path_width, &max_changes, &total_ins, &total_del);
-                emitted_any = true;
-            }
-            if (stats.items.len > 0) {
+            if (main_batch.stats.items.len > 0) {
                 if (opts.mode == .stat) {
-                    try writeDiffStatEntries(stats.items, max_path_width, max_changes, total_ins, total_del, "", writer);
+                    try writeDiffStatEntries(main_batch.stats.items, main_batch.max_path_width, main_batch.max_changes, main_batch.total_ins, main_batch.total_del, "", writer);
                 } else {
-                    try writeShortStatSummary(stats.items.len, total_ins, total_del, writer);
+                    try writeShortStatSummary(main_batch.stats.items.len, main_batch.total_ins, main_batch.total_del, writer);
                 }
             }
         },
@@ -2524,23 +2655,27 @@ pub fn runDiff(
     writer: *std.Io.Writer,
 ) !bool {
     if (opts.cached) {
-        const left_tree = if (rev_arg) |rev| blk: {
-            const rev_oid = try graph.resolveRev(repo, rev);
-            break :blk try worktree.tree(repo, rev_oid);
-        } else blk: {
-            const maybe_head = graph.resolveRev(repo, "HEAD") catch |err| switch (err) {
+        const maybe_left_oid: ?objects.Oid = if (rev_arg) |rev|
+            try graph.resolveRev(repo, rev)
+        else
+            graph.resolveRev(repo, "HEAD") catch |err| switch (err) {
                 error.UnknownRef => null,
                 else => return err,
             };
-            if (maybe_head) |head_oid| {
-                break :blk try worktree.tree(repo, head_oid);
+        if (maybe_left_oid) |left_oid| {
+            if (try worktree.indexRootTreeOid(repo)) |root_oid| {
+                const left_tree_oid = try resolveCommitTreeOid(repo, left_oid);
+                if (std.mem.eql(u8, &root_oid, &left_tree_oid)) return false;
             }
-            break :blk try repo.allocator.alloc(worktree.Entry, 0);
-        };
+        }
+        const idx = try worktree.indexBorrowed(repo);
+        defer idx.deinit(repo.allocator);
+        const left_tree = if (maybe_left_oid) |left_oid|
+            try worktree.tree(repo, left_oid)
+        else
+            try repo.allocator.alloc(worktree.Entry, 0);
         defer worktree.free(repo, left_tree);
 
-        const idx = try worktree.indexWithMeta(repo);
-        defer worktree.free(repo, idx.entries);
         ensureEntriesSorted(idx.entries);
 
         const changes = try collectTreeChanges(repo.allocator, left_tree, idx.entries, pathspecs);
@@ -2549,8 +2684,8 @@ pub fn runDiff(
     }
 
     const rev = rev_arg orelse {
-        const idx = try worktree.indexWithMeta(repo);
-        defer worktree.free(repo, idx.entries);
+        const idx = try worktree.indexBorrowed(repo);
+        defer idx.deinit(repo.allocator);
         ensureEntriesSorted(idx.entries);
         if (opts.detect_renames or opts.filter_renames_only or opts.ignore_all_space) {
             return diffRevAndIndexAgainstWorktree(repo, idx.entries, &.{}, idx.mtime_ns, true, pathspecs, opts, writer);
@@ -2586,16 +2721,29 @@ pub fn runDiff(
     }
 
     const rev_oid = try graph.resolveRev(repo, rev);
+    const rev_tree_oid = try resolveCommitTreeOid(repo, rev_oid);
+    const idx_borrowed_opt = worktree.indexBorrowed(repo) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    defer if (idx_borrowed_opt) |idx| idx.deinit(repo.allocator);
+    if (idx_borrowed_opt) |idx| {
+        if (idx.root_tree_oid) |root_oid| {
+            if (std.mem.eql(u8, &root_oid, &rev_tree_oid)) {
+                ensureEntriesSorted(idx.entries);
+                if (opts.detect_renames or opts.filter_renames_only or opts.ignore_all_space) {
+                    return diffRevAndIndexAgainstWorktree(repo, idx.entries, &.{}, idx.mtime_ns, true, pathspecs, opts, writer);
+                }
+                return diffEntriesAgainstWorktree(repo, idx.entries, idx.mtime_ns, pathspecs, opts, writer);
+            }
+        }
+    }
+
     const rev_tree = try worktree.tree(repo, rev_oid);
     defer worktree.free(repo, rev_tree);
     ensureEntriesSorted(rev_tree);
 
-    const idx_opt = worktree.indexWithMeta(repo) catch |err| switch (err) {
-        error.FileNotFound => null,
-        else => return err,
-    };
-    defer if (idx_opt) |idx| worktree.free(repo, idx.entries);
-    if (idx_opt) |idx| {
+    if (idx_borrowed_opt) |idx| {
         ensureEntriesSorted(idx.entries);
         return diffRevAndIndexAgainstWorktree(repo, rev_tree, idx.entries, idx.mtime_ns, false, pathspecs, opts, writer);
     }
@@ -3347,6 +3495,7 @@ pub const LogDiffFlags = struct {
     nul_terminated: bool = false,
     quote_path: bool = true,
     detect_renames: bool = false,
+    diff_merges_first_parent: bool = false,
 
     pub fn any(self: LogDiffFlags) bool {
         return self.stat or self.name_only or self.name_status or self.raw or self.numstat;
@@ -3367,6 +3516,7 @@ pub fn writeCommitDiffFromDataCached(
 
     var header: graph.CommitHeader = undefined;
     try graph.parseCommitHeader(commit_data, &header);
+    if (header.parent_count > 1 and !flags.diff_merges_first_parent) return false;
 
     const parent_tree_oid: ?objects.Oid = if (header.parent_count > 0)
         try resolveCommitTreeOid(repo, header.parents[0])

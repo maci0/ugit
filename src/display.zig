@@ -9,6 +9,7 @@ const diff = @import("diff.zig");
 const config = @import("config.zig");
 const worktrees = @import("worktrees.zig");
 const commit_graph = @import("commit_graph.zig");
+const pack = @import("pack.zig");
 
 pub const log_format: []const u8 = "sha:%H%x1Dauthor:%an%x1Ddate:%ct%x1Dsubject:%s%x1Dmessage:%b%x1E";
 pub const ref_format: []const u8 = "%(if)%(*objecttype)%(then)%(*objecttype) %(*objectname)%(else)%(objecttype) %(objectname)%(end) %(refname)";
@@ -74,6 +75,226 @@ fn inspectTag(repo: Repo, cg: *const graph.CommitGraph, start: objects.Oid) !?Ta
     return error.TagChainTooDeep;
 }
 
+const DescribeTagRef = struct {
+    name: []const u8,
+    tag_oid: objects.Oid,
+    commit_oid: objects.Oid,
+    annotated: bool,
+};
+
+const DescribeHeapItem = struct {
+    cg_idx: u32,
+    time: i64,
+};
+
+fn describeHeapPush(allocator: std.mem.Allocator, heap: *std.ArrayList(DescribeHeapItem), item: DescribeHeapItem) !void {
+    try heap.append(allocator, item);
+    var i = heap.items.len - 1;
+    while (i > 0) {
+        const parent = (i - 1) >> 1;
+        if (heap.items[parent].time >= item.time) break;
+        heap.items[i] = heap.items[parent];
+        i = parent;
+    }
+    heap.items[i] = item;
+}
+
+fn describeHeapPop(heap: *std.ArrayList(DescribeHeapItem)) ?DescribeHeapItem {
+    if (heap.items.len == 0) return null;
+    const top = heap.items[0];
+    const last = heap.pop() orelse return top;
+    const len = heap.items.len;
+    if (len == 0) return top;
+    var i: usize = 0;
+    while ((i << 1) + 1 < len) {
+        var best = (i << 1) + 1;
+        if (best + 1 < len and heap.items[best + 1].time > heap.items[best].time) {
+            best += 1;
+        }
+        if (last.time >= heap.items[best].time) break;
+        heap.items[i] = heap.items[best];
+        i = best;
+    }
+    heap.items[i] = last;
+    return top;
+}
+
+fn describeTagTimestamp(repo: Repo, tag_oid: objects.Oid) !i64 {
+    const obj = try repo.object(tag_oid);
+    defer repo.allocator.free(obj.data);
+    if (obj.kind != .tag) return 0;
+    return tagTimestamp(obj.data) catch 0;
+}
+
+fn describeCommitGraph(
+    repo: Repo,
+    cg_chain: *commit_graph.Chain,
+    target_oid: objects.Oid,
+    target_idx: u32,
+    args: []const []const u8,
+    abbrev: usize,
+    out: *std.Io.Writer,
+) !bool {
+    const ref_details = try repo.refsWithSymrefsFiltered(&.{"refs/tags"});
+    defer repo.freeRefDetails(ref_details);
+    if (ref_details.len == 0) return false;
+
+    var tag_by_oid: std.AutoHashMapUnmanaged(objects.Oid, DescribeTagRef) = .empty;
+    defer tag_by_oid.deinit(repo.allocator);
+    try tag_by_oid.ensureTotalCapacity(repo.allocator, std.math.cast(u32, ref_details.len) orelse return false);
+
+    for (ref_details) |ref| {
+        if (!std.mem.startsWith(u8, ref.name, "refs/tags/")) continue;
+        const short_name = ref.name[10..];
+        var commit_oid: objects.Oid = @splat(0);
+        var annotated = false;
+        if (ref.peeled_oid) |peeled| {
+            commit_oid = peeled;
+            annotated = true;
+        } else if ((try cg_chain.lookupIndex(repo.allocator, repo.io, repo.common, ref.oid)) != null) {
+            commit_oid = ref.oid;
+            annotated = false;
+        } else {
+            const obj = repo.object(ref.oid) catch continue;
+            defer repo.allocator.free(obj.data);
+            switch (obj.kind) {
+                .commit => {
+                    commit_oid = ref.oid;
+                    annotated = false;
+                },
+                .tag => {
+                    commit_oid = graph.peel(repo, ref.oid) catch continue;
+                    annotated = true;
+                },
+                .tree, .blob => continue,
+            }
+        }
+        if (tag_by_oid.getPtr(commit_oid)) |existing| {
+            if (annotated and !existing.annotated) {
+                existing.* = .{ .name = short_name, .tag_oid = ref.oid, .commit_oid = commit_oid, .annotated = true };
+            } else if (annotated and existing.annotated) {
+                const new_ts = try describeTagTimestamp(repo, ref.oid);
+                const old_ts = try describeTagTimestamp(repo, existing.tag_oid);
+                if (new_ts > old_ts or (new_ts == old_ts and std.mem.order(u8, short_name, existing.name) == .lt)) {
+                    existing.* = .{ .name = short_name, .tag_oid = ref.oid, .commit_oid = commit_oid, .annotated = true };
+                }
+            } else if (!annotated and !existing.annotated and std.mem.order(u8, short_name, existing.name) == .lt) {
+                existing.* = .{ .name = short_name, .tag_oid = ref.oid, .commit_oid = commit_oid, .annotated = false };
+            }
+        } else {
+            tag_by_oid.putAssumeCapacity(commit_oid, .{
+                .name = short_name,
+                .tag_oid = ref.oid,
+                .commit_oid = commit_oid,
+                .annotated = annotated,
+            });
+        }
+    }
+
+    if (tag_by_oid.count() == 0) return false;
+
+    if (tag_by_oid.get(target_oid)) |exact| {
+        try out.writeAll(exact.name);
+        if (has(args, "--long")) try out.print("-0-g{s}", .{objects.formatOid(target_oid)[0..abbrev]});
+        if (has(args, "--dirty") and try dirty(repo)) try out.writeAll("-dirty");
+        try out.writeByte('\n');
+        return true;
+    }
+
+    var visited: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer visited.deinit(repo.allocator);
+    var heap: std.ArrayList(DescribeHeapItem) = .empty;
+    defer heap.deinit(repo.allocator);
+
+    var fc: commit_graph.FastCommit = undefined;
+    if (!try cg_chain.loadFastInto(repo.io, target_idx, &fc)) return false;
+    try visited.put(repo.allocator, target_idx, {});
+    try describeHeapPush(repo.allocator, &heap, .{ .cg_idx = target_idx, .time = fc.committer_time });
+
+    const DescribeCandidate = struct {
+        tag: DescribeTagRef,
+        cg_idx: u32,
+    };
+    var candidates: [10]DescribeCandidate = @splat(.{
+        .tag = .{ .name = "", .tag_oid = @splat(0), .commit_oid = @splat(0), .annotated = false },
+        .cg_idx = 0,
+    });
+    var cand_count: usize = 0;
+    var first_found_pops: ?usize = null;
+    const max_search_pops: usize = 65_536;
+    var pops: usize = 0;
+
+    while (pops < max_search_pops) {
+        const top = describeHeapPop(&heap) orelse break;
+        pops += 1;
+        const oid = (try cg_chain.oidAt(repo.io, top.cg_idx)) orelse return false;
+        if (tag_by_oid.get(oid)) |tag_ref| {
+            if (cand_count < candidates.len) {
+                candidates[cand_count] = .{ .tag = tag_ref, .cg_idx = top.cg_idx };
+                cand_count += 1;
+                if (first_found_pops == null) first_found_pops = pops;
+            }
+            if (cand_count >= candidates.len) break;
+        }
+        if (first_found_pops) |fp| {
+            if (pops >= fp * 2 + 256) break;
+        }
+        if (!try cg_chain.loadFastInto(repo.io, top.cg_idx, &fc)) return false;
+        for (fc.parents[0..fc.parent_count]) |p_idx| {
+            const gop = try visited.getOrPut(repo.allocator, p_idx);
+            if (!gop.found_existing) {
+                var pfc: commit_graph.FastCommit = undefined;
+                if (!try cg_chain.loadFastInto(repo.io, p_idx, &pfc)) return false;
+                try describeHeapPush(repo.allocator, &heap, .{ .cg_idx = p_idx, .time = pfc.committer_time });
+            }
+        }
+    }
+
+    if (cand_count == 0) return false;
+
+    var best_idx: usize = 0;
+    var best_dist: usize = graph.max_commits;
+    var best_ts: i64 = std.math.minInt(i64);
+    var has_best_ts = false;
+
+    for (candidates[0..cand_count], 0..) |cand, ci| {
+        const ab = try graph.aheadBehindFast(repo.allocator, cg_chain, repo.io, cand.cg_idx, target_idx);
+        const dist: usize = ab.behind;
+        if (ci == 0 or dist < best_dist) {
+            best_idx = ci;
+            best_dist = dist;
+            has_best_ts = false;
+        } else if (dist == best_dist) {
+            const best_cand = candidates[best_idx].tag;
+            if (cand.tag.annotated and !best_cand.annotated) {
+                best_idx = ci;
+                has_best_ts = false;
+            } else if (cand.tag.annotated and best_cand.annotated) {
+                if (!has_best_ts) {
+                    best_ts = try describeTagTimestamp(repo, best_cand.tag_oid);
+                    has_best_ts = true;
+                }
+                const cand_ts = try describeTagTimestamp(repo, cand.tag.tag_oid);
+                if (cand_ts > best_ts or (cand_ts == best_ts and std.mem.order(u8, cand.tag.name, best_cand.name) == .lt)) {
+                    best_idx = ci;
+                    best_ts = cand_ts;
+                }
+            } else if (!cand.tag.annotated and !best_cand.annotated and std.mem.order(u8, cand.tag.name, best_cand.name) == .lt) {
+                best_idx = ci;
+            }
+        }
+    }
+
+    const winner = candidates[best_idx].tag;
+    try out.writeAll(winner.name);
+    if (best_dist != 0 or has(args, "--long")) {
+        try out.print("-{d}-g{s}", .{ best_dist, objects.formatOid(target_oid)[0..abbrev] });
+    }
+    if (has(args, "--dirty") and try dirty(repo)) try out.writeAll("-dirty");
+    try out.writeByte('\n');
+    return true;
+}
+
 pub fn describe(repo: Repo, args: []const []const u8, out: *std.Io.Writer) !void {
     var name: []const u8 = "HEAD";
     var abbrev: usize = 7;
@@ -85,6 +306,14 @@ pub fn describe(repo: Repo, args: []const []const u8, out: *std.Io.Writer) !void
         } else if (arg[0] != '-') name = arg;
     }
     const target_oid = try repo.resolve(name);
+    const peeled_target = try graph.peel(repo, target_oid);
+    if (repo.cg) |cg_chain| {
+        if (try cg_chain.lookupIndex(repo.allocator, repo.io, repo.common, peeled_target)) |target_idx| {
+            if (try describeCommitGraph(repo, cg_chain, peeled_target, target_idx, args, abbrev, out)) {
+                return;
+            }
+        }
+    }
     var cg = try graph.CommitGraph.build(repo, target_oid);
     defer cg.deinit(repo.allocator);
     const oid = cg.nodes[0].oid;
@@ -397,9 +626,10 @@ pub fn log(repo: Repo, args: []const []const u8, quote_path: bool, out: *std.Io.
             diff_flags.nul_terminated = true;
         } else if (std.mem.eql(u8, arg, "-M")) {
             diff_flags.detect_renames = true;
+        } else if (std.mem.eql(u8, arg, "--diff-merges=first-parent")) {
+            diff_flags.diff_merges_first_parent = true;
         } else if (std.mem.eql(u8, arg, "--no-color") or
             std.mem.eql(u8, arg, "--root") or
-            std.mem.eql(u8, arg, "--diff-merges=first-parent") or
             std.mem.eql(u8, arg, "--no-show-signature") or
             std.mem.eql(u8, arg, "--no-relative"))
         {
@@ -702,6 +932,54 @@ fn emitLogCommit(
     }
 }
 
+fn emitLogRangeMain(
+    repo: Repo,
+    oids: []const objects.Oid,
+    format: LogFormat,
+    custom_format: []const u8,
+    diff_flags: diff.LogDiffFlags,
+    pathspecs: *const diff.Pathspecs,
+    tree_cache: ?*diff.TreeByteCache,
+    out: *std.Io.Writer,
+) !void {
+    for (oids) |oid| {
+        try emitLogCommit(repo, oid, format, custom_format, diff_flags, pathspecs, tree_cache, out);
+    }
+}
+
+fn emitLogRangeBg(
+    repo: Repo,
+    oids: []const objects.Oid,
+    format: LogFormat,
+    custom_format: []const u8,
+    diff_flags: diff.LogDiffFlags,
+    pathspecs: *const diff.Pathspecs,
+    bg_out: *std.Io.Writer.Allocating,
+) !void {
+    var worker_packs: pack.Cache = .init;
+    defer worker_packs.deinit(repo.allocator, repo.io);
+    worker_packs.pack_subpath = repo.packs.pack_subpath;
+    const worker_repo: Repo = .{
+        .allocator = repo.allocator,
+        .io = repo.io,
+        .dir = repo.dir,
+        .git = repo.git,
+        .common = repo.common,
+        .packs = &worker_packs,
+        .cg = null,
+        .index_file = repo.index_file,
+        .is_bare = repo.is_bare,
+        .objects_dir = repo.objects_dir,
+        .alt_objects = repo.alt_objects,
+    };
+    var worker_tree_cache: diff.TreeByteCache = .{};
+    defer worker_tree_cache.deinit(repo.allocator);
+    const active_cache: ?*diff.TreeByteCache = if (diff_flags.any()) &worker_tree_cache else null;
+    for (oids) |oid| {
+        try emitLogCommit(worker_repo, oid, format, custom_format, diff_flags, pathspecs, active_cache, &bg_out.writer);
+    }
+}
+
 fn logFast(
     repo: Repo,
     cg: *commit_graph.Chain,
@@ -709,7 +987,7 @@ fn logFast(
     base_cg_idx: ?u32,
     limit: usize,
     since_time: ?i64,
-    format: anytype,
+    format: LogFormat,
     custom_format: []const u8,
     diff_flags: diff.LogDiffFlags,
     pathspecs: *const diff.Pathspecs,
@@ -724,6 +1002,9 @@ fn logFast(
     defer edges.deinit(repo.allocator);
     var heap: std.ArrayList(LogHeapItem) = .empty;
     defer heap.deinit(repo.allocator);
+    const batch_parallel = pathspecs.len == 0 and limit >= 16;
+    var collected_oids: std.ArrayList(objects.Oid) = .empty;
+    defer collected_oids.deinit(repo.allocator);
 
     var fc: commit_graph.FastCommit = undefined;
 
@@ -767,9 +1048,16 @@ fn logFast(
     var included_in_heap: usize = 1;
     var emitted: usize = 0;
     const max_pops = graph.max_commits * 2;
+    var walk_done = false;
     for (0..max_pops) |_| {
-        if (included_in_heap == 0 or emitted >= limit) return;
-        const item = logHeapPop(&heap) orelse return;
+        if (included_in_heap == 0 or emitted >= limit) {
+            walk_done = true;
+            break;
+        }
+        const item = logHeapPop(&heap) orelse {
+            walk_done = true;
+            break;
+        };
         const idx = item.idx;
         if (item.excluded) {
             if (nodes.items[idx].expanded_excluded) continue;
@@ -829,14 +1117,23 @@ fn logFast(
             const time_ok = if (since_time) |since| nodes.items[idx].time >= since else true;
             if (time_ok) {
                 const oid = (try cg.oidAt(repo.io, nodes.items[idx].cg_idx)) orelse return error.InvalidObject;
-                const should_emit = if (pathspecs.len == 0)
-                    true
-                else
-                    try diff.commitTouchesPathspecsCached(repo, oid, pathspecs, tree_cache);
-                if (should_emit) {
-                    try emitLogCommit(repo, oid, format, custom_format, diff_flags, pathspecs, tree_cache, out);
+                if (batch_parallel) {
+                    try collected_oids.append(repo.allocator, oid);
                     emitted += 1;
-                    if (emitted >= limit) return;
+                    if (emitted >= limit) {
+                        walk_done = true;
+                        break;
+                    }
+                } else {
+                    const should_emit = if (pathspecs.len == 0)
+                        true
+                    else
+                        try diff.commitTouchesPathspecsCached(repo, oid, pathspecs, tree_cache);
+                    if (should_emit) {
+                        try emitLogCommit(repo, oid, format, custom_format, diff_flags, pathspecs, tree_cache, out);
+                        emitted += 1;
+                        if (emitted >= limit) return;
+                    }
                 }
             }
             const p_start: usize = nodes.items[idx].parent_start;
@@ -873,7 +1170,31 @@ fn logFast(
             }
         }
     }
-    return error.TooManyCommits;
+    if (!walk_done) return error.TooManyCommits;
+    if (batch_parallel) {
+        const oids = collected_oids.items;
+        if (oids.len >= 16) {
+            const mid = oids.len / 2;
+            var bg_out: std.Io.Writer.Allocating = .init(repo.allocator);
+            defer bg_out.deinit();
+            var bg = repo.io.async(emitLogRangeBg, .{
+                repo,
+                oids[mid..],
+                format,
+                custom_format,
+                diff_flags,
+                pathspecs,
+                &bg_out,
+            });
+            const main_res = emitLogRangeMain(repo, oids[0..mid], format, custom_format, diff_flags, pathspecs, tree_cache, out);
+            const bg_res = bg.await(repo.io);
+            try main_res;
+            try bg_res;
+            try out.writeAll(bg_out.written());
+        } else {
+            try emitLogRangeMain(repo, oids, format, custom_format, diff_flags, pathspecs, tree_cache, out);
+        }
+    }
 }
 
 fn shortRefName(name: []const u8) []const u8 {

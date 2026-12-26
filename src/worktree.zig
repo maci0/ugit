@@ -517,6 +517,86 @@ pub fn indexBorrowed(repo: Repo) !BorrowedIndex {
     };
 }
 
+/// Reads only the root cache-tree OID from the index without allocating `Entry` structs.
+/// Returns `null` if the index is missing, has conflict stages, or lacks a valid root `TREE` extension.
+pub fn indexRootTreeOid(repo: Repo) !?objects.Oid {
+    const file = repo.openIndex() catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer file.close(repo.io);
+    const stat = try file.stat(repo.io);
+    if (stat.size > max_index_bytes) return error.InvalidIndex;
+    const file_len = std.math.cast(usize, stat.size) orelse return error.InvalidIndex;
+
+    var mm_opt: ?std.Io.File.MemoryMap = null;
+    if (@sizeOf(usize) >= 8 and file_len >= 65536) {
+        if (file.createMemoryMap(repo.io, .{
+            .len = file_len,
+            .protection = .{ .read = true, .write = false },
+            .populate = false,
+        })) |mm| {
+            if (@import("builtin").os.tag == .linux) {
+                _ = std.os.linux.madvise(mm.memory.ptr, mm.memory.len, std.os.linux.MADV.SEQUENTIAL);
+            }
+            mm_opt = mm;
+        } else |_| {}
+    }
+    defer if (mm_opt) |*mm| mm.destroy(repo.io);
+
+    const alloc_backing: []u8 = if (mm_opt == null) blk: {
+        const buf = try repo.allocator.alloc(u8, file_len);
+        errdefer repo.allocator.free(buf);
+        if (file_len > 0) {
+            const got = try file.readPositionalAll(repo.io, buf, 0);
+            if (got != file_len) return error.InvalidIndex;
+        }
+        break :blk buf;
+    } else &.{};
+    defer if (alloc_backing.len > 0) repo.allocator.free(alloc_backing);
+
+    const backing: []const u8 = if (mm_opt) |mm| mm.memory else alloc_backing;
+    if (backing.len < 32 or !std.mem.eql(u8, backing[0..4], "DIRC")) return error.InvalidIndex;
+    const version = readIntFast(u32, backing[4..8], .big);
+    if (version != 2 and version != 3) return error.UnsupportedIndexVersion;
+    const count = readIntFast(u32, backing[8..12], .big);
+    if (count > max_entries) return error.TooManyFiles;
+
+    const body_end = backing.len - 20;
+    var offset: usize = 12;
+    for (0..count) |_| {
+        if (offset > body_end or body_end - offset < 63) return error.InvalidIndex;
+        const flags = readIntFast(u16, backing[offset + 60 ..][0..2], .big);
+        if (((flags >> 12) & 3) != 0) return null;
+        const extra: usize = if ((flags & 0x4000) != 0) 2 else 0;
+        const name_start = offset + 62 + extra;
+        if (name_start >= body_end) return error.InvalidIndex;
+        const flag_len: usize = flags & 0x0fff;
+        const remaining = body_end - name_start;
+        const length = if (flag_len < 0x0fff) blk: {
+            if (flag_len >= remaining or backing[name_start + flag_len] != 0) return error.InvalidIndex;
+            break :blk flag_len;
+        } else std.mem.findScalar(u8, backing[name_start..body_end], 0) orelse return error.InvalidIndex;
+        const entry_size = 62 + extra + length + 1;
+        offset += (entry_size + 7) & ~@as(usize, 7);
+    }
+    if (offset > body_end) return error.InvalidIndex;
+
+    const max_index_extensions: usize = 64;
+    var ext_count: usize = 0;
+    while (ext_count < max_index_extensions and body_end - offset >= 8) : (ext_count += 1) {
+        const ext_sig = backing[offset..][0..4];
+        const ext_len = std.math.cast(usize, readIntFast(u32, backing[offset + 4 ..][0..4], .big)) orelse break;
+        const data_start = offset + 8;
+        if (ext_len > body_end - data_start) break;
+        if (std.mem.eql(u8, ext_sig, "TREE")) {
+            return parseRootCacheTree(backing[data_start..][0..ext_len], count);
+        }
+        offset = data_start + ext_len;
+    }
+    return null;
+}
+
 fn parseRootCacheTree(ext_data: []const u8, expected_entries: usize) ?objects.Oid {
     if (ext_data.len < 2 or ext_data[0] != 0) return null;
     const nl = std.mem.findScalarPos(u8, ext_data, 1, '\n') orelse return null;
@@ -1672,6 +1752,159 @@ fn modeFromStat(stat: std.Io.File.Stat) ?u32 {
     };
 }
 
+pub const FastStat = struct {
+    kind: std.Io.File.Kind,
+    mode: u32,
+    size: u64,
+    inode: u64,
+    mtime_sec: i64,
+    mtime_nsec: u32,
+};
+
+pub fn statFastInDir(io: std.Io, dir: std.Io.Dir, name: []const u8) !?FastStat {
+    if (@import("builtin").os.tag == .linux and name.len < 256) {
+        var name_buf: [256]u8 = undefined;
+        @memcpy(name_buf[0..name.len], name);
+        name_buf[name.len] = 0;
+        const name_z: [*:0]const u8 = name_buf[0..name.len :0];
+        var stx: std.os.linux.Statx = undefined;
+        const rc = std.os.linux.statx(
+            dir.handle,
+            name_z,
+            std.os.linux.AT.SYMLINK_NOFOLLOW,
+            .{ .TYPE = true, .MODE = true, .INO = true, .SIZE = true, .MTIME = true },
+            &stx,
+        );
+        switch (std.os.linux.errno(rc)) {
+            .SUCCESS => {
+                const file_type = stx.mode & std.os.linux.S.IFMT;
+                const kind: std.Io.File.Kind = switch (file_type) {
+                    std.os.linux.S.IFREG => .file,
+                    std.os.linux.S.IFLNK => .sym_link,
+                    std.os.linux.S.IFDIR => .directory,
+                    else => .unknown,
+                };
+                const mode: u32 = switch (kind) {
+                    .sym_link => 0o120000,
+                    .file => if ((stx.mode & 0o111) != 0) 0o100755 else 0o100644,
+                    .block_device, .character_device, .directory, .named_pipe, .unix_domain_socket, .whiteout, .door, .event_port, .unknown => 0,
+                };
+                return .{
+                    .kind = kind,
+                    .mode = mode,
+                    .size = stx.size,
+                    .inode = stx.ino,
+                    .mtime_sec = stx.mtime.sec,
+                    .mtime_nsec = stx.mtime.nsec,
+                };
+            },
+            .NOENT => return null,
+            .NOSYS, .INTR => {},
+            else => return error.InputOutput,
+        }
+    }
+    const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    const ns = stat.mtime.nanoseconds;
+    const sec: i64 = if (ns >= 0) @intCast(@divTrunc(@as(u96, @intCast(ns)), std.time.ns_per_s)) else -1;
+    const nsec: u32 = if (ns >= 0) @intCast(@rem(@as(u96, @intCast(ns)), std.time.ns_per_s)) else 0;
+    return .{
+        .kind = stat.kind,
+        .mode = modeFromStat(stat) orelse 0,
+        .size = stat.size,
+        .inode = stat.inode,
+        .mtime_sec = sec,
+        .mtime_nsec = nsec,
+    };
+}
+
+pub fn fastStatMatchesEntry(stat: FastStat, entry: Entry, mode: u32, index_mtime_ns: ?i96) bool {
+    if (!entry.has_stat) return false;
+    if (entry.mode != mode) return false;
+    if (stat.size != entry.file_size) return false;
+    if (entry.ino != 0 and @as(u32, @truncate(stat.inode)) != entry.ino) return false;
+    if (stat.mtime_sec < 0) return false;
+    if (stat.mtime_sec != @as(i64, entry.mtime_sec)) return false;
+    if (entry.mtime_nsec != 0 and stat.mtime_nsec != entry.mtime_nsec) return false;
+    const idx_ns = index_mtime_ns orelse return false;
+    if (idx_ns <= 0) return false;
+    const stat_ns: i96 = @as(i96, stat.mtime_sec) * std.time.ns_per_s + @as(i96, stat.mtime_nsec);
+    if (stat_ns >= idx_ns) return false;
+    if (entry.mtime_nsec == 0) {
+        const sec_end: i96 = (@as(i96, entry.mtime_sec) + 1) * std.time.ns_per_s;
+        return sec_end <= idx_ns;
+    }
+    return true;
+}
+
+pub noinline fn hashWorktreeEntry(io: std.Io, dir: std.Io.Dir, name: []const u8, stat: FastStat) !objects.Oid {
+    if (stat.kind == .sym_link) {
+        var link_buf: [4096]u8 = undefined;
+        const length = try dir.readLink(io, name, &link_buf);
+        return objects.hash(.blob, link_buf[0..length]);
+    }
+    const file = try dir.openFile(io, name, .{});
+    defer file.close(io);
+    return hashOpenFile(io, file, stat.size);
+}
+
+/// Returns a tracked-only worktree scanner parameterized by `Pathspecs` with a concrete
+/// `scanRange` function suitable for `std.Io.async`.
+pub fn TrackedScanner(comptime Pathspecs: type) type {
+    return struct {
+        /// Scans `entries` against the worktree using a cached `DirCache` and direct `statx`,
+        /// writing `' '` (clean), `'M'` (modified), `'T'` (typechange), or `'D'` (deleted) into `out_status[i]`.
+        /// Entries rejected by `pathspecs.matches(entry.path)` are skipped.
+        pub fn scanRange(
+            repo: Repo,
+            entries: []const Entry,
+            out_status: []u8,
+            index_mtime_ns: ?i96,
+            pathspecs: *const Pathspecs,
+        ) !void {
+            if (entries.len != out_status.len) return error.InvalidArguments;
+            var dir_cache = DirCache.init(repo);
+            defer dir_cache.deinit();
+
+            for (entries, 0..) |entry, i| {
+                if (pathspecs.len > 0 and !try pathspecs.matches(entry.path)) continue;
+                const p = dir_cache.resolveParent(entry.path) catch |err| switch (err) {
+                    error.FileNotFound, error.NotDir, error.SymLinkLoop => {
+                        out_status[i] = 'D';
+                        continue;
+                    },
+                    else => return err,
+                };
+                const stat = (try statFastInDir(repo.io, p.dir, p.name)) orelse {
+                    out_status[i] = 'D';
+                    continue;
+                };
+                if (stat.mode == 0) {
+                    out_status[i] = 'D';
+                    continue;
+                }
+                const mode = stat.mode;
+                if ((mode & 0o170000) != (entry.mode & 0o170000)) {
+                    out_status[i] = 'T';
+                    continue;
+                }
+                if (mode != entry.mode) {
+                    out_status[i] = 'M';
+                    continue;
+                }
+                if ((stat.kind == .file or stat.kind == .sym_link) and fastStatMatchesEntry(stat, entry, mode, index_mtime_ns)) {
+                    out_status[i] = ' ';
+                    continue;
+                }
+                const oid = try hashWorktreeEntry(repo.io, p.dir, p.name, stat);
+                out_status[i] = if (std.mem.eql(u8, &oid, &entry.oid)) ' ' else 'M';
+            }
+        }
+    };
+}
+
 /// Inspects a worktree entry using a shared `DirCache` and optional index mtime for stat-cache hits.
 /// When `entry.has_stat` matches `(mode, mtime, size, ino)` and is strictly older than `index_mtime_ns`,
 /// returns `entry.oid` without opening or hashing the file.
@@ -1680,17 +1913,18 @@ pub fn inspectEntry(repo: Repo, dir_cache: *DirCache, entry: Entry, index_mtime_
         error.FileNotFound, error.NotDir, error.SymLinkLoop => return .{ .mode = null, .oid = null },
         else => return err,
     };
-    const stat = p.dir.statFile(repo.io, p.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => return .{ .mode = null, .oid = null },
-        else => return err,
-    };
-    const mode = modeFromStat(stat) orelse return .{ .mode = null, .oid = null };
+    const stat = (try statFastInDir(repo.io, p.dir, p.name)) orelse return .{ .mode = null, .oid = null };
+    if (stat.mode == 0) return .{ .mode = null, .oid = null };
+    const mode = stat.mode;
     if (stat.kind == .sym_link) {
+        if (fastStatMatchesEntry(stat, entry, mode, index_mtime_ns)) {
+            return .{ .mode = mode, .oid = entry.oid };
+        }
         var buf: [4096]u8 = undefined;
         const length = try p.dir.readLink(repo.io, p.name, &buf);
         return .{ .mode = mode, .oid = try objects.hash(.blob, buf[0..length]) };
     }
-    if (statMatchesEntry(stat, entry, mode, index_mtime_ns)) {
+    if (fastStatMatchesEntry(stat, entry, mode, index_mtime_ns)) {
         return .{ .mode = mode, .oid = entry.oid };
     }
     const file = try p.dir.openFile(repo.io, p.name, .{});
