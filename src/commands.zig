@@ -2678,24 +2678,43 @@ fn writePathOpts(out: *std.Io.Writer, path: []const u8, quote_path: bool, quote_
 }
 
 fn latestTaggedCommit(repo: Repo, out: *std.Io.Writer) !void {
-    const refs = try repo.refs();
-    defer repo.freeRefs(refs);
+    const refs = try repo.refsWithSymrefsFiltered(&.{"refs/tags"});
+    defer repo.freeRefDetails(refs);
     var selected: ?objects.Oid = null;
     var selected_name: []const u8 = "";
     var timestamp: i64 = std.math.minInt(i64);
     var header: graph.CommitHeader = undefined;
+    var fc: @import("commit_graph.zig").FastCommit = undefined;
     for (refs) |ref| {
         if (!std.mem.startsWith(u8, ref.name, "refs/tags/")) continue;
-        const peeled = try graph.peelObject(repo, ref.oid);
-        defer repo.allocator.free(peeled.object.data);
-        try graph.parseCommitHeader(peeled.object.data, &header);
+        var commit_oid: objects.Oid = @splat(0);
+        var commit_time: i64 = 0;
+        var resolved = false;
+        if (repo.cg) |cg| {
+            const candidate = ref.peeled_oid orelse ref.oid;
+            if (try cg.lookupIndex(repo.allocator, repo.io, repo.common, candidate)) |cg_idx| {
+                if (try cg.loadFastInto(repo.io, cg_idx, &fc)) {
+                    commit_oid = candidate;
+                    commit_time = fc.committer_time;
+                    resolved = true;
+                }
+            }
+        }
+        if (!resolved) {
+            const peeled = graph.peelObject(repo, ref.oid) catch continue;
+            defer repo.allocator.free(peeled.object.data);
+            if (peeled.object.kind != .commit) continue;
+            try graph.parseCommitHeader(peeled.object.data, &header);
+            commit_oid = peeled.oid;
+            commit_time = header.committer_time;
+        }
         const better = selected == null or
-            header.committer_time > timestamp or
-            (header.committer_time == timestamp and std.mem.order(u8, ref.name, selected_name) == .lt);
+            commit_time > timestamp or
+            (commit_time == timestamp and std.mem.order(u8, ref.name, selected_name) == .lt);
         if (better) {
-            selected = peeled.oid;
+            selected = commit_oid;
             selected_name = ref.name;
-            timestamp = header.committer_time;
+            timestamp = commit_time;
         }
     }
     if (selected) |oid| try out.print("{s}\n", .{objects.formatOid(oid)});

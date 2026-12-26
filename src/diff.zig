@@ -3457,6 +3457,84 @@ pub fn commitTouchesPathspecs(repo: Repo, commit_oid: objects.Oid, pathspecs: *c
     return commitTouchesPathspecsCached(repo, commit_oid, pathspecs, null);
 }
 
+const LiteralEntry = struct {
+    mode: u32,
+    oid: objects.Oid,
+};
+
+fn isSimpleLiteralPathspec(pathspecs: *const Pathspecs) ?[]const u8 {
+    if (pathspecs.len != 1 or pathspecs.has_exclude) return null;
+    const spec = pathspecs.items[0];
+    if (spec.exclude or spec.icase or spec.pattern.len == 0) return null;
+    if (spec.pattern[spec.pattern.len - 1] == '/') return null;
+    if (std.mem.findAny(u8, spec.pattern, "*?[\\") != null) return null;
+    return spec.pattern;
+}
+
+fn lookupLiteralTreeEntry(
+    repo: Repo,
+    root_tree_oid: objects.Oid,
+    path: []const u8,
+    tree_cache: ?*TreeByteCache,
+) !?LiteralEntry {
+    var cur_tree = root_tree_oid;
+    var parts = std.mem.splitScalar(u8, path, '/');
+    var depth: usize = 0;
+    while (parts.next()) |part| {
+        depth += 1;
+        if (depth > worktree.DirCache.max_depth) return error.PathTooDeep;
+        const is_last = parts.peek() == null;
+        const loaded: TreeByteCache.Loaded = if (tree_cache) |cache|
+            try cache.getOrLoad(repo, cur_tree, null)
+        else
+            .{ .bytes = try loadTreeBytes(repo, cur_tree), .owned = true, .pinned_slot = null };
+        defer if (loaded.owned) repo.allocator.free(loaded.bytes);
+
+        var cursor: usize = 0;
+        var found: ?LiteralEntry = null;
+        while (try nextTreeEntry(loaded.bytes, &cursor)) |ent| {
+            if (std.mem.eql(u8, ent.name, part)) {
+                found = .{ .mode = ent.mode, .oid = ent.oid };
+                break;
+            }
+            // Git trees are sorted with a virtual '/' on directories, so once ent.name > part
+            // and doesn't share a prefix that could order after part, we can stop early.
+            if (ent.name.len > 0 and part.len > 0 and ent.name[0] > part[0]) break;
+        }
+        const entry = found orelse return null;
+        if (is_last) return entry;
+        if (entry.mode != 0o40000) return null;
+        cur_tree = entry.oid;
+    }
+    return null;
+}
+
+/// Returns true iff `right_tree_oid` modifies at least one path matching `pathspecs` relative to `left_tree_oid`.
+pub fn treesTouchPathspecsCached(
+    repo: Repo,
+    left_tree_oid: ?objects.Oid,
+    right_tree_oid: objects.Oid,
+    pathspecs: *const Pathspecs,
+    tree_cache: ?*TreeByteCache,
+) !bool {
+    if (pathspecs.len == 0) return true;
+    if (left_tree_oid) |left| {
+        if (std.mem.eql(u8, &left, &right_tree_oid)) return false;
+    }
+    if (isSimpleLiteralPathspec(pathspecs)) |literal_path| {
+        const right_ent = try lookupLiteralTreeEntry(repo, right_tree_oid, literal_path, tree_cache);
+        const left_ent: ?LiteralEntry = if (left_tree_oid) |left|
+            try lookupLiteralTreeEntry(repo, left, literal_path, tree_cache)
+        else
+            null;
+        if (left_ent == null and right_ent == null) return false;
+        const l = left_ent orelse return true;
+        const r = right_ent orelse return true;
+        return l.mode != r.mode or !std.mem.eql(u8, &l.oid, &r.oid);
+    }
+    return diffTreeObjectsImpl(repo, left_tree_oid, right_tree_oid, pathspecs, null, tree_cache);
+}
+
 /// Returns true iff `commit_oid` modifies at least one path matching `pathspecs` relative to its first parent.
 pub fn commitTouchesPathspecsCached(
     repo: Repo,
@@ -3474,7 +3552,7 @@ pub fn commitTouchesPathspecsCached(
     else
         null;
 
-    return diffTreeObjectsImpl(repo, parent_tree_oid, header.tree, pathspecs, null, tree_cache);
+    return treesTouchPathspecsCached(repo, parent_tree_oid, header.tree, pathspecs, tree_cache);
 }
 
 pub const LogDiffMode = enum {

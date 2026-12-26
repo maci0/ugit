@@ -1115,9 +1115,12 @@ fn logFast(
             if (nodes.items[idx].color == .excluded) continue;
             included_in_heap -= 1;
             const time_ok = if (since_time) |since| nodes.items[idx].time >= since else true;
+            const p_start: usize = nodes.items[idx].parent_start;
+            const p_count: usize = nodes.items[idx].parent_count;
+            var treesame_parent: ?u32 = null;
             if (time_ok) {
-                const oid = (try cg.oidAt(repo.io, nodes.items[idx].cg_idx)) orelse return error.InvalidObject;
                 if (batch_parallel) {
+                    const oid = (try cg.oidAt(repo.io, nodes.items[idx].cg_idx)) orelse return error.InvalidObject;
                     try collected_oids.append(repo.allocator, oid);
                     emitted += 1;
                     if (emitted >= limit) {
@@ -1127,19 +1130,40 @@ fn logFast(
                 } else {
                     const should_emit = if (pathspecs.len == 0)
                         true
-                    else
-                        try diff.commitTouchesPathspecsCached(repo, oid, pathspecs, tree_cache);
+                    else blk: {
+                        const commit_tree = (try cg.treeOidAt(repo.io, nodes.items[idx].cg_idx)) orelse return error.InvalidObject;
+                        if (p_count > 1) {
+                            // Git default history simplification: if a merge is TREESAME to any parent
+                            // on the pathspecs, skip emitting the merge and follow only that parent.
+                            for (0..p_count) |p_i| {
+                                const p_cg = edges.items[p_start + p_i];
+                                const p_tree = (try cg.treeOidAt(repo.io, p_cg)) orelse return error.InvalidObject;
+                                if (!try diff.treesTouchPathspecsCached(repo, p_tree, commit_tree, pathspecs, tree_cache)) {
+                                    treesame_parent = p_cg;
+                                    break;
+                                }
+                            }
+                            break :blk treesame_parent == null;
+                        }
+                        const parent_tree: ?objects.Oid = if (p_count > 0)
+                            (try cg.treeOidAt(repo.io, edges.items[p_start])) orelse return error.InvalidObject
+                        else
+                            null;
+                        break :blk try diff.treesTouchPathspecsCached(repo, parent_tree, commit_tree, pathspecs, tree_cache);
+                    };
                     if (should_emit) {
+                        const oid = (try cg.oidAt(repo.io, nodes.items[idx].cg_idx)) orelse return error.InvalidObject;
                         try emitLogCommit(repo, oid, format, custom_format, diff_flags, pathspecs, tree_cache, out);
                         emitted += 1;
                         if (emitted >= limit) return;
                     }
                 }
             }
-            const p_start: usize = nodes.items[idx].parent_start;
-            const p_count: usize = nodes.items[idx].parent_count;
             for (0..p_count) |p_i| {
                 const parent_cg = edges.items[p_start + p_i];
+                if (treesame_parent) |ts_p| {
+                    if (parent_cg != ts_p) continue;
+                }
                 if (cg_to_node.get(parent_cg) != null) continue;
                 if (nodes.items.len >= graph.max_commits) return error.TooManyCommits;
                 if (!try cg.loadFastInto(repo.io, parent_cg, &fc)) return error.InvalidObject;
@@ -1285,6 +1309,37 @@ fn refCommitterTime(repo: Repo, ref: Repo.RefDetail) !?i64 {
         else => return err,
     };
     return hdr.committer_time;
+}
+
+fn refCreatorTime(repo: Repo, ref: Repo.RefDetail) !?i64 {
+    if (ref.peeled_oid != null) {
+        const obj = repo.object(ref.oid) catch |err| switch (err) {
+            error.UnknownObject, error.InvalidObject => return null,
+            else => return err,
+        };
+        defer repo.allocator.free(obj.data);
+        if (obj.kind == .tag) {
+            return tagTimestamp(obj.data) catch 0;
+        }
+        return null;
+    }
+    if (try repo.commitGraphLookup(ref.oid)) |meta| {
+        return meta.committer_time;
+    }
+    const obj = repo.object(ref.oid) catch |err| switch (err) {
+        error.UnknownObject, error.InvalidObject => return null,
+        else => return err,
+    };
+    defer repo.allocator.free(obj.data);
+    return switch (obj.kind) {
+        .tag => tagTimestamp(obj.data) catch 0,
+        .commit => blk: {
+            var hdr: graph.CommitHeader = undefined;
+            graph.parseCommitHeader(obj.data, &hdr) catch break :blk null;
+            break :blk hdr.committer_time;
+        },
+        .tree, .blob => null,
+    };
 }
 
 fn formatRefAtom(
@@ -1470,7 +1525,7 @@ pub fn tags(repo: Repo, args: []const []const u8, out: *std.Io.Writer) !void {
     }
 
     const is_moonraker_tag_mode = (if (format_spec) |fs| std.mem.eql(u8, fs, ref_format) else false) or
-        contains != null or merged != null or sort_mode == .creatordate_desc;
+        contains != null or merged != null;
 
     if (!is_moonraker_tag_mode) {
         const limit: usize = if (has_count and count != 0) count else Repo.max_refs;
@@ -1491,7 +1546,7 @@ pub fn tags(repo: Repo, args: []const []const u8, out: *std.Io.Writer) !void {
         const ref_details = try repo.refsWithSymrefsFiltered(active_prefixes);
         defer repo.freeRefDetails(ref_details);
         const emit_count = @min(limit, ref_details.len);
-        if (sort_mode == .committerdate_desc) {
+        if (sort_mode == .committerdate_desc or sort_mode == .creatordate_desc) {
             const EntryWithTime = struct {
                 ref: Repo.RefDetail,
                 time: ?i64,
@@ -1499,7 +1554,10 @@ pub fn tags(repo: Repo, args: []const []const u8, out: *std.Io.Writer) !void {
             var filtered = try std.ArrayList(EntryWithTime).initCapacity(repo.allocator, ref_details.len);
             defer filtered.deinit(repo.allocator);
             for (ref_details) |ref| {
-                const ts = try refCommitterTime(repo, ref);
+                const ts = if (sort_mode == .creatordate_desc)
+                    try refCreatorTime(repo, ref)
+                else
+                    try refCommitterTime(repo, ref);
                 filtered.appendAssumeCapacity(.{ .ref = ref, .time = ts });
             }
             std.mem.sort(EntryWithTime, filtered.items, {}, struct {
@@ -1510,8 +1568,9 @@ pub fn tags(repo: Repo, args: []const []const u8, out: *std.Io.Writer) !void {
                     return std.mem.order(u8, a.ref.name, b.ref.name) == .lt;
                 }
             }.less);
+            const has_committer_time = sort_mode == .committerdate_desc;
             for (filtered.items[0..emit_count]) |item| {
-                try writeFormattedRef(repo, cfg, item.ref, true, item.time, spec, out);
+                try writeFormattedRef(repo, cfg, item.ref, has_committer_time, if (has_committer_time) item.time else null, spec, out);
             }
         } else {
             var already_sorted = true;

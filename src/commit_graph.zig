@@ -4,7 +4,7 @@ const std = @import("std");
 const objects = @import("objects.zig");
 
 pub const max_layers: usize = 64;
-pub const max_parents: usize = 64;
+pub const max_parents: usize = 128;
 pub const max_chain_commits: u32 = 16_000_000;
 const max_chunk_count: usize = 32;
 const max_layer_bytes: u64 = 4 * 1024 * 1024 * 1024;
@@ -90,6 +90,16 @@ pub const Chain = struct {
     page_tags: [page_cache_slots]PageTag = @splat(.{}),
 
     pub const init: Chain = .{};
+
+    /// Upgrades all loaded commit-graph layers to memory-mapped I/O immediately.
+    pub fn ensureMmap(self: *Chain, io: std.Io) void {
+        for (self.layers.items) |*layer| {
+            if (layer.mmap == null and !layer.mmap_attempted) {
+                layer.read_count = lazy_mmap_threshold;
+                layer.maybeUpgradeMmap(io);
+            }
+        }
+    }
 
     pub fn deinit(self: *Chain, allocator: std.mem.Allocator, io: std.Io) void {
         if (self.pages) |buf| {
@@ -315,6 +325,26 @@ pub const Chain = struct {
         const layer = &self.layers.items[loc.layer_idx];
         const entry_offset = @as(u64, loc.local_idx) * 20;
         const pos = try std.math.add(u64, layer.oidl_offset, entry_offset);
+        if (layer.mmap) |mm| {
+            const off_usize = std.math.cast(usize, pos) orelse return error.InvalidCommitGraph;
+            if (off_usize > mm.memory.len or mm.memory.len - off_usize < 20) {
+                return error.InvalidCommitGraph;
+            }
+            return mm.memory[off_usize..][0..20].*;
+        }
+        var oid: objects.Oid = undefined;
+        const got = try layer.file.readPositionalAll(io, &oid, pos);
+        if (got != oid.len) return error.InvalidCommitGraph;
+        return oid;
+    }
+
+    /// Reads the 20-byte root tree OID from `CDAT[0..20]` at `global_idx`, or `null` if out of range.
+    pub fn treeOidAt(self: *Chain, io: std.Io, global_idx: u32) !?objects.Oid {
+        const loc = self.locateGlobalIndex(global_idx) orelse return null;
+        const layer = &self.layers.items[loc.layer_idx];
+        if (layer.mmap == null) layer.maybeUpgradeMmap(io);
+        const entry_offset = @as(u64, loc.local_idx) * 36;
+        const pos = try std.math.add(u64, layer.cdat_offset, entry_offset);
         if (layer.mmap) |mm| {
             const off_usize = std.math.cast(usize, pos) orelse return error.InvalidCommitGraph;
             if (off_usize > mm.memory.len or mm.memory.len - off_usize < 20) {

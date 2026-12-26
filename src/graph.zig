@@ -6,7 +6,7 @@ const commit_graph = @import("commit_graph.zig");
 const objects = @import("objects.zig");
 const Oid = objects.Oid;
 pub const max_commits: usize = 4_000_000;
-pub const max_parents: usize = 64;
+pub const max_parents: usize = 128;
 
 pub const Commit = struct {
     tree: Oid,
@@ -243,6 +243,13 @@ fn resolveRevFast(cg: *commit_graph.Chain, io: std.Io, start_idx: u32, ops: []co
     return (try cg.oidAt(io, cur_idx)) orelse return error.InvalidCommitGraph;
 }
 
+fn lookupCommitGraphIndex(repo: Repo, cg: *commit_graph.Chain, oid: Oid) !?u32 {
+    if (try cg.lookupIndex(repo.allocator, repo.io, repo.common, oid)) |idx| return idx;
+    const peeled = peel(repo, oid) catch return null;
+    if (std.mem.eql(u8, &peeled, &oid)) return null;
+    return cg.lookupIndex(repo.allocator, repo.io, repo.common, peeled);
+}
+
 /// Resolves a revision with optional iterative `~[N]`, `^[N]`, and `^{commit}` suffixes.
 pub fn resolveRev(repo: Repo, input: []const u8) !objects.Oid {
     const first_op = std.mem.findAny(u8, input, "~^") orelse return repo.resolve(input);
@@ -252,7 +259,7 @@ pub fn resolveRev(repo: Repo, input: []const u8) !objects.Oid {
 
     var current = try repo.resolve(input[0..first_op]);
     if (repo.cg) |cg| {
-        if (try cg.lookupIndex(repo.allocator, repo.io, repo.common, current)) |start_idx| {
+        if (try lookupCommitGraphIndex(repo, cg, current)) |start_idx| {
             if (resolveRevFast(cg, repo.io, start_idx, ops)) |oid| {
                 return oid;
             } else |err| switch (err) {
@@ -340,6 +347,29 @@ pub fn reachable(repo: Repo, start: Oid) ![]Oid {
     return pending.toOwnedSlice(repo.allocator);
 }
 
+fn firstParentSpineReaches(
+    cg: *commit_graph.Chain,
+    io: std.Io,
+    desc_fc: *const commit_graph.FastCommit,
+    anc_idx: u32,
+    anc_gen: u32,
+) !bool {
+    var cur = desc_fc.*;
+    const max_spine_steps: usize = 131_072;
+    var steps: usize = 0;
+    while (steps < max_spine_steps) : (steps += 1) {
+        if (cur.parent_count == 0) return false;
+        const p0 = cur.parents[0];
+        if (p0 == anc_idx) return true;
+        if (steps == 512) cg.ensureMmap(io);
+        if (!try cg.loadFastInto(io, p0, &cur)) return error.InvalidCommitGraph;
+        if (anc_gen > 0 and cur.generation > 0 and (cur.generation < anc_gen or (cur.generation == anc_gen and anc_gen < 0x3fffffff))) {
+            return false;
+        }
+    }
+    return false;
+}
+
 pub fn containsFast(
     allocator: std.mem.Allocator,
     cg: *commit_graph.Chain,
@@ -358,18 +388,24 @@ pub fn containsFast(
         return false;
     }
 
+    if (try firstParentSpineReaches(cg, io, &cur_fc, anc_idx, anc_gen)) {
+        return true;
+    }
+
     var seen: FastU32Map = .empty;
     defer seen.deinit(allocator);
-    var pending: std.ArrayList(u32) = .empty;
-    defer pending.deinit(allocator);
+    var stack: std.ArrayList(u32) = .empty;
+    defer stack.deinit(allocator);
 
     try seen.put(allocator, desc_idx, 1);
-    try pending.append(allocator, desc_idx);
+    try stack.append(allocator, desc_idx);
 
     var first_loaded = true;
-    var cursor: usize = 0;
-    while (cursor < pending.items.len) : (cursor += 1) {
-        const cur_idx = pending.items[cursor];
+    var visited: usize = 0;
+    while (stack.pop()) |cur_idx| {
+        visited += 1;
+        if (visited > max_commits) return error.TooManyCommits;
+        if (visited == 64) cg.ensureMmap(io);
         if (first_loaded) {
             first_loaded = false;
         } else {
@@ -378,12 +414,15 @@ pub fn containsFast(
         if (anc_gen > 0 and cur_fc.generation > 0 and (cur_fc.generation < anc_gen or (cur_fc.generation == anc_gen and anc_gen < 0x3fffffff))) {
             continue;
         }
-        for (cur_fc.parents[0..cur_fc.parent_count]) |parent_idx| {
+        var pi: usize = cur_fc.parent_count;
+        while (pi > 0) {
+            pi -= 1;
+            const parent_idx = cur_fc.parents[pi];
             if (parent_idx == anc_idx) return true;
             if (seen.get(parent_idx) != null) continue;
-            if (pending.items.len >= max_commits) return error.TooManyCommits;
+            if (seen.count >= max_commits) return error.TooManyCommits;
             try seen.put(allocator, parent_idx, 1);
-            try pending.append(allocator, parent_idx);
+            try stack.append(allocator, parent_idx);
         }
     }
     return false;
@@ -391,8 +430,8 @@ pub fn containsFast(
 
 pub fn contains(repo: Repo, ancestor: Oid, descendant: Oid) !bool {
     if (repo.cg) |cg| {
-        if (try cg.lookupIndex(repo.allocator, repo.io, repo.common, ancestor)) |anc_idx| {
-            if (try cg.lookupIndex(repo.allocator, repo.io, repo.common, descendant)) |desc_idx| {
+        if (try lookupCommitGraphIndex(repo, cg, ancestor)) |anc_idx| {
+            if (try lookupCommitGraphIndex(repo, cg, descendant)) |desc_idx| {
                 if (containsFast(repo.allocator, cg, repo.io, anc_idx, desc_idx)) |res| {
                     return res;
                 } else |err| switch (err) {
@@ -817,8 +856,8 @@ pub fn aheadBehindFast(
 /// in a single bounded two-color timestamp-ordered walk.
 pub fn aheadBehind(repo: Repo, left: Oid, right: Oid) !AheadBehind {
     if (repo.cg) |cg| {
-        if (try cg.lookupIndex(repo.allocator, repo.io, repo.common, left)) |left_idx| {
-            if (try cg.lookupIndex(repo.allocator, repo.io, repo.common, right)) |right_idx| {
+        if (try lookupCommitGraphIndex(repo, cg, left)) |left_idx| {
+            if (try lookupCommitGraphIndex(repo, cg, right)) |right_idx| {
                 if (aheadBehindFast(repo.allocator, cg, repo.io, left_idx, right_idx)) |res| {
                     return res;
                 } else |err| switch (err) {
@@ -1206,6 +1245,15 @@ pub fn mergeBaseFast(
     if (!try cg.loadFastInto(io, right_idx, &right_fc)) return error.InvalidCommitGraph;
 
     if (left_fc.generation > 0 and right_fc.generation > 0) {
+        if (left_fc.generation < right_fc.generation) {
+            if (try firstParentSpineReaches(cg, io, &right_fc, left_idx, left_fc.generation)) {
+                return (try cg.oidAt(io, left_idx)) orelse return error.InvalidCommitGraph;
+            }
+        } else if (right_fc.generation < left_fc.generation) {
+            if (try firstParentSpineReaches(cg, io, &left_fc, right_idx, right_fc.generation)) {
+                return (try cg.oidAt(io, right_idx)) orelse return error.InvalidCommitGraph;
+            }
+        }
         return mergeBaseFastWalk(true, allocator, cg, io, left_idx, &left_fc, right_idx, &right_fc) catch |err| switch (err) {
             error.MissingGeneration => mergeBaseFastWalk(false, allocator, cg, io, left_idx, &left_fc, right_idx, &right_fc),
             else => return err,
@@ -1218,8 +1266,8 @@ pub fn mergeBaseFast(
 /// picking the newest `committer_time` on ties, or `null` if their histories are disjoint.
 pub fn mergeBase(repo: Repo, left_input: Oid, right_input: Oid) !?Oid {
     if (repo.cg) |cg| {
-        if (try cg.lookupIndex(repo.allocator, repo.io, repo.common, left_input)) |left_idx| {
-            if (try cg.lookupIndex(repo.allocator, repo.io, repo.common, right_input)) |right_idx| {
+        if (try lookupCommitGraphIndex(repo, cg, left_input)) |left_idx| {
+            if (try lookupCommitGraphIndex(repo, cg, right_input)) |right_idx| {
                 if (mergeBaseFast(repo.allocator, cg, repo.io, left_idx, right_idx)) |res| {
                     return res;
                 } else |err| switch (err) {
