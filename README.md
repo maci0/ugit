@@ -13,7 +13,7 @@ No Git subprocess, libgit2, libc, curl, or other runtime helper is used.
 - **Supported & omitted Git features (with rationale):** [docs/FEATURES.md](docs/FEATURES.md)
 - **Side-by-side benchmarks vs system Git (Top 10 monorepos):** [docs/BENCHMARKS.md](docs/BENCHMARKS.md)
 - **Command contract & input bounds:** [docs/CONTRACT.md](docs/CONTRACT.md)
-- **Coding standard & safety review:** [AGENTS.md](AGENTS.md), [docs/MISRA-REVIEW.md](docs/MISRA-REVIEW.md), [docs/VERIFICATION.md](docs/VERIFICATION.md)
+- **Coding standard & safety review:** [AGENTS.md](AGENTS.md), [docs/MISRA-REVIEW.md](docs/MISRA-REVIEW.md)
 
 ![ugit vs System Git across Top 10 Largest Active Git Monorepos](docs/assets/top10_megarepos_speedup.svg)
 
@@ -55,16 +55,24 @@ This project does not install that alias or change printer services.
 
 ## Verify
 
+The lint command needs the checker revision that CI uses:
+
 ```sh
-zig fmt --check build.zig tests.zig src
+git clone https://github.com/maci0/misra-zig .scratch/misra-zig
+git -C .scratch/misra-zig checkout 0f1747715d55ba9fbeb5d40e622f6fd9fd521e96
+```
+
+```sh
+zig fmt --check build.zig build.zig.zon tests.zig src
 zig test tests.zig -target x86_64-linux-musl -Odebug
 zig test tests.zig -target x86_64-linux-musl -Osafe
-zig run -Odebug ../../misra-zig/tools/misra_lint.zig -- --root tests.zig build.zig tests.zig src/*.zig
+zig run -Odebug .scratch/misra-zig/tools/misra_lint.zig -- --root tests.zig build.zig tests.zig src/*.zig
 zig build
 python tests/conformance.py
 ```
 
 The conformance test needs Python 3 and Git as an oracle and fixture server.
+Run it without `GIT_*` variables: its Git processes inherit the environment.
 It creates owned temporary repositories under `.scratch`, binds HTTP only to
 localhost, clears `PATH` for ugit, and removes its fixtures afterwards. It checks
 read results and exit statuses, filtered clone and lazy blobs, incremental

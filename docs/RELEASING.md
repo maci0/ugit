@@ -4,9 +4,9 @@ CI uses the checksum-pinned official Zig 0.17.1 Linux toolchain and actions
 pinned to full commit IDs. The MISRA checker is pinned to the same public
 `maci0/misra-zig` revision used for the initial review.
 
-Every push to `main` and pull request runs formatting, ShellCheck, packaging
+Every push to `main`, pull request, `v*` tag and manual run does formatting, ShellCheck, packaging
 validator tests, MISRA reachability/lint, and the unit/conformance suite in
-`debug`, `safe` and `small` modes. Two static `small` profiles are built:
+`debug`, `safe` and `fast` modes. Two static `fast` profiles are built:
 
 - `x86_64-linux-musl`, baseline CPU.
 - `arm-linux-musleabihf`, Cortex-A7 hard-float ABI.

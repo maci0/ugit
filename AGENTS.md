@@ -1,8 +1,8 @@
 # Zig 0.17 coding standard
 
-Normative rules copied from the user’s [MISRA-Zig standard](https://github.com/maci0/misra-zig/blob/0f1747715d55ba9fbeb5d40e622f6fd9fd521e96/AGENTS.md). The source repository also contains the referenced handbook and examples. Project-specific checks follow the rules below.
+Normative rules copied from the user’s [MISRA-Zig standard](https://github.com/maci0/misra-zig/blob/0f1747715d55ba9fbeb5d40e622f6fd9fd521e96/AGENTS.md). Paths to the standard's tooling, handbook and examples below refer to that source repository. ugit-specific scope and checks are at the end of this file.
 
-Rules inspired by MISRA C, applied to Zig 0.17.0. Seven groups. The rules are the ones named below, not the whole of MISRA C, and the ids are MISRA C:2025 numbers. `docs/misra-c-2025.md` places every C:2025 guideline: adopted here, rejected by the compiler, without a Zig counterpart, or left out, with the reason. Worked do and don't samples are in `docs/misra-zig-handbook.md`. Names and whitespace follow the Zig 0.17 language reference style guide: `zig fmt` is the formatter and it has no config file.
+Rules inspired by MISRA C, applied to Zig 0.17.0. Seven groups. The rules are the ones named below, not the whole of MISRA C, and the ids are MISRA C:2025 numbers. [`docs/misra-c-2025.md`](https://github.com/maci0/misra-zig/blob/0f1747715d55ba9fbeb5d40e622f6fd9fd521e96/docs/misra-c-2025.md) in that source repository places every C:2025 guideline: adopted here, rejected by the compiler, without a Zig counterpart, or left out, with the reason. Worked do and don't samples are in that repository's [`docs/misra-zig-handbook.md`](https://github.com/maci0/misra-zig/blob/0f1747715d55ba9fbeb5d40e622f6fd9fd521e96/docs/misra-zig-handbook.md). Names and whitespace follow the Zig 0.17 language reference style guide: `zig fmt` is the formatter and it has no config file.
 
 A safety check in Debug or ReleaseSafe is not compliance. ReleaseFast and ReleaseSmall delete those checks, and the same operation becomes illegal behavior. Guard the input, or call a function that returns an error. Do not use `@setRuntimeSafety(false)` to quiet a check.
 
@@ -104,7 +104,7 @@ fn lenOf(p: ?[]const u8) usize {
 
 `[*c]T` and `allowzero` stay in the file that talks to C. Convert to `[]T` or `?*T` there. Coercing a `[*c]T` of address 0 to `*T` is a safety-checked fault in Debug and illegal behavior in ReleaseFast. A union that holds one of several values is `union(enum)`, and its payload is read through a `switch` capture or after a test of the tag. A bare `union` is not used. Reading a field other than the stored one is illegal behavior in ReleaseFast, tagged or not. `extern union` and `packed union` are for a C header or a register layout, in the file that talks to it.
 
-A pointer to one object type is not cast to a pointer to another; a value is reinterpreted with `@bitCast`. `@ptrCast` to an `extern` or `packed` type is the one expression that overlays a struct on bytes, and only after `slice.len >= @sizeOf(T)`. `@alignCast` follows an alignment test. `@intFromPtr` and `@ptrFromInt` are not a cast between two pointee types. `headerOf` in `docs/examples/compliant.zig` is that check.
+A pointer to one object type is not cast to a pointer to another; a value is reinterpreted with `@bitCast`. `@ptrCast` to an `extern` or `packed` type is the one expression that overlays a struct on bytes, and only after `slice.len >= @sizeOf(T)`. `@alignCast` follows an alignment test. `@intFromPtr` and `@ptrFromInt` are not a cast between two pointee types. `headerOf` in the source standard's [`docs/examples/compliant.zig`](https://github.com/maci0/misra-zig/blob/0f1747715d55ba9fbeb5d40e622f6fd9fd521e96/docs/examples/compliant.zig) is that check.
 
 ## 3. Memory and other resources
 
