@@ -27,6 +27,112 @@ def checked(argv, *, env=None, input_bytes=None):
     return result.stdout
 
 
+def compare_at(binary, target, *argv):
+    expected = run(['git', '-C', target, *argv])
+    actual = run([binary, '-C', target, *argv])
+    assert (expected.returncode, expected.stdout) == (actual.returncode, actual.stdout), (argv, expected, actual)
+
+
+def make_history(directory):
+    """Five commits: docs/new.md arrives with the last one, tag v1.1.0 is the boundary of a clone with depth 2."""
+    source = directory / 'history'
+    checked(['git', 'init', '-b', 'main', source])
+    checked(['git', '-C', source, 'config', 'user.name', 'Fixture'])
+    checked(['git', '-C', source, 'config', 'user.email', 'fixture@example.invalid'])
+    (source / 'src').mkdir()
+    (source / 'docs').mkdir()
+    (source / 'docs/old.md').write_text('excluded\n')
+    revisions = []
+    for revision in range(5):
+        (source / 'src/main.txt').write_text(f'version {revision}\n')
+        if revision == 4:
+            (source / 'docs/new.md').write_text('new\n')
+        checked(['git', '-C', source, 'add', '.'])
+        checked(['git', '-C', source, 'commit', '-m', f'version {revision}'])
+        revisions.append(checked(['git', '-C', source, 'rev-parse', 'HEAD']).decode().strip())
+    checked(['git', '-C', source, 'tag', '-a', 'v1.1.0', revisions[3], '-m', 'boundary'])
+    checked(['git', 'clone', '--bare', source, directory / 'history.git'])
+    return source, revisions
+
+
+def check_shallow(binary, target):
+    describe = ('describe', '--always', '--tags', '--long', '--dirty', '--abbrev=8')
+    commands = [
+        ('rev-list', 'HEAD', '--count'),
+        describe,
+        ('merge-base', '--is-ancestor', 'v1.1.0', 'HEAD'),
+        ('log', 'v1.1.0..HEAD', f'--format={LOG_FORMAT}', '--max-count=100'),
+        ('log', '--oneline', '--stat', '--no-color', '-n', '100'),
+        ('show', '--no-color', '--stat', '--patch', '--pretty=tformat:%h %ad %s', '--date=iso-strict', 'v1.1.0', '--'),
+        ('status', '--porcelain', '-b'),
+        ('rev-parse', '--verify', '--quiet', 'v1.1.0~1'),
+    ]
+    for command in commands:
+        compare_at(binary, target, *command)
+    checked([binary, '-C', target, 'fsck', '--full'])
+    return len(commands) + 1
+
+
+def check_sparse(binary, source, revisions, target, cone):
+    checked(['git', 'clone', source, target])
+    checked(['git', '-C', target, 'config', 'user.name', 'Fixture'])
+    checked(['git', '-C', target, 'config', 'user.email', 'fixture@example.invalid'])
+    if cone:
+        checked(['git', '-C', target, 'sparse-checkout', 'set', '--cone', 'src'])
+    else:
+        checked(['git', '-C', target, 'sparse-checkout', 'set', '--no-cone', '/*', '!/docs/'])
+
+    def unchanged(*paths):
+        assert not (target / 'docs').exists()
+        flags = checked(['git', '-C', target, 'ls-files', '-v']).decode().splitlines()
+        assert [line[2:] for line in flags if line[0] == 'S'] == list(paths), flags
+        for command in (('status', '--porcelain'), ('status', '--porcelain', '-b', '--untracked-files=no'),
+                        ('describe', '--always', '--tags', '--long', '--dirty'), ('diff', '--name-status', 'HEAD'),
+                        ('diff', '--stat', 'HEAD~1'), ('diff', '--quiet')):
+            compare_at(binary, target, *command)
+
+    unchanged('docs/new.md', 'docs/old.md')
+    checked([binary, '-C', target, 'checkout', '-q', '--', '.'])
+    unchanged('docs/new.md', 'docs/old.md')
+    checked([binary, '-C', target, 'reset', '--hard', revisions[1]])
+    unchanged('docs/old.md')
+    checked([binary, '-C', target, 'reset', '--hard', revisions[4]])
+    unchanged('docs/new.md', 'docs/old.md')
+    checked([binary, '-C', target, 'checkout', '-b', 'topic', revisions[2]])
+    unchanged('docs/old.md')
+    checked([binary, '-C', target, 'checkout', 'main'])
+    (target / 'src/added.txt').write_text('added\n')
+    checked([binary, '-C', target, 'add', '-A'])
+    checked([binary, '-C', target, 'commit', '-m', 'add beside the excluded files'])
+    unchanged('docs/new.md', 'docs/old.md')
+    assert checked(['git', '-C', target, 'show', '--name-status', '--format=', 'HEAD']) == b'A\tsrc/added.txt\n'
+    checked([binary, '-C', target, 'checkout', 'topic'])
+    (target / 'src/topic.txt').write_text('topic\n')
+    checked([binary, '-C', target, 'add', '-A'])
+    checked([binary, '-C', target, 'commit', '-m', 'topic'])
+    checked([binary, '-C', target, 'merge', '--no-ff', 'main'])
+    unchanged('docs/new.md', 'docs/old.md')
+    assert (target / 'src/added.txt').exists()
+    (target / 'src/topic.txt').write_text('stashed\n')
+    checked([binary, '-C', target, 'stash', 'push', '-m', 'work'])
+    checked([binary, '-C', target, 'stash', 'pop'])
+    assert (target / 'src/topic.txt').read_text() == 'stashed\n'
+    assert not (target / 'docs').exists()
+    checked([binary, '-C', target, 'checkout', '-q', '--', '.'])
+
+    # A file that exists although it is excluded is compared again.
+    (target / 'docs').mkdir()
+    (target / 'docs/old.md').write_text('edited\n')
+    compare_at(binary, target, 'status', '--porcelain')
+    (target / 'docs/old.md').unlink()
+    (target / 'docs').rmdir()
+    checked(['git', '-C', target, 'update-index', '--assume-unchanged', 'src/main.txt'])
+    (target / 'src/main.txt').write_text('assumed unchanged\n')
+    for command in (('status', '--porcelain'), ('diff', '--stat', 'HEAD~1'), ('describe', '--always', '--tags', '--long', '--dirty')):
+        compare_at(binary, target, *command)
+    return 60
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--binary', type=Path, default=ROOT / 'zig-out/bin/ugit')
@@ -312,6 +418,12 @@ def main():
         compare('rev-parse', '--abbrev-ref', 'HEAD')
         checked([binary, '-C', repo, 'fsck', '--full'])
         total += 4
+        history, revisions = make_history(directory)
+        shallow = directory / 'shallow'
+        checked(['git', 'clone', '--depth', '2', '--branch', 'main', history.as_uri(), shallow])
+        total += check_shallow(binary, shallow)
+        total += check_sparse(binary, history, revisions, directory / 'sparse', cone=False)
+        total += check_sparse(binary, history, revisions, directory / 'sparse-cone', cone=True)
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 self.backend()
@@ -380,6 +492,18 @@ def main():
             checked([binary, '-C', destination, 'clean', '-fd'])
             assert not (destination / 'untracked.zig').exists()
             assert (destination / 'nested/.git').is_dir()
+            # The new commit returns to file contents from before the shallow boundary.
+            history_url = f'http://127.0.0.1:{server.server_port}/history.git'
+            checked(['git', '-C', shallow, 'remote', 'set-url', 'origin', history_url])
+            (history / 'src/main.txt').write_text('version 0\n')
+            checked(['git', '-C', history, 'commit', '-am', 'back to version 0'])
+            checked(['git', '-C', history, 'push', directory / 'history.git', 'main'])
+            checked([binary, '-C', shallow, 'fetch', 'origin', '--prune'])
+            compare_at(binary, shallow, 'rev-list', '--left-right', '--count', 'HEAD...origin/main')
+            checked([binary, '-C', shallow, 'pull', '--progress'])
+            assert (shallow / 'src/main.txt').read_text() == 'version 0\n'
+            checked(['git', '-C', shallow, 'fsck', '--full'])
+            total += check_shallow(binary, shallow) + 2
             original_config = (destination / '.git/config').read_bytes()
             original_head = checked(['git', '-C', destination, 'rev-parse', 'HEAD'])
             head_path = destination / '.git/HEAD'

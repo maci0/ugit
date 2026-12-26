@@ -16,6 +16,8 @@ git: std.Io.Dir,
 common: std.Io.Dir,
 packs: *pack.Cache,
 cg: ?*commit_graph.Chain = null,
+/// Sorted commits whose parents this repository lacks; see `isShallow`.
+shallow: []const objects.Oid = &.{},
 index_file: ?[]const u8 = null,
 is_bare: bool = false,
 objects_dir: ?std.Io.Dir = null,
@@ -282,12 +284,19 @@ pub fn openWithOptions(
         allocator.destroy(alts);
     };
 
+    const shallow = try loadShallow(allocator, io, common);
+    errdefer allocator.free(shallow);
+
     const packs = try allocator.create(pack.Cache);
     errdefer allocator.destroy(packs);
     packs.* = .init;
     if (objects_dir != null) packs.pack_subpath = "pack";
-    const cg = try allocator.create(commit_graph.Chain);
-    cg.* = .init;
+    // The commit-graph records the parents that a shallow repository lacks, so Git ignores it there too.
+    const cg: ?*commit_graph.Chain = if (shallow.len == 0) blk: {
+        const chain = try allocator.create(commit_graph.Chain);
+        chain.* = .init;
+        break :blk chain;
+    } else null;
     return .{
         .allocator = allocator,
         .io = io,
@@ -296,11 +305,45 @@ pub fn openWithOptions(
         .common = common,
         .packs = packs,
         .cg = cg,
+        .shallow = shallow,
         .index_file = opts.index_file_env,
         .is_bare = is_bare,
         .objects_dir = objects_dir,
         .alt_objects = alt_objects,
     };
+}
+
+/// Reads the sorted boundary commits of a shallow repository; empty for a full one. Caller frees the slice.
+fn loadShallow(allocator: std.mem.Allocator, io: std.Io, common: std.Io.Dir) ![]objects.Oid {
+    const bytes = common.readFileAlloc(io, "shallow", allocator, .limited(max_file_bytes)) catch |err| switch (err) {
+        error.FileNotFound => return allocator.alloc(objects.Oid, 0),
+        else => return err,
+    };
+    defer allocator.free(bytes);
+    var list: std.ArrayList(objects.Oid) = .empty;
+    errdefer list.deinit(allocator);
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (line.len == 0) continue;
+        if (list.items.len >= max_refs) return error.TooManyRefs;
+        try list.append(allocator, try objects.parseOid(line));
+    }
+    std.mem.sort(objects.Oid, list.items, {}, struct {
+        fn less(_: void, a: objects.Oid, b: objects.Oid) bool {
+            return std.mem.order(u8, &a, &b) == .lt;
+        }
+    }.less);
+    return list.toOwnedSlice(allocator);
+}
+
+/// True for a commit whose parents were left out by a shallow clone or fetch.
+pub fn isShallow(self: Repo, oid: objects.Oid) bool {
+    return std.sort.binarySearch(objects.Oid, self.shallow, oid, struct {
+        fn order(key: objects.Oid, item: objects.Oid) std.math.Order {
+            return std.mem.order(u8, &key, &item);
+        }
+    }.order) != null;
 }
 
 pub fn openIndex(self: Repo) !std.Io.File {
@@ -336,6 +379,7 @@ pub fn close(self: Repo) void {
         cg.deinit(self.allocator, self.io);
         self.allocator.destroy(cg);
     }
+    self.allocator.free(self.shallow);
     self.packs.deinit(self.allocator, self.io);
     self.allocator.destroy(self.packs);
     if (self.alt_objects) |alts| {

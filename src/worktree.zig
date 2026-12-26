@@ -6,6 +6,7 @@ const diff = @import("diff.zig");
 const graph = @import("graph.zig");
 const objects = @import("objects.zig");
 const pack = @import("pack.zig");
+const sparse = @import("sparse.zig");
 
 pub const max_entries: usize = 2_000_000;
 pub const max_index_bytes: usize = 256 * 1024 * 1024;
@@ -15,6 +16,11 @@ inline fn readIntFast(comptime T: type, bytes: *const [@sizeOf(T)]u8, comptime e
     const v: T = @bitCast(vec);
     return if (@import("builtin").cpu.arch.endian() == endian) v else @byteSwap(v);
 }
+
+const assume_valid_flag: u16 = 0x8000;
+const extended_flag: u16 = 0x4000;
+const skip_worktree_flag: u16 = 0x4000;
+const known_extended_flags: u16 = 0x6000;
 
 pub const Entry = struct {
     path: []const u8,
@@ -31,6 +37,22 @@ pub const Entry = struct {
     file_size: u32 = 0,
     has_stat: bool = false,
     stage: u2 = 0,
+    /// Skip-worktree and intent-to-add bits of an index v3 entry.
+    extended_flags: u16 = 0,
+    assume_valid: bool = false,
+
+    pub fn skipWorktree(self: Entry) bool {
+        return (self.extended_flags & skip_worktree_flag) != 0;
+    }
+
+    pub fn setSkipWorktree(self: *Entry, skip: bool) void {
+        if (skip) self.extended_flags |= skip_worktree_flag else self.extended_flags &= ~skip_worktree_flag;
+    }
+
+    /// True when Git takes the file as unchanged without looking at it.
+    pub fn ignoresWorktree(self: Entry) bool {
+        return self.assume_valid or self.skipWorktree();
+    }
 };
 
 pub const IndexData = struct {
@@ -305,6 +327,8 @@ pub fn indexWithMeta(repo: Repo) !IndexData {
 
         const flag_len: usize = flags & 0x0fff;
         const remaining = body_end - name_start;
+        const extended_flags: u16 = if (extra == 0) 0 else std.mem.readInt(u16, bytes[offset + 62 ..][0..2], .big);
+        if ((extended_flags & ~known_extended_flags) != 0) return error.InvalidIndex;
         const length = if (flag_len < 0x0fff) blk: {
             if (flag_len >= remaining or bytes[name_start + flag_len] != 0) return error.InvalidIndex;
             break :blk flag_len;
@@ -342,11 +366,14 @@ pub fn indexWithMeta(repo: Repo) !IndexData {
             .file_size = file_size,
             .has_stat = has_stat,
             .stage = stage,
+            .extended_flags = extended_flags,
+            .assume_valid = (flags & assume_valid_flag) != 0,
         });
         const entry_size = 62 + extra + length + 1;
         offset += (entry_size + 7) & ~@as(usize, 7);
     }
     if (offset > body_end) return error.InvalidIndex;
+    try sparse.clearPresent(repo, entries.items);
     return .{
         .entries = try entries.toOwnedSlice(repo.allocator),
         .mtime_ns = stat.mtime.nanoseconds,
@@ -450,6 +477,8 @@ pub fn indexBorrowed(repo: Repo) !BorrowedIndex {
 
         const flag_len: usize = flags & 0x0fff;
         const remaining = body_end - name_start;
+        const extended_flags: u16 = if (extra == 0) 0 else readIntFast(u16, backing[offset + 62 ..][0..2], .big);
+        if ((extended_flags & ~known_extended_flags) != 0) return error.InvalidIndex;
         const length = if (flag_len < 0x0fff) blk: {
             if (flag_len >= remaining or backing[name_start + flag_len] != 0) return error.InvalidIndex;
             break :blk flag_len;
@@ -486,11 +515,14 @@ pub fn indexBorrowed(repo: Repo) !BorrowedIndex {
             .file_size = file_size,
             .has_stat = has_stat,
             .stage = stage,
+            .extended_flags = extended_flags,
+            .assume_valid = (flags & assume_valid_flag) != 0,
         });
         const entry_size = 62 + extra + length + 1;
         offset += (entry_size + 7) & ~@as(usize, 7);
     }
     if (offset > body_end) return error.InvalidIndex;
+    try sparse.clearPresent(repo, entries.items);
     var root_tree_oid: ?objects.Oid = null;
     if (!has_conflict_stage) {
         const max_index_extensions: usize = 64;
@@ -1975,7 +2007,7 @@ pub noinline fn hashWorktreeEntry(io: std.Io, dir: std.Io.Dir, name: []const u8,
 pub fn TrackedScanner(comptime Pathspecs: type) type {
     return struct {
         /// Scans `entries` against the worktree using a cached `DirCache` and direct `statx`,
-        /// writing `' '` (clean), `'M'` (modified), `'T'` (typechange), or `'D'` (deleted) into `out_status[i]`.
+        /// writing `' '` (clean or not compared), `'M'` (modified), `'T'` (typechange), or `'D'` (deleted) into `out_status[i]`.
         /// Entries rejected by `pathspecs.matches(entry.path)` are skipped.
         pub fn scanRange(
             repo: Repo,
@@ -1990,6 +2022,10 @@ pub fn TrackedScanner(comptime Pathspecs: type) type {
 
             for (entries, 0..) |entry, i| {
                 if (pathspecs.len > 0 and !try pathspecs.matches(entry.path)) continue;
+                if (entry.ignoresWorktree()) {
+                    out_status[i] = ' ';
+                    continue;
+                }
                 const p = dir_cache.resolveParent(entry.path) catch |err| switch (err) {
                     error.FileNotFound, error.NotDir, error.SymLinkLoop => {
                         out_status[i] = 'D';
@@ -2028,7 +2064,14 @@ pub fn TrackedScanner(comptime Pathspecs: type) type {
 /// Inspects a worktree entry using a shared `DirCache` and optional index mtime for stat-cache hits.
 /// When `entry.has_stat` matches `(mode, mtime, size, ino)` and is strictly older than `index_mtime_ns`,
 /// returns `entry.oid` without opening or hashing the file.
+/// A skip-worktree or assume-valid entry counts as unchanged.
 pub fn inspectEntry(repo: Repo, dir_cache: *DirCache, entry: Entry, index_mtime_ns: ?i96) !EntryInspection {
+    if (entry.ignoresWorktree()) return .{ .mode = entry.mode, .oid = entry.oid };
+    return inspectFile(repo, dir_cache, entry, index_mtime_ns);
+}
+
+/// `inspectEntry` for a caller about to overwrite the file: looks at it whatever the index flags say.
+pub fn inspectFile(repo: Repo, dir_cache: *DirCache, entry: Entry, index_mtime_ns: ?i96) !EntryInspection {
     const p = dir_cache.resolveParent(entry.path) catch |err| switch (err) {
         error.FileNotFound, error.NotDir, error.SymLinkLoop => return .{ .mode = null, .oid = null },
         else => return err,
@@ -2128,7 +2171,11 @@ pub fn writeIndex(repo: Repo, entries: []const Entry, lock: std.Io.File) !void {
     defer dir_cache.deinit();
 
     var file_header: [12]u8 = undefined;
-    @memcpy(file_header[0..8], "DIRC\x00\x00\x00\x02");
+    const version: u32 = for (entries) |entry| {
+        if (entry.extended_flags != 0) break 3;
+    } else 2;
+    @memcpy(file_header[0..4], "DIRC");
+    std.mem.writeInt(u32, file_header[4..8], version, .big);
     const count = std.math.cast(u32, entries.len) orelse return error.TooManyFiles;
     std.mem.writeInt(u32, file_header[8..12], count, .big);
     try writer.writeAll(&file_header);
@@ -2173,12 +2220,20 @@ pub fn writeIndex(repo: Repo, entries: []const Entry, lock: std.Io.File) !void {
         std.mem.writeInt(u32, header[24..28], entry.mode, .big);
         @memcpy(header[40..60], &entry.oid);
         const length = std.math.cast(u16, @min(entry.path.len, 0xfff)) orelse return error.UnsafeTreePath;
-        const flags: u16 = (@as(u16, entry.stage) << 12) | length;
+        const extended = entry.extended_flags != 0;
+        var flags: u16 = (@as(u16, entry.stage) << 12) | length;
+        if (entry.assume_valid) flags |= assume_valid_flag;
+        if (extended) flags |= extended_flag;
         std.mem.writeInt(u16, header[60..62], flags, .big);
 
         try writer.writeAll(&header);
+        if (extended) {
+            var extra: [2]u8 = undefined;
+            std.mem.writeInt(u16, &extra, entry.extended_flags, .big);
+            try writer.writeAll(&extra);
+        }
         try writer.writeAll(entry.path);
-        const entry_len = 62 + entry.path.len + 1;
+        const entry_len = @as(usize, if (extended) 64 else 62) + entry.path.len + 1;
         const pad = (8 - (entry_len % 8)) % 8;
         try writer.writeAll(zeros[0 .. 1 + pad]);
     }

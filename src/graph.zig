@@ -147,6 +147,19 @@ pub fn parseCommit(data: []const u8) !Commit {
     return result;
 }
 
+/// `parseCommitHeader` for the commit `oid`, without the parents that a shallow repository lacks.
+pub fn parseHeaderOf(repo: Repo, oid: Oid, data: []const u8, out: *CommitHeader) !void {
+    try parseCommitHeader(data, out);
+    if (repo.isShallow(oid)) out.parent_count = 0;
+}
+
+/// `parseCommit` for the commit `oid`, without the parents that a shallow repository lacks.
+pub fn parseCommitOf(repo: Repo, oid: Oid, data: []const u8) !Commit {
+    var result = try parseCommit(data);
+    if (repo.isShallow(oid)) result.parent_count = 0;
+    return result;
+}
+
 /// Peels tags to the target commit and returns both the commit OID and its loaded object.
 /// Caller frees `result.object.data` with `repo.allocator`.
 pub fn peelObject(repo: Repo, start: Oid) !PeeledObject {
@@ -190,7 +203,7 @@ pub fn loadCommitHeader(repo: Repo, oid: Oid, out: *CommitHeader) !void {
     const object = try repo.object(oid);
     defer repo.allocator.free(object.data);
     if (object.kind != .commit) return error.NotCommit;
-    try parseCommitHeader(object.data, out);
+    try parseHeaderOf(repo, oid, object.data, out);
 }
 
 /// Peels tags to the target commit and loads its header, using the commit-graph
@@ -206,7 +219,7 @@ pub fn peelCommitHeader(repo: Repo, start: Oid, out: *CommitHeader) !Oid {
     }
     const peeled = try peelObject(repo, start);
     defer repo.allocator.free(peeled.object.data);
-    try parseCommitHeader(peeled.object.data, out);
+    try parseHeaderOf(repo, peeled.oid, peeled.object.data, out);
     return peeled.oid;
 }
 
@@ -1651,6 +1664,34 @@ test "commit parser validates parent fields and borrows metadata" {
     try std.testing.expectEqualStrings("subject\n\nbody\n", parsed.message);
     try std.testing.expectError(error.InvalidCommit, parseCommit("author broken\n\nmessage"));
     try std.testing.expectError(error.InvalidCommit, parseCommit("tree 0000000000000000000000000000000000000000\nauthor Test <test@example.invalid> 100 UTC\ncommitter Test <test@example.invalid> 123 +0000\n\nsubject\n"));
+}
+
+test "a shallow boundary commit has no parents" {
+    const boundary: Oid = @splat(0x11);
+    const newer: Oid = @splat(0x22);
+    const data = "tree 1111111111111111111111111111111111111111\n" ++
+        "parent 3333333333333333333333333333333333333333\n" ++
+        "author Test <test@example.invalid> 100 +0000\n" ++
+        "committer Test <test@example.invalid> 456 +0000\n\nsubject\n";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, ".git");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git/HEAD", .data = "ref: refs/heads/main\n" });
+    // Out of order: the lookup needs sorted commits.
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git/shallow", .data = "ffffffffffffffffffffffffffffffffffffffff\n1111111111111111111111111111111111111111\n" });
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(io, &path_buf);
+    const repo = try Repo.open(std.testing.allocator, io, path_buf[0..path_len]);
+    defer repo.close();
+    try std.testing.expect(repo.cg == null);
+    try std.testing.expectEqual(@as(usize, 0), (try parseCommitOf(repo, boundary, data)).parent_count);
+    try std.testing.expectEqual(@as(usize, 1), (try parseCommitOf(repo, newer, data)).parent_count);
+    var header: CommitHeader = undefined;
+    try parseHeaderOf(repo, boundary, data, &header);
+    try std.testing.expectEqual(@as(usize, 0), header.parent_count);
+    try parseHeaderOf(repo, newer, data, &header);
+    try std.testing.expectEqual(@as(usize, 1), header.parent_count);
 }
 
 test "parseCommitHeader extracts tree, parents, and committer_time without scanning body" {

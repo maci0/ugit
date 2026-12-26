@@ -8,6 +8,7 @@ const objects = @import("objects.zig");
 const worktree = @import("worktree.zig");
 const ignore = @import("ignore.zig");
 const config = @import("config.zig");
+const sparse = @import("sparse.zig");
 
 fn oidEqual(a: objects.Oid, b: objects.Oid) bool {
     return std.mem.eql(u8, &a, &b);
@@ -105,30 +106,52 @@ fn copyStatMeta(dst: *worktree.Entry, src: worktree.Entry) void {
     dst.has_stat = src.has_stat;
 }
 
-pub fn reset(repo: Repo, oid: objects.Oid, hard: bool, update_head: bool) !void {
-    var lock_buf: [4096]u8 = undefined;
-    const lock_path = try repo.indexLockPath(&lock_buf);
-    const idx_dir = repo.indexBaseDir();
-    const index_lock = try idx_dir.createFile(repo.io, lock_path, .{ .exclusive = true });
-    defer index_lock.close(repo.io);
-    var installed_index = false;
-    defer if (!installed_index) idx_dir.deleteFile(repo.io, lock_path) catch |err| std.log.err("remove index lock: {s}", .{@errorName(err)});
-    const previous_head = repo.resolve("HEAD") catch |err| switch (err) {
-        error.UnknownRef => @as(objects.Oid, @splat(0)),
+fn sameContent(a: worktree.Entry, b: worktree.Entry) bool {
+    return a.mode == b.mode and oidEqual(a.oid, b.oid);
+}
+
+fn unchanged(prev: worktree.Entry, entry: worktree.Entry) bool {
+    return sameContent(prev, entry) and prev.skipWorktree() == entry.skipWorktree();
+}
+
+/// True when `entry` stays out of the worktree. Without sparse checkout, skip-worktree was set by hand;
+/// Git then leaves the file alone only while its content in the index stays the same.
+fn staysOut(is_sparse: bool, prev: worktree.Entry, entry: worktree.Entry) bool {
+    return entry.skipWorktree() and (is_sparse or sameContent(prev, entry));
+}
+
+fn requireBlob(repo: Repo, oid: objects.Oid) !void {
+    const object = try blob(repo, oid);
+    defer repo.allocator.free(object.data);
+    if (object.kind != .blob) return error.InvalidTree;
+}
+
+fn removeFile(repo: Repo, dir_cache: *worktree.DirCache, path: []const u8) !void {
+    const p = dir_cache.resolveParent(path) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return,
         else => return err,
     };
-    const commit_oid = try graph.peel(repo, oid);
-    const target = try worktree.tree(repo, commit_oid);
-    defer worktree.free(repo, target);
+    p.dir.deleteFile(repo.io, p.name) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
+    pruneEmptyParents(repo, path);
+}
+
+/// Changes the worktree from the current index to `target` (sorted by path) and writes `target` as the
+/// new index through `index_lock`. Unless `hard`, fails before the first change if that would lose local
+/// changes. Files that the sparse checkout excludes are removed or not written.
+pub fn applyTree(repo: Repo, target: []worktree.Entry, hard: bool, index_lock: std.Io.File) !void {
     const old_idx = try worktree.indexWithMeta(repo);
     defer worktree.free(repo, old_idx.entries);
     const old = old_idx.entries;
     ensureSorted(old);
+    const is_sparse = try sparse.carryFlags(repo, target, old);
 
     var dir_cache = worktree.DirCache.init(repo);
     defer dir_cache.deinit();
 
-    // Pass 1: verify every referenced blob and check worktree conflicts before changing any file.
+    // Pass 1: verify every needed blob and check worktree conflicts before changing any file.
     {
         var ti: usize = 0;
         var oi: usize = 0;
@@ -143,48 +166,47 @@ pub fn reset(repo: Repo, oid: objects.Oid, hard: bool, update_head: bool) !void 
             switch (cmp) {
                 .lt => {
                     const entry = target[ti];
-                    const object = try blob(repo, entry.oid);
-                    defer repo.allocator.free(object.data);
-                    if (object.kind != .blob) return error.InvalidTree;
+                    ti += 1;
+                    if (entry.skipWorktree()) continue;
+                    try requireBlob(repo, entry.oid);
                     if (!hard) {
-                        const inspected = try worktree.inspectEntry(repo, &dir_cache, entry, null);
+                        const inspected = try worktree.inspectFile(repo, &dir_cache, entry, null);
                         if (inspected.oid != null) return error.UntrackedConflict;
                     }
-                    ti += 1;
                 },
                 .gt => {
                     const prev = old[oi];
+                    oi += 1;
                     if (!hard) {
-                        const inspected = try worktree.inspectEntry(repo, &dir_cache, prev, old_idx.mtime_ns);
+                        const inspected = try worktree.inspectFile(repo, &dir_cache, prev, old_idx.mtime_ns);
                         if (inspected.oid) |actual| {
                             if (!oidEqual(actual, prev.oid)) return error.WorktreeConflict;
                         }
                     }
-                    oi += 1;
                 },
                 .eq => {
-                    const entry = target[ti];
+                    const entry = &target[ti];
                     const prev = old[oi];
-                    if (!hard and oidEqual(prev.oid, entry.oid) and prev.mode == entry.mode) {
-                        copyStatMeta(&target[ti], prev);
-                    } else {
-                        const object = try blob(repo, entry.oid);
-                        defer repo.allocator.free(object.data);
-                        if (object.kind != .blob) return error.InvalidTree;
-                        if (!hard) {
-                            const inspected = try worktree.inspectEntry(repo, &dir_cache, prev, old_idx.mtime_ns);
-                            const actual = inspected.oid orelse return error.WorktreeConflict;
-                            if (!oidEqual(actual, prev.oid)) return error.WorktreeConflict;
-                        }
-                    }
                     ti += 1;
                     oi += 1;
+                    if (!hard and unchanged(prev, entry.*)) {
+                        copyStatMeta(entry, prev);
+                        continue;
+                    }
+                    const stays_out = staysOut(is_sparse, prev, entry.*);
+                    if (!stays_out) try requireBlob(repo, entry.oid);
+                    if (!hard) {
+                        const inspected = try worktree.inspectFile(repo, &dir_cache, prev, old_idx.mtime_ns);
+                        if (inspected.oid) |actual| {
+                            if (!oidEqual(actual, prev.oid)) return error.WorktreeConflict;
+                        } else if (!stays_out and !prev.skipWorktree()) return error.WorktreeConflict;
+                    }
                 },
             }
         }
     }
 
-    // Pass 2: remove files present in old index but absent from target tree.
+    // Pass 2: remove files that leave the index or the sparse checkout.
     var removed_any = false;
     {
         var ti: usize = 0;
@@ -198,21 +220,17 @@ pub fn reset(repo: Repo, oid: objects.Oid, hard: bool, update_head: bool) !void 
             switch (cmp) {
                 .lt => ti += 1,
                 .eq => {
+                    const prev = old[oi];
+                    if (is_sparse and target[ti].skipWorktree() and !prev.skipWorktree()) {
+                        try removeFile(repo, &dir_cache, prev.path);
+                        removed_any = true;
+                    }
                     ti += 1;
                     oi += 1;
                 },
                 .gt => {
-                    const prev = old[oi];
+                    try removeFile(repo, &dir_cache, old[oi].path);
                     oi += 1;
-                    const p = dir_cache.resolveParent(prev.path) catch |err| switch (err) {
-                        error.FileNotFound, error.NotDir => continue,
-                        else => return err,
-                    };
-                    p.dir.deleteFile(repo.io, p.name) catch |err| switch (err) {
-                        error.FileNotFound => {},
-                        else => return err,
-                    };
-                    pruneEmptyParents(repo, prev.path);
                     removed_any = true;
                 },
             }
@@ -231,31 +249,43 @@ pub fn reset(repo: Repo, oid: objects.Oid, hard: bool, update_head: bool) !void 
                 .lt
             else
                 std.mem.order(u8, target[ti].path, old[oi].path);
-
-            switch (cmp) {
-                .gt => oi += 1,
-                .lt => {
-                    const entry = target[ti];
-                    ti += 1;
-                    const object = try blob(repo, entry.oid);
-                    defer repo.allocator.free(object.data);
-                    try installWithCache(repo, &dir_cache, entry, object.data);
-                },
-                .eq => {
-                    const entry = target[ti];
-                    const prev = old[oi];
-                    ti += 1;
-                    oi += 1;
-                    if (!hard and oidEqual(prev.oid, entry.oid) and prev.mode == entry.mode) continue;
-                    const object = try blob(repo, entry.oid);
-                    defer repo.allocator.free(object.data);
-                    try installWithCache(repo, &dir_cache, entry, object.data);
-                },
+            if (cmp == .gt) {
+                oi += 1;
+                continue;
             }
+            const entry = target[ti];
+            ti += 1;
+            if (cmp == .eq) {
+                const prev = old[oi];
+                oi += 1;
+                if (!hard and unchanged(prev, entry)) continue;
+                if (staysOut(is_sparse, prev, entry)) continue;
+            } else if (entry.skipWorktree()) continue;
+            const object = try blob(repo, entry.oid);
+            defer repo.allocator.free(object.data);
+            try installWithCache(repo, &dir_cache, entry, object.data);
         }
     }
 
     try worktree.writeIndex(repo, target, index_lock);
+}
+
+pub fn reset(repo: Repo, oid: objects.Oid, hard: bool, update_head: bool) !void {
+    var lock_buf: [4096]u8 = undefined;
+    const lock_path = try repo.indexLockPath(&lock_buf);
+    const idx_dir = repo.indexBaseDir();
+    const index_lock = try idx_dir.createFile(repo.io, lock_path, .{ .exclusive = true });
+    defer index_lock.close(repo.io);
+    var installed_index = false;
+    defer if (!installed_index) idx_dir.deleteFile(repo.io, lock_path) catch |err| std.log.err("remove index lock: {s}", .{@errorName(err)});
+    const previous_head = repo.resolve("HEAD") catch |err| switch (err) {
+        error.UnknownRef => @as(objects.Oid, @splat(0)),
+        else => return err,
+    };
+    const commit_oid = try graph.peel(repo, oid);
+    const target = try worktree.tree(repo, commit_oid);
+    defer worktree.free(repo, target);
+    try applyTree(repo, target, hard, index_lock);
     installed_index = true;
     if (update_head) {
         const head = try repo.head();
@@ -480,7 +510,8 @@ pub fn restore(repo: Repo) !void {
     defer dirty_indices.deinit(repo.allocator);
 
     for (idx.entries, 0..) |entry, i| {
-        const inspected = try worktree.inspectEntry(repo, &dir_cache, entry, idx.mtime_ns);
+        if (entry.skipWorktree()) continue;
+        const inspected = try worktree.inspectFile(repo, &dir_cache, entry, idx.mtime_ns);
         const is_clean = if (inspected.mode) |mode|
             if (inspected.oid) |actual_oid|
                 mode == entry.mode and oidEqual(actual_oid, entry.oid)

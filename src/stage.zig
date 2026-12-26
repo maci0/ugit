@@ -5,7 +5,9 @@ const Repo = @import("Repo.zig");
 const config = @import("config.zig");
 const graph = @import("graph.zig");
 const ignore = @import("ignore.zig");
+const mutate = @import("mutate.zig");
 const objects = @import("objects.zig");
+const sparse = @import("sparse.zig");
 const worktree = @import("worktree.zig");
 
 const max_tree_depth: usize = 256;
@@ -283,30 +285,6 @@ pub fn writeIndexLocked(repo: Repo, entries: []const worktree.Entry) !void {
     installed_index = true;
 }
 
-fn pruneEmptyParents(repo: Repo, path: []const u8) void {
-    var current = path;
-    for (0..max_tree_depth) |_| {
-        const slash = std.mem.findScalarLast(u8, current, '/') orelse return;
-        current = current[0..slash];
-        const p = worktree.parent(repo, current, false) catch return;
-        defer p.dir.close(repo.io);
-        p.dir.deleteDir(repo.io, p.name) catch return;
-    }
-}
-
-fn copyStatMeta(dst: *worktree.Entry, src: worktree.Entry) void {
-    dst.ctime_sec = src.ctime_sec;
-    dst.ctime_nsec = src.ctime_nsec;
-    dst.mtime_sec = src.mtime_sec;
-    dst.mtime_nsec = src.mtime_nsec;
-    dst.dev = src.dev;
-    dst.ino = src.ino;
-    dst.uid = src.uid;
-    dst.gid = src.gid;
-    dst.file_size = src.file_size;
-    dst.has_stat = src.has_stat;
-}
-
 /// Replaces `.git/index` from `tree_rev` (tree, commit, or tag). When `update_worktree` is true,
 /// also removes deleted files and installs added/modified blobs into the worktree.
 pub fn readTree(repo: Repo, tree_rev: []const u8, update_worktree: bool, reset_worktree: bool) !void {
@@ -315,6 +293,7 @@ pub fn readTree(repo: Repo, tree_rev: []const u8, update_worktree: bool, reset_w
     defer worktree.free(repo, target);
 
     if (!update_worktree) {
+        _ = try sparse.carryFlags(repo, target, &.{});
         try writeIndexLocked(repo, target);
         return;
     }
@@ -327,137 +306,7 @@ pub fn readTree(repo: Repo, tree_rev: []const u8, update_worktree: bool, reset_w
     var installed_index = false;
     defer if (!installed_index) idx_dir.deleteFile(repo.io, lock_path) catch |err| std.log.err("remove index lock: {s}", .{@errorName(err)});
 
-    const old_idx = try worktree.indexBorrowed(repo);
-    defer old_idx.deinit(repo.allocator);
-    const old = old_idx.entries;
-    ensureSorted(old);
-
-    var dir_cache = worktree.DirCache.init(repo);
-    defer dir_cache.deinit();
-
-    // Pass 1: validate every target blob and check conflicts when not resetting.
-    {
-        var ti: usize = 0;
-        var oi: usize = 0;
-        while (ti < target.len or oi < old.len) {
-            const cmp: std.math.Order = if (ti == target.len)
-                .gt
-            else if (oi == old.len)
-                .lt
-            else
-                std.mem.order(u8, target[ti].path, old[oi].path);
-
-            switch (cmp) {
-                .lt => {
-                    const entry = target[ti];
-                    const obj = try repo.object(entry.oid);
-                    defer repo.allocator.free(obj.data);
-                    if (obj.kind != .blob) return error.InvalidTree;
-                    if (!reset_worktree) {
-                        const inspected = try worktree.inspectEntry(repo, &dir_cache, entry, null);
-                        if (inspected.oid != null) return error.UntrackedConflict;
-                    }
-                    ti += 1;
-                },
-                .gt => {
-                    const prev = old[oi];
-                    if (!reset_worktree) {
-                        const inspected = try worktree.inspectEntry(repo, &dir_cache, prev, old_idx.mtime_ns);
-                        if (inspected.oid) |actual| {
-                            if (!oidEqual(actual, prev.oid)) return error.WorktreeConflict;
-                        }
-                    }
-                    oi += 1;
-                },
-                .eq => {
-                    const entry = target[ti];
-                    const prev = old[oi];
-                    if (!reset_worktree and oidEqual(prev.oid, entry.oid) and prev.mode == entry.mode) {
-                        copyStatMeta(&target[ti], prev);
-                    } else {
-                        const obj = try repo.object(entry.oid);
-                        defer repo.allocator.free(obj.data);
-                        if (obj.kind != .blob) return error.InvalidTree;
-                        if (!reset_worktree) {
-                            const inspected = try worktree.inspectEntry(repo, &dir_cache, prev, old_idx.mtime_ns);
-                            const actual = inspected.oid orelse return error.WorktreeConflict;
-                            if (!oidEqual(actual, prev.oid)) return error.WorktreeConflict;
-                        }
-                    }
-                    ti += 1;
-                    oi += 1;
-                },
-            }
-        }
-    }
-
-    // Pass 2: remove files present in old index but absent from target tree.
-    {
-        var ti: usize = 0;
-        var oi: usize = 0;
-        while (oi < old.len) {
-            const cmp: std.math.Order = if (ti == target.len)
-                .gt
-            else
-                std.mem.order(u8, target[ti].path, old[oi].path);
-
-            switch (cmp) {
-                .lt => ti += 1,
-                .eq => {
-                    ti += 1;
-                    oi += 1;
-                },
-                .gt => {
-                    const prev = old[oi];
-                    oi += 1;
-                    const p = dir_cache.resolveParent(prev.path) catch |err| switch (err) {
-                        error.FileNotFound, error.NotDir => continue,
-                        else => return err,
-                    };
-                    p.dir.deleteFile(repo.io, p.name) catch |err| switch (err) {
-                        error.FileNotFound => {},
-                        else => return err,
-                    };
-                    pruneEmptyParents(repo, prev.path);
-                },
-            }
-        }
-    }
-
-    // Pass 3: install added/modified files from target tree.
-    {
-        var ti: usize = 0;
-        var oi: usize = 0;
-        while (ti < target.len) {
-            const cmp: std.math.Order = if (oi == old.len)
-                .lt
-            else
-                std.mem.order(u8, target[ti].path, old[oi].path);
-
-            switch (cmp) {
-                .gt => oi += 1,
-                .lt => {
-                    const entry = target[ti];
-                    ti += 1;
-                    const obj = try repo.object(entry.oid);
-                    defer repo.allocator.free(obj.data);
-                    try worktree.install(repo, entry, obj.data);
-                },
-                .eq => {
-                    const entry = target[ti];
-                    const prev = old[oi];
-                    ti += 1;
-                    oi += 1;
-                    if (!reset_worktree and oidEqual(prev.oid, entry.oid) and prev.mode == entry.mode) continue;
-                    const obj = try repo.object(entry.oid);
-                    defer repo.allocator.free(obj.data);
-                    try worktree.install(repo, entry, obj.data);
-                },
-            }
-        }
-    }
-
-    try worktree.writeIndex(repo, target, index_lock);
+    try mutate.applyTree(repo, target, reset_worktree, index_lock);
     installed_index = true;
 }
 
@@ -635,7 +484,7 @@ fn refreshTrackedEntries(repo: Repo, map: *IndexMap, prefix: []const u8, index_m
 
     var it = map.iterator();
     while (it.next()) |kv| {
-        if (pathMatchesPrefix(kv.key_ptr.*, prefix)) {
+        if (pathMatchesPrefix(kv.key_ptr.*, prefix) and !kv.value_ptr.ignoresWorktree()) {
             try keys.append(repo.allocator, kv.key_ptr.*);
         }
     }
@@ -784,13 +633,13 @@ pub fn add(repo: Repo, all: bool, paths: []const []const u8) !void {
                 }
             }
 
-            // Path does not exist in worktree: remove matching tracked entries from index.
+            // Path does not exist in worktree: remove matching tracked entries that belong there from index.
             var removed_any = false;
             var to_remove: std.ArrayList([]const u8) = .empty;
             defer to_remove.deinit(repo.allocator);
             var it = map.iterator();
             while (it.next()) |kv| {
-                if (pathMatchesPrefix(kv.key_ptr.*, norm)) {
+                if (pathMatchesPrefix(kv.key_ptr.*, norm) and !kv.value_ptr.skipWorktree()) {
                     try to_remove.append(repo.allocator, kv.key_ptr.*);
                 }
             }
@@ -865,7 +714,7 @@ pub fn commit(repo: Repo, opts: CommitOptions) !objects.Oid {
         defer repo.allocator.free(head_obj.data);
         if (head_obj.kind != .commit) return error.InvalidCommit;
         var header: graph.CommitHeader = undefined;
-        try graph.parseCommitHeader(head_obj.data, &header);
+        try graph.parseHeaderOf(repo, existing_head, head_obj.data, &header);
         parent_count = header.parent_count;
         @memcpy(parents[0..parent_count], header.parents[0..parent_count]);
     } else if (head_oid) |oid| {
@@ -989,6 +838,9 @@ pub fn restore(repo: Repo, staged: bool, paths: []const []const u8) !void {
         if (head_oid) |oid| {
             const head_entries = try worktree.tree(repo, oid);
             defer worktree.free(repo, head_entries);
+            const old = try worktree.index(repo);
+            defer worktree.free(repo, old);
+            _ = try sparse.carryFlags(repo, head_entries, old);
             for (head_entries) |entry| {
                 if (matchesAnyNormalized(entry.path, paths)) {
                     try putIndexEntry(repo, &map, entry.path, entry);
@@ -1005,7 +857,7 @@ pub fn restore(repo: Repo, staged: bool, paths: []const []const u8) !void {
 
     var matched_any = false;
     for (idx.entries) |entry| {
-        if (!matchesAnyNormalized(entry.path, paths)) continue;
+        if (entry.skipWorktree() or !matchesAnyNormalized(entry.path, paths)) continue;
         if (entry.stage != 0) return error.UnmergedEntries;
         matched_any = true;
         const obj = try repo.object(entry.oid);
@@ -1284,4 +1136,113 @@ test "restore --staged unstages index changes and restore resets worktree from i
     const a_bytes = try tr.readFile("a.txt");
     defer tr.repo.allocator.free(a_bytes);
     try std.testing.expectEqualStrings("base\n", a_bytes);
+}
+
+fn testFlags(repo: Repo, path: []const u8) !worktree.Entry {
+    const entries = try worktree.index(repo);
+    defer worktree.free(repo, entries);
+    for (entries) |entry| {
+        if (!std.mem.eql(u8, entry.path, path)) continue;
+        var copy = entry;
+        copy.path = path;
+        return copy;
+    }
+    return error.FileNotFound;
+}
+
+test "sparse checkout keeps excluded paths out of the worktree and in the index" {
+    var tr = try TestRepo.init();
+    defer tr.deinit();
+    const io = tr.repo.io;
+
+    try tr.writeFile("docs/old.md", "old\n");
+    try tr.writeFile("src/main.txt", "v1\n");
+    try add(tr.repo, true, &.{});
+    const first = try commit(tr.repo, .{ .message = "first" });
+    try tr.writeFile("docs/new.md", "new\n");
+    try tr.writeFile("src/main.txt", "v2\n");
+    try add(tr.repo, true, &.{});
+    const second = try commit(tr.repo, .{ .message = "second" });
+
+    // As `git sparse-checkout set` leaves it: the setting is in config.worktree.
+    try tr.repo.git.writeFile(io, .{ .sub_path = "config", .data = "[extensions]\n\tworktreeConfig = true\n" });
+    try tr.repo.git.writeFile(io, .{ .sub_path = "config.worktree", .data = "[core]\n\tsparseCheckout = true\n" });
+    try tr.repo.git.createDirPath(io, "info");
+    try tr.repo.git.writeFile(io, .{ .sub_path = "info/sparse-checkout", .data = "/*\n!/docs/\n" });
+
+    // A reset without `hard` moves clean files out.
+    try mutate.reset(tr.repo, second, false, true);
+    try std.testing.expectError(error.FileNotFound, tr.repo.dir.statFile(io, "docs", .{}));
+    try std.testing.expect((try testFlags(tr.repo, "docs/old.md")).skipWorktree());
+    try std.testing.expect((try testFlags(tr.repo, "docs/new.md")).skipWorktree());
+    try std.testing.expect(!(try testFlags(tr.repo, "src/main.txt")).skipWorktree());
+
+    // Staging does not take the missing files for deletions; restoring does not bring them back.
+    try add(tr.repo, true, &.{});
+    try mutate.restore(tr.repo);
+    try restore(tr.repo, false, &.{"."});
+    try restore(tr.repo, true, &.{"."});
+    try std.testing.expect((try testFlags(tr.repo, "docs/new.md")).skipWorktree());
+    try std.testing.expectError(error.FileNotFound, tr.repo.dir.statFile(io, "docs", .{}));
+
+    // Paths that come back into the index later are excluded too.
+    try mutate.reset(tr.repo, first, true, true);
+    try std.testing.expectError(error.FileNotFound, testFlags(tr.repo, "docs/new.md"));
+    try mutate.reset(tr.repo, second, true, true);
+    try std.testing.expect((try testFlags(tr.repo, "docs/new.md")).skipWorktree());
+    try std.testing.expectError(error.FileNotFound, tr.repo.dir.statFile(io, "docs", .{}));
+
+    // A file that exists although it is excluded is compared again, and a local change blocks a reset.
+    try tr.writeFile("docs/old.md", "edited\n");
+    try std.testing.expect(!(try testFlags(tr.repo, "docs/old.md")).skipWorktree());
+    try std.testing.expectError(error.WorktreeConflict, mutate.reset(tr.repo, second, false, true));
+    try tr.repo.dir.deleteFile(io, "docs/old.md");
+
+    // Patterns that include the directory again bring the files back.
+    try tr.repo.git.writeFile(io, .{ .sub_path = "info/sparse-checkout", .data = "/*\n" });
+    try mutate.reset(tr.repo, second, false, true);
+    const back = try tr.readFile("docs/new.md");
+    defer tr.repo.allocator.free(back);
+    try std.testing.expectEqualStrings("new\n", back);
+}
+
+test "flags set by hand survive index rewrites and do not hide changes from a reset" {
+    var tr = try TestRepo.init();
+    defer tr.deinit();
+
+    try tr.writeFile("local.cfg", "default\n");
+    try tr.writeFile("main.txt", "v1\n");
+    try add(tr.repo, true, &.{});
+    const first = try commit(tr.repo, .{ .message = "first" });
+    try tr.writeFile("local.cfg", "new default\n");
+    try add(tr.repo, true, &.{});
+    const second = try commit(tr.repo, .{ .message = "second" });
+
+    {
+        const entries = try worktree.index(tr.repo);
+        defer worktree.free(tr.repo, entries);
+        for (entries) |*entry| {
+            entry.assume_valid = true;
+            if (std.mem.eql(u8, entry.path, "local.cfg")) entry.setSkipWorktree(true);
+        }
+        try writeIndexLocked(tr.repo, entries);
+    }
+    try tr.writeFile("local.cfg", "mine\n");
+    try add(tr.repo, true, &.{});
+    const kept = try testFlags(tr.repo, "local.cfg");
+    try std.testing.expect(kept.skipWorktree() and kept.assume_valid);
+    try std.testing.expectEqual(try objects.hash(.blob, "new default\n"), kept.oid);
+
+    // The same commit leaves the file alone; another version of the file must not overwrite it.
+    try mutate.reset(tr.repo, second, true, true);
+    try std.testing.expectError(error.WorktreeConflict, mutate.reset(tr.repo, first, false, true));
+    const mine = try tr.readFile("local.cfg");
+    defer tr.repo.allocator.free(mine);
+    try std.testing.expectEqualStrings("mine\n", mine);
+    try mutate.reset(tr.repo, first, true, true);
+    const replaced = try tr.readFile("local.cfg");
+    defer tr.repo.allocator.free(replaced);
+    try std.testing.expectEqualStrings("default\n", replaced);
+    const flags = try testFlags(tr.repo, "local.cfg");
+    try std.testing.expect(flags.skipWorktree() and !flags.assume_valid);
 }

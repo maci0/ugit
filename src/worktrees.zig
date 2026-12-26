@@ -64,8 +64,7 @@ fn isMainBare(repo: Repo) bool {
     if (repo.is_bare) return true;
     const cfg = repo.common.readFileAlloc(repo.io, "config", repo.allocator, .limited(64 * 1024)) catch return false;
     defer repo.allocator.free(cfg);
-    const val = config.value(cfg, "core", "bare") orelse return false;
-    return std.ascii.eqlIgnoreCase(val, "true") or std.mem.eql(u8, val, "1") or std.ascii.eqlIgnoreCase(val, "yes") or std.ascii.eqlIgnoreCase(val, "on");
+    return config.isTrue(config.value(cfg, "core", "bare"));
 }
 
 fn mainWorktreePath(repo: Repo, buf: *[std.Io.Dir.max_path_bytes]u8) ![]const u8 {

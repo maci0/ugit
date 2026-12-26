@@ -837,6 +837,11 @@ fn download(
         });
         try packet(&body.writer, line);
     }
+    // Tells the server which parents this repository lacks, so that it does not expect them here.
+    for (repo.shallow) |oid| {
+        var line_buf: [64]u8 = undefined;
+        try packet(&body.writer, try std.mem.print(&line_buf, "shallow {s}\n", .{objects.formatOid(oid)}));
+    }
     if (filtered) try packet(&body.writer, "filter blob:none\n");
     try body.writer.writeAll("0000");
     if (have_head) {
@@ -1269,7 +1274,7 @@ fn collectPushObjects(
         const obj = try repo.object(oid);
         defer repo.allocator.free(obj.data);
         if (obj.kind != .commit) return error.NotCommit;
-        try graph.parseCommitHeader(obj.data, &header);
+        try graph.parseHeaderOf(repo, oid, obj.data, &header);
 
         if (!sent_set.contains(oid)) {
             if (to_send.items.len >= pack.max_pack_objects) return error.TooManyObjects;

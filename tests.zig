@@ -13,6 +13,7 @@ test {
     _ = @import("src/graph.zig");
     _ = @import("src/worktree.zig");
     _ = @import("src/ignore.zig");
+    _ = @import("src/sparse.zig");
     _ = @import("src/transport.zig");
     _ = @import("src/mutate.zig");
     _ = @import("src/display.zig");

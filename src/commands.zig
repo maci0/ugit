@@ -15,6 +15,7 @@ const stage = @import("stage.zig");
 const worktrees = @import("worktrees.zig");
 const merge = @import("merge.zig");
 const update = @import("update.zig");
+const sparse = @import("sparse.zig");
 
 const max_fsck_links: usize = 2000000;
 const max_commit_message_bytes: usize = 1024 * 1024;
@@ -1098,6 +1099,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                     try expandUntrackedDirs(allocator, io, root_dir, &matcher, &pathspecs, &untracked);
                 }
             }
+            for (entries, wt_status) |entry, *marker| {
+                if (entry.ignoresWorktree()) marker.* = ' ';
+            }
 
             var fast_out: worktree.FastOut = .{ .writer = output };
             const zero_oid: objects.Oid = @splat(0);
@@ -2116,7 +2120,7 @@ fn fsck(repo: Repo) !void {
         switch (object.kind) {
             .blob => {},
             .commit => {
-                const commit = try graph.parseCommit(object.data);
+                const commit = try graph.parseCommitOf(repo, oid, object.data);
                 if (links.items.len >= max_fsck_links) return error.TooManyObjects;
                 try links.append(repo.allocator, .{ .oid = commit.tree, .kind = .tree, .promised = false });
                 for (commit.parents[0..commit.parent_count]) |parent| {
@@ -5364,6 +5368,7 @@ fn resetCommand(repo: Repo, args: []const []const u8) !void {
                 else => return err,
             };
             defer worktree.free(repo, cur_index);
+            _ = try sparse.carryFlags(repo, target_tree, cur_index);
 
             var next: std.ArrayList(worktree.Entry) = .empty;
             defer {
@@ -5379,6 +5384,8 @@ fn resetCommand(repo: Repo, args: []const []const u8) !void {
                     .oid = e.oid,
                     .mode = e.mode,
                     .stage = e.stage,
+                    .extended_flags = e.extended_flags,
+                    .assume_valid = e.assume_valid,
                 });
             }
             for (target_tree) |te| {
@@ -5389,6 +5396,8 @@ fn resetCommand(repo: Repo, args: []const []const u8) !void {
                     .path = copy_path,
                     .oid = te.oid,
                     .mode = te.mode,
+                    .extended_flags = te.extended_flags,
+                    .assume_valid = te.assume_valid,
                 });
             }
             std.mem.sort(worktree.Entry, next.items, {}, struct {
@@ -5653,6 +5662,8 @@ fn mvCommand(repo: Repo, args: []const []const u8) !void {
             .oid = entry.oid,
             .mode = entry.mode,
             .stage = entry.stage,
+            .extended_flags = entry.extended_flags,
+            .assume_valid = entry.assume_valid,
         });
     }
     std.mem.sort(worktree.Entry, next.items, {}, struct {
@@ -5693,6 +5704,8 @@ fn updateIndexCommand(repo: Repo, args: []const []const u8) !void {
             .oid = e.oid,
             .mode = e.mode,
             .stage = e.stage,
+            .extended_flags = e.extended_flags,
+            .assume_valid = e.assume_valid,
         });
     }
 
@@ -5875,7 +5888,9 @@ fn stashPushCommand(repo: Repo, args: []const []const u8) !void {
         defer worktree.free(repo, orig_index);
         var path_list: std.ArrayList([]const u8) = .empty;
         defer path_list.deinit(repo.allocator);
-        for (orig_index) |e| try path_list.append(repo.allocator, e.path);
+        for (orig_index) |e| {
+            if (!e.ignoresWorktree()) try path_list.append(repo.allocator, e.path);
+        }
         if (path_list.items.len > 0) {
             try stage.add(repo, false, path_list.items);
         }
@@ -5947,7 +5962,13 @@ fn stashPopCommand(repo: Repo, args: []const []const u8) !void {
 
     const stash_entries = try worktree.tree(repo, stash_oid);
     defer worktree.free(repo, stash_entries);
+    {
+        const cur_index = try worktree.index(repo);
+        defer worktree.free(repo, cur_index);
+        _ = try sparse.carryFlags(repo, stash_entries, cur_index);
+    }
     for (stash_entries) |entry| {
+        if (entry.skipWorktree()) continue;
         if (!worktree.validPath(entry.path)) return error.UnsafeTreePath;
         const blob = try repo.object(entry.oid);
         defer repo.allocator.free(blob.data);

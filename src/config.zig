@@ -47,6 +47,12 @@ pub fn value(config: []const u8, section: []const u8, key: []const u8) ?[]const 
     return result;
 }
 
+/// Git's boolean spellings for true; a missing value is false.
+pub fn isTrue(raw: ?[]const u8) bool {
+    const val = raw orelse return false;
+    return std.ascii.eqlIgnoreCase(val, "true") or std.mem.eql(u8, val, "1") or std.ascii.eqlIgnoreCase(val, "yes") or std.ascii.eqlIgnoreCase(val, "on");
+}
+
 pub const Entry = struct {
     key: []u8,
     value: []const u8,

@@ -944,25 +944,25 @@ fn emitLogCommit(
         .oneline => {
             try writeCommitOneline(out, oid, object.data);
             if (diff_flags.any()) {
-                _ = try diff.writeCommitDiffFromDataCached(repo, object.data, diff_flags, pathspecs, tree_cache, out);
+                _ = try diff.writeCommitDiffFromDataCached(repo, oid, object.data, diff_flags, pathspecs, tree_cache, out);
             }
         },
         .subject => {
             try writeCommitSubject(out, object.data);
             if (diff_flags.any()) {
-                _ = try diff.writeCommitDiffFromDataCached(repo, object.data, diff_flags, pathspecs, tree_cache, out);
+                _ = try diff.writeCommitDiffFromDataCached(repo, oid, object.data, diff_flags, pathspecs, tree_cache, out);
             }
         },
         .raw_body => {
             try writeCommitRawBody(out, object.data);
             if (diff_flags.any()) {
-                _ = try diff.writeCommitDiffFromDataCached(repo, object.data, diff_flags, pathspecs, tree_cache, out);
+                _ = try diff.writeCommitDiffFromDataCached(repo, oid, object.data, diff_flags, pathspecs, tree_cache, out);
             }
         },
         .custom => {
             try writeCommitCustomFormat(out, oid, object.data, custom_format, diff_flags.nul_terminated);
             if (diff_flags.any()) {
-                _ = try diff.writeCommitDiffFromDataCached(repo, object.data, diff_flags, pathspecs, tree_cache, out);
+                _ = try diff.writeCommitDiffFromDataCached(repo, oid, object.data, diff_flags, pathspecs, tree_cache, out);
             }
         },
     }
@@ -1003,6 +1003,7 @@ fn emitLogRangeBg(
         .common = repo.common,
         .packs = &worker_packs,
         .cg = null,
+        .shallow = repo.shallow,
         .index_file = repo.index_file,
         .is_bare = repo.is_bare,
         .objects_dir = repo.objects_dir,

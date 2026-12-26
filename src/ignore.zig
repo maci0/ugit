@@ -385,6 +385,35 @@ pub const Matcher = struct {
     }
 };
 
+/// Patterns of `info/sparse-checkout`.
+pub const SparsePatterns = struct {
+    set: RuleSet,
+
+    /// Takes ownership of `data` on success. On error, caller still owns `data`.
+    pub fn init(allocator: std.mem.Allocator, data: []u8) !SparsePatterns {
+        return .{ .set = try parseRuleSet(allocator, data, max_cached_rules) };
+    }
+
+    pub fn deinit(self: *SparsePatterns, allocator: std.mem.Allocator) void {
+        self.set.deinit(allocator);
+    }
+
+    /// The last rule that matches the path decides; without one, the nearest parent directory with a
+    /// matching rule does. A path that no rule matches is excluded.
+    pub fn includes(self: *const SparsePatterns, path: []const u8) !bool {
+        if (!worktree.validPath(path)) return error.UnsafeTreePath;
+        var current = path;
+        for (0..max_dir_depth) |depth| {
+            const included = try evaluateRuleSet(&self.set, current, depth > 0, false);
+            // Only a matching rule gives the same result for both starting values.
+            if (included == try evaluateRuleSet(&self.set, current, depth > 0, true)) return included;
+            const slash = std.mem.findScalarLast(u8, current, '/') orelse return false;
+            current = current[0..slash];
+        }
+        return error.UnsafeTreePath;
+    }
+};
+
 fn rules(bytes: []const u8, path: []const u8, directory: bool, previous: bool) !bool {
     var result = previous;
     var lines = std.mem.splitScalar(u8, bytes, '\n');
@@ -410,6 +439,39 @@ pub fn ignored(repo: Repo, path: []const u8, directory: bool) !bool {
     var matcher = try Matcher.init(repo);
     defer matcher.deinit();
     return matcher.isIgnored(path, directory);
+}
+
+fn testSparse(patterns: []const u8, path: []const u8) !bool {
+    const allocator = std.testing.allocator;
+    const bytes = try allocator.dupe(u8, patterns);
+    var set = SparsePatterns.init(allocator, bytes) catch |err| {
+        allocator.free(bytes);
+        return err;
+    };
+    defer set.deinit(allocator);
+    return set.includes(path);
+}
+
+test "sparse patterns decide by the nearest matching path component" {
+    const excluded = "/*\n!/docs/\n!/tests/\n";
+    try std.testing.expect(try testSparse(excluded, "README.md"));
+    try std.testing.expect(try testSparse(excluded, "src/main.zig"));
+    try std.testing.expect(!try testSparse(excluded, "docs/new.md"));
+    try std.testing.expect(!try testSparse(excluded, "tests/nested/new.py"));
+
+    const cone = "/*\n!/*/\n/a/\n!/a/*/\n/a/b/\n";
+    try std.testing.expect(try testSparse(cone, "top.txt"));
+    try std.testing.expect(try testSparse(cone, "a/file"));
+    try std.testing.expect(try testSparse(cone, "a/b/deep/file"));
+    try std.testing.expect(!try testSparse(cone, "a/c/file"));
+    try std.testing.expect(!try testSparse(cone, "other/file"));
+
+    // A rule for the file wins over a later rule for its directory.
+    const file_first = "/docs/keep.md\n!/docs/\n";
+    try std.testing.expect(try testSparse(file_first, "docs/keep.md"));
+    try std.testing.expect(!try testSparse(file_first, "docs/other.md"));
+    try std.testing.expect(!try testSparse("", "docs/other.md"));
+    try std.testing.expectError(error.UnsafeTreePath, testSparse("/*\n", "../x"));
 }
 
 test "wildcards distinguish path separators and recursive patterns" {

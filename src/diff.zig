@@ -1056,6 +1056,8 @@ pub const TreeChange = struct {
     new_mode: ?u32,
     old_oid: objects.Oid,
     new_oid: objects.Oid,
+    /// The new side is the index entry, not the worktree file.
+    from_index: bool = false,
 };
 
 const RawTreeEntry = struct {
@@ -1954,12 +1956,13 @@ fn diffEntriesAgainstWorktree(
     return has_changes;
 }
 
-fn loadSideBytes(repo: Repo, dir_cache: ?*worktree.DirCache, path: []const u8, mode: ?u32, oid: objects.Oid) ![]u8 {
-    const m = mode orelse return repo.allocator.alloc(u8, 0);
+/// Loads the new side of `change`: the worktree file when `dir_cache` is given, otherwise the blob.
+fn loadNewSide(repo: Repo, dir_cache: ?*worktree.DirCache, change: TreeChange) ![]u8 {
+    const m = change.new_mode orelse return repo.allocator.alloc(u8, 0);
     if (dir_cache) |dc| {
-        return readWorktreeBytes(repo, dc, path, m);
+        if (!change.from_index) return readWorktreeBytes(repo, dc, change.path, m);
     }
-    return loadBlobBytes(repo, oid);
+    return loadBlobBytes(repo, change.new_oid);
 }
 
 fn similarityScore(allocator: std.mem.Allocator, a: []const u8, b: []const u8) !u8 {
@@ -2073,6 +2076,7 @@ pub fn detectRenames(
                         .new_mode = ach.new_mode,
                         .old_oid = dch.old_oid,
                         .new_oid = ach.new_oid,
+                        .from_index = ach.from_index,
                     });
                     break;
                 }
@@ -2100,7 +2104,7 @@ pub fn detectRenames(
             for (added_idx.items, 0..) |ai, a_pos| {
                 if (used_add[a_pos]) continue;
                 const ach = changes[ai];
-                const a_bytes = loadSideBytes(repo, dir_cache, ach.path, ach.new_mode, ach.new_oid) catch |err| switch (err) {
+                const a_bytes = loadNewSide(repo, dir_cache, ach) catch |err| switch (err) {
                     error.FileNotFound => continue,
                     else => return err,
                 };
@@ -2123,6 +2127,7 @@ pub fn detectRenames(
                     .new_mode = ach.new_mode,
                     .old_oid = dch.old_oid,
                     .new_oid = ach.new_oid,
+                    .from_index = ach.from_index,
                 });
             }
         }
@@ -2184,6 +2189,7 @@ fn makeWorkerRepo(repo: Repo, worker_packs: *pack.Cache) Repo {
         .common = repo.common,
         .packs = worker_packs,
         .cg = null,
+        .shallow = repo.shallow,
         .index_file = repo.index_file,
         .is_bare = repo.is_bare,
         .objects_dir = repo.objects_dir,
@@ -2210,7 +2216,7 @@ fn emitPatchRange(
         const new_data = if (ch.new_mode == null or same_oid)
             try repo.allocator.alloc(u8, 0)
         else
-            try loadSideBytes(repo, dir_cache, ch.path, ch.new_mode, ch.new_oid);
+            try loadNewSide(repo, dir_cache, ch);
         defer repo.allocator.free(new_data);
         const st = try writeFileDiffWithStats(repo.allocator, .{
             .path = ch.path,
@@ -2273,7 +2279,7 @@ fn collectStatRange(
         const new_data = if (ch.new_mode == null or same_oid)
             try repo.allocator.alloc(u8, 0)
         else
-            try loadSideBytes(repo, dir_cache, ch.path, ch.new_mode, ch.new_oid);
+            try loadNewSide(repo, dir_cache, ch);
         defer repo.allocator.free(new_data);
         if (opts.ignore_all_space and ch.rename_score == 0 and ch.old_mode == ch.new_mode and !same_oid and !isBinary(old_data) and !isBinary(new_data)) {
             const oc = try stripAllSpaceAlloc(repo.allocator, old_data);
@@ -2376,7 +2382,7 @@ fn emitTreeChangesWithWorktree(
                 if (opts.ignore_all_space and ch.rename_score == 0 and ch.old_mode != null and ch.new_mode != null and ch.old_mode == ch.new_mode and !std.mem.eql(u8, &ch.old_oid, &ch.new_oid)) {
                     const od = try loadBlobBytes(repo, ch.old_oid);
                     defer repo.allocator.free(od);
-                    const nd = try loadSideBytes(repo, dir_cache, ch.path, ch.new_mode, ch.new_oid);
+                    const nd = try loadNewSide(repo, dir_cache, ch);
                     defer repo.allocator.free(nd);
                     if (!isBinary(od) and !isBinary(nd)) {
                         const oc = try stripAllSpaceAlloc(repo.allocator, od);
@@ -2422,7 +2428,7 @@ fn emitTreeChangesWithWorktree(
                 if (opts.ignore_all_space and ch.old_mode != null and ch.new_mode != null and ch.old_mode == ch.new_mode and !std.mem.eql(u8, &ch.old_oid, &ch.new_oid)) {
                     const od = try loadBlobBytes(repo, ch.old_oid);
                     defer repo.allocator.free(od);
-                    const nd = try loadSideBytes(repo, dir_cache, ch.path, ch.new_mode, ch.new_oid);
+                    const nd = try loadNewSide(repo, dir_cache, ch);
                     defer repo.allocator.free(nd);
                     if (!isBinary(od) and !isBinary(nd)) {
                         const oc = try stripAllSpaceAlloc(repo.allocator, od);
@@ -2468,7 +2474,7 @@ fn emitTreeChangesWithWorktree(
                 const new_data = if (ch.new_mode == null or same_oid)
                     try repo.allocator.alloc(u8, 0)
                 else
-                    try loadSideBytes(repo, dir_cache, ch.path, ch.new_mode, ch.new_oid);
+                    try loadNewSide(repo, dir_cache, ch);
                 defer repo.allocator.free(new_data);
 
                 if (ch.rename_score > 0) {
@@ -2567,13 +2573,17 @@ fn diffRevAndIndexAgainstWorktree(
         switch (cmp) {
             .lt, .eq => {
                 const entry = rev_tree[ri];
+                var hidden: ?worktree.Entry = null;
                 while (ri < rev_tree.len and std.mem.eql(u8, rev_tree[ri].path, entry.path)) : (ri += 1) {}
                 if (cmp == .eq) {
+                    // The index stands in for the file of a path that is not compared with the worktree.
+                    const idx_entry = index_entries[ii];
+                    if (idx_entry.ignoresWorktree()) hidden = idx_entry;
                     // Advance past any duplicate stages in index for the same path.
                     while (ii < index_entries.len and std.mem.eql(u8, index_entries[ii].path, entry.path)) : (ii += 1) {}
                 }
                 if (!try pathspecs.matches(entry.path)) continue;
-                const inspected = try worktree.inspectEntry(repo, &dir_cache, entry, if (rev_is_index) index_mtime_ns else null);
+                const inspected = try worktree.inspectEntry(repo, &dir_cache, hidden orelse entry, if (rev_is_index) index_mtime_ns else null);
                 const new_mode: ?u32 = inspected.mode;
                 const new_oid: objects.Oid = if (new_mode != null)
                     (inspected.oid orelse continue)
@@ -2588,6 +2598,7 @@ fn diffRevAndIndexAgainstWorktree(
                     .new_mode = new_mode,
                     .old_oid = entry.oid,
                     .new_oid = new_oid,
+                    .from_index = hidden != null,
                 });
             },
             .gt => {
@@ -2606,6 +2617,7 @@ fn diffRevAndIndexAgainstWorktree(
                     .new_mode = new_mode,
                     .old_oid = zero_oid,
                     .new_oid = new_oid,
+                    .from_index = idx_entry.ignoresWorktree(),
                 });
             },
         }
@@ -3109,7 +3121,7 @@ pub fn runShow(
     const resolved = try graph.resolveRev(repo, rev);
     const peeled = try graph.peelObject(repo, resolved);
     defer repo.allocator.free(peeled.object.data);
-    const commit = try graph.parseCommit(peeled.object.data);
+    const commit = try graph.parseCommitOf(repo, peeled.oid, peeled.object.data);
     const hex = objects.formatOid(peeled.oid);
 
     if (opts.format_empty) {
@@ -3279,7 +3291,7 @@ pub fn runBlame(
     var cur_commit_data: ?[]u8 = first_peeled.object.data;
     defer if (cur_commit_data) |bytes| repo.allocator.free(bytes);
 
-    var cur_commit = try graph.parseCommit(first_peeled.object.data);
+    var cur_commit = try graph.parseCommitOf(repo, first_peeled.oid, first_peeled.object.data);
     var cur_blob_oid = (try treeBlobAt(repo, cur_commit.tree, path)) orelse return error.FileNotFound;
 
     const initial_blob_data = try loadBlobBytes(repo, cur_blob_oid);
@@ -3334,7 +3346,7 @@ pub fn runBlame(
         var parent_data: ?[]u8 = parent_obj.data;
         defer if (parent_data) |bytes| repo.allocator.free(bytes);
         if (parent_obj.kind != .commit) return error.NotCommit;
-        const parent_commit = try graph.parseCommit(parent_obj.data);
+        const parent_commit = try graph.parseCommitOf(repo, parent_oid, parent_obj.data);
 
         const maybe_parent_blob = try treeBlobAt(repo, parent_commit.tree, path);
         const parent_blob_oid = maybe_parent_blob orelse {
@@ -3591,6 +3603,7 @@ pub const LogDiffFlags = struct {
 /// Returns true iff at least one file changed (and diff output was written).
 pub fn writeCommitDiffFromDataCached(
     repo: Repo,
+    commit_oid: objects.Oid,
     commit_data: []const u8,
     flags: LogDiffFlags,
     pathspecs: *const Pathspecs,
@@ -3600,7 +3613,7 @@ pub fn writeCommitDiffFromDataCached(
     if (!flags.any()) return false;
 
     var header: graph.CommitHeader = undefined;
-    try graph.parseCommitHeader(commit_data, &header);
+    try graph.parseHeaderOf(repo, commit_oid, commit_data, &header);
     if (header.parent_count > 1 and !flags.diff_merges_first_parent) return false;
 
     const parent_tree_oid: ?objects.Oid = if (header.parent_count > 0)
@@ -3662,12 +3675,13 @@ pub fn writeCommitDiffFromDataCached(
 /// Returns true iff at least one file changed (and diff output was written).
 pub fn writeCommitDiffFromData(
     repo: Repo,
+    commit_oid: objects.Oid,
     commit_data: []const u8,
     flags: LogDiffFlags,
     pathspecs: *const Pathspecs,
     writer: *std.Io.Writer,
 ) !bool {
-    return writeCommitDiffFromDataCached(repo, commit_data, flags, pathspecs, null, writer);
+    return writeCommitDiffFromDataCached(repo, commit_oid, commit_data, flags, pathspecs, null, writer);
 }
 
 /// Emits a per-commit diff summary supporting combined `--raw --numstat -z` as used by Paseo.
@@ -3682,7 +3696,7 @@ pub fn writeCommitDiffWithFlags(
     if (!flags.any()) return false;
     const peeled = try graph.peelObject(repo, commit_oid);
     defer repo.allocator.free(peeled.object.data);
-    return writeCommitDiffFromData(repo, peeled.object.data, flags, pathspecs, writer);
+    return writeCommitDiffFromData(repo, peeled.oid, peeled.object.data, flags, pathspecs, writer);
 }
 
 pub fn writeCommitDiff(

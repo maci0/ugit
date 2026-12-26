@@ -7,6 +7,7 @@ const diff = @import("diff.zig");
 const graph = @import("graph.zig");
 const mutate = @import("mutate.zig");
 const objects = @import("objects.zig");
+const sparse = @import("sparse.zig");
 const stage = @import("stage.zig");
 const worktree = @import("worktree.zig");
 
@@ -531,15 +532,29 @@ fn mergeTrees(
         }
     }
 
+    const old_index = try worktree.index(repo);
+    defer worktree.free(repo, old_index);
+    const is_sparse = try sparse.carryFlags(repo, new_index.items, old_index);
+
     for (pending_deletes.items) |path| {
         try removeWorktreeFile(repo, path);
     }
     for (pending_installs.items) |item| {
+        if (is_sparse and isSkipped(new_index.items, item.entry.path)) continue;
         try worktree.install(repo, item.entry, item.data);
     }
 
     try writeIndexLocked(repo, new_index.items);
     return total_conflicts;
+}
+
+fn isSkipped(sorted_entries: []const worktree.Entry, path: []const u8) bool {
+    const found = std.sort.binarySearch(worktree.Entry, sorted_entries, path, struct {
+        fn order(key: []const u8, entry: worktree.Entry) std.math.Order {
+            return std.mem.order(u8, key, entry.path);
+        }
+    }.order) orelse return false;
+    return sorted_entries[found].skipWorktree();
 }
 
 fn firstLine(text: []const u8) []const u8 {
@@ -759,7 +774,7 @@ pub fn cherryPick(repo: Repo, target_rev: []const u8) !MergeOutcome {
     const peeled = try graph.peelObject(repo, target_oid);
     defer repo.allocator.free(peeled.object.data);
 
-    const parsed = try graph.parseCommit(peeled.object.data);
+    const parsed = try graph.parseCommitOf(repo, peeled.oid, peeled.object.data);
 
     const base_owned: ?[]worktree.Entry = if (parsed.parent_count > 0)
         try worktree.tree(repo, parsed.parents[0])
@@ -937,7 +952,7 @@ pub fn replayLinear(repo: Repo, onto_oid: objects.Oid) !MergeOutcome {
         const obj = try repo.object(current);
         defer repo.allocator.free(obj.data);
         if (obj.kind != .commit) return error.NotCommit;
-        try graph.parseCommitHeader(obj.data, &header);
+        try graph.parseHeaderOf(repo, current, obj.data, &header);
         if (header.parent_count > 1) return error.UnsupportedMergeReplay;
         if (header.parent_count == 0) break;
         current = header.parents[0];
