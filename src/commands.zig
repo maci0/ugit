@@ -108,9 +108,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                         break;
                     }
                 }
-                const actual = try worktree.worktreeOid(repo, entry);
-                const actual_mode = try worktree.fileMode(repo, entry.path);
-                const marker: u8 = if (actual_mode) |value| (if ((value & 0o170000) != (entry.mode & 0o170000)) 'T' else if (value != entry.mode) 'M' else if (actual) |hash| (if (std.mem.eql(u8, &hash, &entry.oid)) ' ' else 'M') else 'D') else 'D';
+                var marker: u8 = ' ';
+                if (!entry.ignoresWorktree()) {
+                    const actual = try worktree.worktreeOid(repo, entry);
+                    const actual_mode = try worktree.fileMode(repo, entry.path);
+                    marker = if (actual_mode) |value| (if ((value & 0o170000) != (entry.mode & 0o170000)) 'T' else if (value != entry.mode) 'M' else if (actual) |hash| (if (std.mem.eql(u8, &hash, &entry.oid)) ' ' else 'M') else 'D') else 'D';
+                }
                 if (marker != ' ' or stage != ' ') {
                     try output.print("{c}{c} ", .{ stage, marker });
                     try writePath(output, entry.path);
@@ -341,6 +344,8 @@ fn configCommand(repo: Repo, args: []const []const u8, out: *std.Io.Writer) !voi
 }
 
 fn fsck(repo: Repo) !void {
+    const shallow = try repo.shallowCommits();
+    defer repo.allocator.free(shallow);
     const head_ref = try repo.head();
     defer if (head_ref) |name| repo.allocator.free(name);
     const head_oid = repo.resolve("HEAD") catch |err| switch (err) {
@@ -359,7 +364,10 @@ fn fsck(repo: Repo) !void {
             .commit => {
                 const commit = try graph.parseCommit(object.data);
                 try checkObjectLink(repo, commit.tree, .tree, false);
-                for (commit.parents[0..commit.parent_count]) |parent| try checkObjectLink(repo, parent, .commit, false);
+                const boundary = for (shallow) |root| {
+                    if (std.mem.eql(u8, &root, &oid)) break true;
+                } else false;
+                if (!boundary) for (commit.parents[0..commit.parent_count]) |parent| try checkObjectLink(repo, parent, .commit, false);
             },
             .tree => try checkTreeLinks(repo, object.data, promisor),
             .tag => {

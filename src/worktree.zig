@@ -6,19 +6,33 @@ const graph = @import("graph.zig");
 const objects = @import("objects.zig");
 
 pub const max_entries: usize = 100000;
-pub const Entry = struct { path: []const u8, oid: objects.Oid, mode: u32 };
+pub const Entry = struct {
+    path: []const u8,
+    oid: objects.Oid,
+    mode: u32,
+    flags: u16,
+    extended_flags: u16,
+
+    pub fn skipWorktree(self: Entry) bool {
+        return (self.extended_flags & 0x4000) != 0;
+    }
+
+    pub fn ignoresWorktree(self: Entry) bool {
+        return self.skipWorktree() or (self.flags & 0x8000) != 0;
+    }
+};
 
 pub fn free(repo: Repo, entries: []Entry) void {
     for (entries) |entry| repo.allocator.free(entry.path);
     repo.allocator.free(entries);
 }
 
-fn append(repo: Repo, entries: *std.ArrayList(Entry), path: []const u8, oid: objects.Oid, mode: u32) !void {
+fn append(repo: Repo, entries: *std.ArrayList(Entry), path: []const u8, oid: objects.Oid, mode: u32, flags: u16, extended_flags: u16) !void {
     if (entries.items.len >= max_entries) return error.TooManyFiles;
     if (!validPath(path)) return error.UnsafeTreePath;
     const copy = try repo.allocator.dupe(u8, path);
     errdefer repo.allocator.free(copy);
-    try entries.append(repo.allocator, .{ .path = copy, .oid = oid, .mode = mode });
+    try entries.append(repo.allocator, .{ .path = copy, .oid = oid, .mode = mode, .flags = flags, .extended_flags = extended_flags });
 }
 
 pub fn validPath(path: []const u8) bool {
@@ -72,7 +86,7 @@ pub fn tree(repo: Repo, commit_oid: objects.Oid) ![]Entry {
                 errdefer repo.allocator.free(path_copy);
                 try pending.append(repo.allocator, .{ .oid = oid, .path = path_copy });
             } else if (mode == 0o100644 or mode == 0o100755 or mode == 0o120000) {
-                try append(repo, &result, path, oid, mode);
+                try append(repo, &result, path, oid, mode, 0, 0);
             } else return error.UnsupportedTreeMode;
             position += zero + 21;
         }
@@ -122,7 +136,8 @@ pub fn index(repo: Repo) ![]Entry {
         if (name_start >= bytes.len - 20) return error.InvalidIndex;
         const length = std.mem.findScalar(u8, bytes[name_start .. bytes.len - 20], 0) orelse return error.InvalidIndex;
         if (length > 4096) return error.UnsafeTreePath;
-        try append(repo, &entries, bytes[name_start..][0..length], header[40..60].*, std.mem.readInt(u32, header[24..28], .big));
+        const extended_flags = if (extra == 2) std.mem.readInt(u16, bytes[offset + 62 ..][0..2], .big) else 0;
+        try append(repo, &entries, bytes[name_start..][0..length], header[40..60].*, std.mem.readInt(u32, header[24..28], .big), flags, extended_flags);
         const entry_size = 62 + extra + length + 1;
         offset += (entry_size + 7) & ~@as(usize, 7);
     }
@@ -180,7 +195,11 @@ pub fn worktreeOid(repo: Repo, entry: Entry) !?objects.Oid {
 pub fn writeIndex(repo: Repo, entries: []const Entry, lock: std.Io.File) !void {
     var bytes: std.Io.Writer.Allocating = .init(repo.allocator);
     defer bytes.deinit();
-    try bytes.writer.writeAll("DIRC\x00\x00\x00\x02");
+    const extended = for (entries) |entry| {
+        if (entry.extended_flags != 0) break true;
+    } else false;
+    try bytes.writer.writeAll("DIRC");
+    try bytes.writer.writeInt(u32, if (extended) 3 else 2, .big);
     const count = std.math.cast(u32, entries.len) orelse return error.TooManyFiles;
     try bytes.writer.writeInt(u32, count, .big);
     for (entries) |entry| {
@@ -189,8 +208,10 @@ pub fn writeIndex(repo: Repo, entries: []const Entry, lock: std.Io.File) !void {
         std.mem.writeInt(u32, header[24..28], entry.mode, .big);
         @memcpy(header[40..60], &entry.oid);
         const length = std.math.cast(u16, @min(entry.path.len, 0xfff)) orelse return error.UnsafeTreePath;
-        std.mem.writeInt(u16, header[60..62], length, .big);
+        const flags = (entry.flags & 0x8000) | length | (if (entry.extended_flags != 0) @as(u16, 0x4000) else 0);
+        std.mem.writeInt(u16, header[60..62], flags, .big);
         try bytes.writer.writeAll(&header);
+        if (entry.extended_flags != 0) try bytes.writer.writeInt(u16, entry.extended_flags, .big);
         try bytes.writer.writeAll(entry.path);
         try bytes.writer.writeByte(0);
         const remainder = (bytes.written().len - start) % 8;

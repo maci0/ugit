@@ -402,3 +402,22 @@ pub fn hasPromisorPacks(self: Repo) !bool {
     }
     return false;
 }
+
+/// Returns owned shallow-boundary OIDs; caller frees the slice.
+pub fn shallowCommits(self: Repo) ![]objects.Oid {
+    const bytes = self.read("shallow") catch |err| switch (err) {
+        error.FileNotFound => return self.allocator.alloc(objects.Oid, 0),
+        else => return err,
+    };
+    defer self.allocator.free(bytes);
+    var result: std.ArrayList(objects.Oid) = .empty;
+    errdefer result.deinit(self.allocator);
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (line.len == 0) continue;
+        if (result.items.len >= max_refs) return error.TooManyRefs;
+        try result.append(self.allocator, try objects.parseOid(line));
+    }
+    return result.toOwnedSlice(self.allocator);
+}

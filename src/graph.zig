@@ -76,6 +76,8 @@ pub fn peel(repo: Repo, start: Oid) !Oid {
 
 /// Returns owned OIDs, freed by the caller. Includes the starting commit.
 pub fn reachable(repo: Repo, start: Oid) ![]Oid {
+    const shallow = try repo.shallowCommits();
+    defer repo.allocator.free(shallow);
     var seen: std.AutoHashMapUnmanaged(Oid, void) = .empty;
     defer seen.deinit(repo.allocator);
     var pending: std.ArrayList(Oid) = .empty;
@@ -91,6 +93,10 @@ pub fn reachable(repo: Repo, start: Oid) ![]Oid {
         defer repo.allocator.free(object.data);
         if (object.kind != .commit) return error.NotCommit;
         const commit = try parseCommit(object.data);
+        const boundary = for (shallow) |root| {
+            if (std.mem.eql(u8, &root, &oid)) break true;
+        } else false;
+        if (boundary) continue;
         for (commit.parents[0..commit.parent_count]) |parent| {
             if (pending.items.len >= max_commits * max_parents) return error.TooManyCommits;
             if (!seen.contains(parent)) try pending.append(repo.allocator, parent);

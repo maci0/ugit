@@ -337,6 +337,12 @@ fn download(repo: Repo, base: []const u8, wanted: []const objects.Oid, advertise
         try packet(&body.writer, line);
     }
     if (filtered) try packet(&body.writer, "filter blob:none\n");
+    const shallow = try repo.shallowCommits();
+    defer repo.allocator.free(shallow);
+    for (shallow) |oid| {
+        var line: [64]u8 = undefined;
+        try packet(&body.writer, try std.mem.print(&line, "shallow {s}\n", .{objects.formatOid(oid)}));
+    }
     try body.writer.writeAll("0000");
     if (have_head) {
         const head = repo.resolve("HEAD") catch |err| switch (err) {

@@ -17,6 +17,7 @@ fn dirty(repo: Repo) !bool {
     if (index.len != head.len) return true;
     for (index, head) |entry, original| {
         if (!std.mem.eql(u8, entry.path, original.path) or !std.mem.eql(u8, &entry.oid, &original.oid) or entry.mode != original.mode) return true;
+        if (entry.ignoresWorktree()) continue;
         const actual_mode = try worktree.fileMode(repo, entry.path) orelse return true;
         if (actual_mode != entry.mode) return true;
         const actual = try worktree.worktreeOid(repo, entry) orelse return true;
@@ -82,6 +83,8 @@ pub fn describe(repo: Repo, args: []const []const u8, out: *std.Io.Writer) !void
 }
 
 pub fn log(repo: Repo, args: []const []const u8, out: *std.Io.Writer) !void {
+    const shallow = try repo.shallowCommits();
+    defer repo.allocator.free(shallow);
     var expression: []const u8 = "";
     var limit: usize = 100;
     for (args) |arg| {
@@ -124,6 +127,10 @@ pub fn log(repo: Repo, args: []const []const u8, out: *std.Io.Writer) !void {
         for (subject) |byte| try out.writeByte(if (byte == '\n') ' ' else byte);
         try out.print("\x1dmessage:{s}\x1e\n", .{body});
         emitted += 1;
+        const boundary = for (shallow) |root| {
+            if (std.mem.eql(u8, &root, &node.oid)) break true;
+        } else false;
+        if (boundary) continue;
         for (commit.parents[0..commit.parent_count]) |parent| {
             if (seen.contains(parent)) continue;
             if (queue.items.len >= graph.max_commits) return error.TooManyCommits;

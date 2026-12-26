@@ -7,6 +7,10 @@ The local checker SHA-256 was
 `fc391853541abc69f9176c696dab8d4af262b4bd17b4412009e48093ab30b75d`.
 The write and review skills from that repository were read and applied.
 
+This is the initial implementation review. Later changes require a new review;
+these findings do not certify the current checkout. Current verification commands
+are in the [README](../README.md#verify).
+
 ## Gates
 
 - Formatting: `zig fmt --check build.zig tests.zig src`.

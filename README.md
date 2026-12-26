@@ -12,7 +12,7 @@ changes use Zig and its standard library. No Git process, libgit2, libc, curl,
 or other runtime helper is used.
 
 The command contract and input limits are in [docs/CONTRACT.md](docs/CONTRACT.md).
-Your coding standard is recorded in [AGENTS.md](AGENTS.md); verification and the
+The coding standard is recorded in [AGENTS.md](AGENTS.md); verification and the
 manual safety review are in [docs/MISRA-REVIEW.md](docs/MISRA-REVIEW.md).
 Measured build sizes and test results are in [docs/VERIFICATION.md](docs/VERIFICATION.md).
 
@@ -38,16 +38,32 @@ This project does not install that alias or change printer services.
 
 ## Verify
 
+Run from the ugit repository root. For the lint command, first check out the
+pinned checker used by CI:
+
 ```sh
-zig fmt --check build.zig tests.zig src
+mkdir -p .scratch
+checker_path="$(pwd -P)/.scratch/misra-zig"
+if [ "$(git -C "$checker_path" rev-parse --show-toplevel 2>/dev/null)" = "$checker_path" ]; then
+  git -C "$checker_path" fetch --no-tags origin || exit 1
+else
+  git clone https://github.com/maci0/misra-zig "$checker_path" || exit 1
+fi
+git -C "$checker_path" checkout 0f1747715d55ba9fbeb5d40e622f6fd9fd521e96
+```
+
+```sh
+zig fmt --check build.zig build.zig.zon tests.zig src
 zig test tests.zig -target x86_64-linux-musl -ODebug
 zig test tests.zig -target x86_64-linux-musl -OReleaseSafe
-zig run -ODebug ../../misra-zig/tools/misra_lint.zig -- --root tests.zig build.zig tests.zig src/*.zig
+zig run -ODebug .scratch/misra-zig/tools/misra_lint.zig -- --root tests.zig build.zig tests.zig src/*.zig
 zig build
 python tests/conformance.py
 ```
 
 The conformance test needs Python 3 and Git as an oracle and fixture server.
+Run it without inherited `GIT_*` overrides: its fixture Git subprocesses inherit
+the shell environment.
 It creates owned temporary repositories under `.scratch`, binds HTTP only to
 localhost, clears `PATH` for ugit, and removes its fixtures afterwards. It checks
 read results and exit statuses, filtered clone and lazy blobs, incremental

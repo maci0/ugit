@@ -144,3 +144,26 @@ test "ignore rules respect negation anchors and directories" {
     try std.testing.expect(!try rules("/build/\n", "src/build", true, false));
     try std.testing.expect(try rules("build/\n", "src/build", true, false));
 }
+
+/// Applies sparse-checkout patterns to a path and its directory ancestors.
+pub fn sparseIncluded(patterns: []const u8, path: []const u8) !bool {
+    if (!worktree.validPath(path)) return error.UnsafeTreePath;
+    var included = false;
+    var lines = std.mem.splitScalar(u8, patterns, '\n');
+    while (lines.next()) |line| {
+        var offset: usize = 0;
+        while (std.mem.findScalarPos(u8, path, offset, '/')) |slash| {
+            included = try rules(line, path[0..slash], true, included);
+            offset = slash + 1;
+        }
+        included = try rules(line, path, false, included);
+    }
+    return included;
+}
+
+test "sparse patterns apply excluded directories to new paths" {
+    const patterns = "/*\n!/docs/\n!/tests/\n";
+    try std.testing.expect(try sparseIncluded(patterns, "src/main.zig"));
+    try std.testing.expect(!try sparseIncluded(patterns, "docs/new.md"));
+    try std.testing.expect(!try sparseIncluded(patterns, "tests/nested/new.py"));
+}

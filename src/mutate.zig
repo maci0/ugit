@@ -5,6 +5,8 @@ const Repo = @import("Repo.zig");
 const transport = @import("transport.zig");
 const graph = @import("graph.zig");
 const objects = @import("objects.zig");
+const config_file = @import("config.zig");
+const ignore = @import("ignore.zig");
 const worktree = @import("worktree.zig");
 
 fn oidEqual(a: objects.Oid, b: objects.Oid) bool {
@@ -30,8 +32,24 @@ pub fn reset(repo: Repo, oid: objects.Oid, hard: bool, update_head: bool) !void 
     defer worktree.free(repo, target);
     const old = try worktree.index(repo);
     defer worktree.free(repo, old);
-    // Verify every referenced blob before changing the first file.
+    const config = try repo.read("config");
+    defer repo.allocator.free(config);
+    const sparse_value = config_file.value(config, "core", "sparsecheckout") orelse "false";
+    const sparse_enabled = std.ascii.eqlIgnoreCase(sparse_value, "true") or std.ascii.eqlIgnoreCase(sparse_value, "yes") or std.ascii.eqlIgnoreCase(sparse_value, "on") or std.mem.eql(u8, sparse_value, "1");
+    const sparse = if (sparse_enabled) try repo.read("info/sparse-checkout") else null;
+    defer if (sparse) |patterns| repo.allocator.free(patterns);
+    for (target) |*entry| {
+        if (find(old, entry.path)) |previous| {
+            entry.flags = previous.flags;
+            entry.extended_flags = previous.extended_flags;
+        }
+        if (sparse) |patterns| {
+            if (try ignore.sparseIncluded(patterns, entry.path)) entry.extended_flags &= ~@as(u16, 0x4000) else entry.extended_flags |= 0x4000;
+        }
+    }
+    // Verify every materialized blob before changing the first file.
     for (target) |entry| {
+        if (entry.skipWorktree()) continue;
         const object = try blob(repo, entry.oid);
         defer repo.allocator.free(object.data);
         if (object.kind != .blob) return error.InvalidTree;
@@ -66,6 +84,7 @@ pub fn reset(repo: Repo, oid: objects.Oid, hard: bool, update_head: bool) !void 
         };
     }
     for (target) |entry| {
+        if (entry.skipWorktree()) continue;
         if (!hard) {
             if (find(old, entry.path)) |previous| {
                 if (oidEqual(previous.oid, entry.oid) and previous.mode == entry.mode) continue;
@@ -114,11 +133,13 @@ pub fn restore(repo: Repo) !void {
     const entries = try worktree.index(repo);
     defer worktree.free(repo, entries);
     for (entries) |entry| {
+        if (entry.skipWorktree()) continue;
         const object = try blob(repo, entry.oid);
         defer repo.allocator.free(object.data);
         if (object.kind != .blob) return error.InvalidTree;
     }
     for (entries) |entry| {
+        if (entry.skipWorktree()) continue;
         const object = try blob(repo, entry.oid);
         defer repo.allocator.free(object.data);
         try worktree.install(repo, entry, object.data);
@@ -126,7 +147,6 @@ pub fn restore(repo: Repo) !void {
 }
 
 pub fn clean(repo: Repo) !void {
-    const ignore = @import("ignore.zig");
     const entries = try worktree.index(repo);
     defer worktree.free(repo, entries);
     var walker = try repo.dir.walk(repo.allocator);

@@ -4,9 +4,10 @@ CI uses the checksum-pinned official Zig 0.17.0 Linux toolchain and actions
 pinned to full commit IDs. The MISRA checker is pinned to the same public
 `maci0/misra-zig` revision used for the initial review.
 
-Every push to `main` and pull request runs formatting, ShellCheck, packaging
-validator tests, MISRA reachability/lint, and the unit/conformance suite in
-Debug, ReleaseSafe and ReleaseSmall. Two static ReleaseSmall profiles are built:
+Every push to `main`, pull request, `v*` tag and manual dispatch runs formatting,
+ShellCheck, packaging validator tests, MISRA reachability/lint, and the
+unit/conformance suite in Debug, ReleaseSafe and ReleaseSmall. Two static
+ReleaseSmall profiles are built:
 
 - `x86_64-linux-musl`, baseline CPU.
 - `arm-linux-musleabihf`, Cortex-A7 hard-float ABI.

@@ -65,16 +65,61 @@ def main():
         assert checked([binary, '-C', worktree_repo, 'rev-parse', 'HEAD']) == git('rev-parse', 'HEAD')
         assert checked([binary, '-C', worktree_repo, 'status', '--porcelain']) == b''
         total = 2
-        def compare(*argv, returncode=0, sorted_lines=False):
+        def compare(*argv, returncode=0, sorted_lines=False, at=None):
             nonlocal total
-            expected = run(['git', '-C', repo, *argv])
-            actual = run([binary, '-C', repo, *argv])
+            target = repo if at is None else at
+            expected = run(['git', '-C', target, *argv])
+            actual = run([binary, '-C', target, *argv])
             left, right = expected.stdout, actual.stdout
             if sorted_lines:
                 left, right = sorted(left.splitlines()), sorted(right.splitlines())
             assert expected.returncode == actual.returncode == returncode, (argv, expected.returncode, actual.returncode, actual.stderr)
             assert left == right, (argv, expected.stdout, actual.stdout, actual.stderr)
             total += 1
+        metadata = directory / 'metadata-source'
+        checked(['git', 'init', '-b', 'main', metadata])
+        for key, value in [('user.name', 'Fixture'), ('user.email', 'fixture@example.invalid'), ('commit.gpgsign', 'false'), ('tag.gpgsign', 'false')]:
+            checked(['git', '-C', metadata, 'config', key, value])
+        (metadata / 'src').mkdir()
+        (metadata / 'docs').mkdir()
+        (metadata / 'docs/old.md').write_text('excluded documentation\n')
+        revisions = []
+        for revision in range(5):
+            (metadata / 'src/main.txt').write_text(f'version {revision}\n')
+            if revision == 4:
+                (metadata / 'docs/new.md').write_text('new excluded documentation\n')
+            checked(['git', '-C', metadata, 'add', '.'])
+            checked(['git', '-C', metadata, 'commit', '-m', f'version {revision}'])
+            revisions.append(checked(['git', '-C', metadata, 'rev-parse', 'HEAD']).decode().strip())
+        checked(['git', '-C', metadata, 'tag', '-a', 'v1.1.0', revisions[3], '-m', 'boundary tag'])
+        shallow = directory / 'shallow'
+        checked(['git', 'clone', '--depth', '2', '--branch', 'main', metadata.as_uri(), shallow])
+        compare('rev-list', 'HEAD', '--count', at=shallow)
+        compare('describe', '--always', '--tags', '--long', '--dirty', '--abbrev=8', at=shallow)
+        compare('merge-base', '--is-ancestor', 'v1.1.0', 'HEAD', at=shallow)
+        compare('log', 'v1.1.0..HEAD', f'--format={LOG_FORMAT}', '--max-count=100', at=shallow)
+        checked([binary, '-C', shallow, 'fsck', '--full'])
+        total += 1
+        sparse = directory / 'sparse'
+        checked(['git', 'clone', metadata, sparse])
+        checked(['git', '-C', sparse, 'sparse-checkout', 'set', '--no-cone', '/*', '!/docs/'])
+        compare('status', '--porcelain', at=sparse)
+        compare('describe', '--always', '--tags', '--long', '--dirty', at=sparse)
+        checked([binary, '-C', sparse, 'checkout', '-q', '--', '.'])
+        assert not (sparse / 'docs/old.md').exists()
+        assert not (sparse / 'docs/new.md').exists()
+        checked([binary, '-C', sparse, 'reset', '--hard', revisions[0]])
+        assert checked(['git', '-C', sparse, 'ls-files', '-v', 'docs/old.md']).startswith(b'S ')
+        checked([binary, '-C', sparse, 'reset', '--hard', revisions[4]])
+        assert not (sparse / 'docs/old.md').exists()
+        assert not (sparse / 'docs/new.md').exists()
+        assert checked(['git', '-C', sparse, 'ls-files', '-v', 'docs/new.md']).startswith(b'S ')
+        compare('status', '--porcelain', at=sparse)
+        checked(['git', '-C', sparse, 'update-index', '--assume-unchanged', 'src/main.txt'])
+        (sparse / 'src/main.txt').write_text('assumed unchanged\n')
+        compare('status', '--porcelain', at=sparse)
+        compare('describe', '--always', '--tags', '--long', '--dirty', at=sparse)
+        total += 3
         compare('rev-parse', 'HEAD')
         compare('rev-parse', '--abbrev-ref', 'HEAD')
         compare('rev-parse', 'origin/main')

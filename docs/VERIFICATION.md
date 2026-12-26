@@ -1,7 +1,9 @@
 # Initial implementation verification — 2026-10-31
 
 This records the pre-CI implementation build. Current release archives and
-checksums are produced by the release workflow; see `RELEASING.md`.
+checksums are produced by the release workflow; see [RELEASING.md](RELEASING.md).
+The results below apply to that initial build, not subsequent source changes;
+reproduce current checks with the [README instructions](../README.md#verify).
 
 Zig 0.17.0, Linux x86-64 host. Initial implementation gates:
 

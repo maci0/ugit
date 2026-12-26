@@ -83,7 +83,7 @@ safe against a hostile process concurrently rewriting the same repository.
 
 | Input | Bound |
 | --- | --- |
-| CLI argv | 32 arguments, 4096 bytes per argument |
+| CLI arguments (excluding executable) | 32 arguments, 4096 bytes per argument |
 | Inflated object | 16 MiB |
 | Pack / metadata file | 64 MiB |
 | Ref advertisement | 8 MiB |
