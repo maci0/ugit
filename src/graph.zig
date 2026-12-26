@@ -73,11 +73,11 @@ pub fn parseCommitHeader(data: []const u8, out: *CommitHeader) !void {
             out.parents[out.parent_count] = try objects.parseOid(line[7..]);
             out.parent_count += 1;
         } else if (std.mem.startsWith(u8, line, "author ")) {
-            const email = std.mem.find(u8, line, " <") orelse return error.InvalidCommit;
+            const email = findPair(line, ' ', '<') orelse return error.InvalidCommit;
             if (email < 7) return error.InvalidCommit;
             has_author = true;
         } else if (std.mem.startsWith(u8, line, "committer ")) {
-            const end_email = std.mem.find(u8, line, "> ") orelse return error.InvalidCommit;
+            const end_email = findPair(line, '>', ' ') orelse return error.InvalidCommit;
             const tail = line[end_email + 2 ..];
             const space = std.mem.findScalar(u8, tail, ' ') orelse return error.InvalidCommit;
             out.committer_time = try std.fmt.parseInt(i64, tail[0..space], 10);
@@ -85,6 +85,16 @@ pub fn parseCommitHeader(data: []const u8, out: *CommitHeader) !void {
         }
     }
     if (!found_separator or !has_tree or !has_author or !has_committer) return error.InvalidCommit;
+}
+
+fn findPair(data: []const u8, first: u8, second: u8) ?usize {
+    var pos: usize = 0;
+    while (pos + 1 < data.len) {
+        const hit = std.mem.findScalarPos(u8, data, pos, first) orelse return null;
+        if (hit + 1 < data.len and data[hit + 1] == second) return hit;
+        pos = hit + 1;
+    }
+    return null;
 }
 
 /// Returned slices borrow data. All wire fields are validated before use.
@@ -102,7 +112,7 @@ pub fn parseCommit(data: []const u8) !Commit {
     var has_tree = false;
     var has_author = false;
     var has_committer = false;
-    const separator = std.mem.find(u8, data, "\n\n") orelse return error.InvalidCommit;
+    const separator = findPair(data, '\n', '\n') orelse return error.InvalidCommit;
     result.message = data[separator + 2 ..];
     var lines = std.mem.splitScalar(u8, data[0..separator], '\n');
     while (lines.next()) |line| {
@@ -114,10 +124,10 @@ pub fn parseCommit(data: []const u8) !Commit {
             result.parents[result.parent_count] = try objects.parseOid(line[7..]);
             result.parent_count += 1;
         } else if (std.mem.startsWith(u8, line, "author ")) {
-            const email = std.mem.find(u8, line, " <") orelse return error.InvalidCommit;
+            const email = findPair(line, ' ', '<') orelse return error.InvalidCommit;
             if (email < 7) return error.InvalidCommit;
             result.author = line[7..email];
-            const end_email = std.mem.find(u8, line[email..], "> ") orelse return error.InvalidCommit;
+            const end_email = findPair(line[email..], '>', ' ') orelse return error.InvalidCommit;
             const tail = line[email + end_email + 2 ..];
             const space = std.mem.findScalar(u8, tail, ' ') orelse return error.InvalidCommit;
             result.author_time = try std.fmt.parseInt(i64, tail[0..space], 10);
@@ -126,7 +136,7 @@ pub fn parseCommit(data: []const u8) !Commit {
             result.author_tz = tz;
             has_author = true;
         } else if (std.mem.startsWith(u8, line, "committer ")) {
-            const end_email = std.mem.find(u8, line, "> ") orelse return error.InvalidCommit;
+            const end_email = findPair(line, '>', ' ') orelse return error.InvalidCommit;
             const tail = line[end_email + 2 ..];
             const space = std.mem.findScalar(u8, tail, ' ') orelse return error.InvalidCommit;
             result.timestamp = try std.fmt.parseInt(i64, tail[0..space], 10);

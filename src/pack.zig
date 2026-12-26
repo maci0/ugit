@@ -906,6 +906,39 @@ pub const Cache = struct {
         return null;
     }
 
+    pub const PrefixObject = struct {
+        kind: objects.Kind,
+        len: usize,
+        complete: bool,
+    };
+
+    /// Decodes up to `dst.len` prefix bytes of a non-delta packed object into caller-supplied
+    /// storage with zero heap allocation. Returns null if the object is absent, delta-encoded,
+    /// or crosses a pack window boundary (caller falls back to full `find`).
+    pub fn findObjectPrefix(
+        self: *Cache,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        common: std.Io.Dir,
+        oid: objects.Oid,
+        dst: []u8,
+    ) !?PrefixObject {
+        try self.ensureLoaded(allocator, io, common);
+        const count = self.entries.items.len;
+        if (count == 0) return null;
+        const hint = if (self.last_hit_pack < count) self.last_hit_pack else 0;
+        if (try lookupOffsetInEntry(self, allocator, io, hint, &self.entries.items[hint], oid)) |offset| {
+            return try decodePrefixFromCachedPack(self, allocator, io, hint, offset, dst);
+        }
+        for (self.entries.items, 0..) |*entry, pack_index| {
+            if (pack_index == hint) continue;
+            const offset = try lookupOffsetInEntry(self, allocator, io, pack_index, entry, oid) orelse continue;
+            self.last_hit_pack = pack_index;
+            return try decodePrefixFromCachedPack(self, allocator, io, pack_index, offset, dst);
+        }
+        return null;
+    }
+
     pub fn has(self: *Cache, allocator: std.mem.Allocator, io: std.Io, common: std.Io.Dir, oid: objects.Oid) !bool {
         try self.ensureLoaded(allocator, io, common);
         const count = self.entries.items.len;
@@ -1495,6 +1528,59 @@ fn readPackEntryWindowed(
         }
     }
     return readPackEntryFromFile(cache, allocator, io, pack_index, entry, pack_end, object_offset);
+}
+
+fn decodePrefixFromCachedPack(
+    cache: *Cache,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    pack_index: usize,
+    initial: u64,
+    dst: []u8,
+) !?Cache.PrefixObject {
+    if (cache.lookupObjCache(pack_index, initial)) |slot| {
+        const n = @min(slot.data.len, dst.len);
+        objects.copyBytes(dst[0..n], slot.data[0..n]);
+        return .{
+            .kind = slot.kind,
+            .len = n,
+            .complete = n == slot.data.len,
+        };
+    }
+    const entry = &cache.entries.items[pack_index];
+    try cache.ensurePackOpen(io, entry);
+    if (entry.pack_len < 32 or entry.pack_len > max_local_pack_bytes) return error.InvalidPack;
+    const pack_end: u64 = entry.pack_len - 20;
+    if (initial < 12 or initial >= pack_end) return error.InvalidPack;
+    const file = entry.file orelse return error.InvalidPack;
+    const slot = try selectPackWindow(cache, allocator, io, file, pack_index, entry, pack_end, initial);
+    const win = slot.buf orelse return null;
+    const win_end: u64 = slot.start + slot.len;
+    if (initial < slot.start or initial >= win_end) return null;
+    const rel = std.math.cast(usize, initial - slot.start) orelse return error.Overflow;
+    const clamped_end = @min(win_end, pack_end);
+    const avail = std.math.cast(usize, clamped_end - initial) orelse return error.Overflow;
+    const truncated_is_window_end = clamped_end < pack_end;
+    const hdr = try parsePackEntryHeader(cache, allocator, io, pack_index, win[rel..][0..avail], entry, initial, truncated_is_window_end) orelse return null;
+    if (hdr.base_offset != null) return null;
+    const object_kind: objects.Kind = switch (hdr.kind) {
+        1 => .commit,
+        2 => .tree,
+        3 => .blob,
+        4 => .tag,
+        else => return error.InvalidPack,
+    };
+    const want = @min(hdr.expected_size, dst.len);
+    const win_data = win[rel + hdr.data_pos ..][0 .. avail - hdr.data_pos];
+    const got = zlib.inflatePrefix(win_data, dst[0..want]) catch |err| switch (err) {
+        error.TruncatedInput => return null,
+        else => return error.InvalidPack,
+    };
+    return .{
+        .kind = object_kind,
+        .len = got,
+        .complete = got == hdr.expected_size,
+    };
 }
 
 fn decodeFromCachedPack(

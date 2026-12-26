@@ -613,55 +613,69 @@ fn parseRootCacheTree(ext_data: []const u8, expected_entries: usize) ?objects.Oi
 
 fn validateAndCheckQuoteImpl(comptime quote_path: bool, path: []const u8) !bool {
     if (path.len == 0 or path.len > 4096 or path[0] == '/' or path[path.len - 1] == '/') return error.UnsafeTreePath;
-    const v_zero: @Vector(16, u8) = @splat(0);
     const v_bslash: @Vector(16, u8) = @splat('\\');
     const v_slash: @Vector(16, u8) = @splat('/');
     const v_dot: @Vector(16, u8) = @splat('.');
+    const v_quote: @Vector(16, u8) = @splat('"');
+    const v_bias: @Vector(16, u8) = @splat(96);
+    const v_nonprint_i8: @Vector(16, i8) = @splat(-33);
     const v_32: @Vector(16, u8) = @splat(32);
     const v_127: @Vector(16, u8) = @splat(127);
-    const v_quote: @Vector(16, u8) = @splat('"');
     var prev_slash: u16 = 1;
-    var bad_vec: @Vector(16, bool) = @splat(false);
+    var special_vec: @Vector(16, bool) = @splat(false);
     var susp_acc: u16 = 0;
-    var quote_vec: @Vector(16, bool) = @splat(false);
     var i: usize = 0;
     while (i + 16 <= path.len) : (i += 16) {
         const chunk: @Vector(16, u8) = path[i..][0..16].*;
-        bad_vec = bad_vec | (chunk == v_zero) | (chunk == v_bslash);
         const slashes: u16 = @bitCast(chunk == v_slash);
         const dots: u16 = @bitCast(chunk == v_dot);
         susp_acc |= ((slashes << 1) | prev_slash) & (slashes | dots);
         prev_slash = slashes >> 15;
-        const hi_mask = if (quote_path) (chunk >= v_127) else (chunk == v_127);
-        quote_vec = quote_vec | (chunk < v_32) | hi_mask | (chunk == v_quote);
+        const range_bad = if (quote_path)
+            @as(@Vector(16, i8), @bitCast(chunk +% v_bias)) >= v_nonprint_i8
+        else
+            (chunk < v_32) | (chunk == v_127);
+        special_vec = special_vec | range_bad | (chunk == v_quote) | (chunk == v_bslash);
     }
     if (i < path.len and path.len >= 16) {
         const tail_start = path.len - 16;
         const tail_prev: u16 = @intFromBool(path[tail_start - 1] == '/');
         const chunk: @Vector(16, u8) = path[tail_start..][0..16].*;
-        bad_vec = bad_vec | (chunk == v_zero) | (chunk == v_bslash);
         const slashes: u16 = @bitCast(chunk == v_slash);
         const dots: u16 = @bitCast(chunk == v_dot);
         susp_acc |= ((slashes << 1) | tail_prev) & (slashes | dots);
-        const hi_mask = if (quote_path) (chunk >= v_127) else (chunk == v_127);
-        quote_vec = quote_vec | (chunk < v_32) | hi_mask | (chunk == v_quote);
+        const range_bad = if (quote_path)
+            @as(@Vector(16, i8), @bitCast(chunk +% v_bias)) >= v_nonprint_i8
+        else
+            (chunk < v_32) | (chunk == v_127);
+        special_vec = special_vec | range_bad | (chunk == v_quote) | (chunk == v_bslash);
         i = path.len;
     }
-    if (@reduce(.Or, bad_vec)) return error.UnsafeTreePath;
-    const lut = if (quote_path) &quote_lut_ascii else &quote_lut_utf8;
-    var qmask: u8 = 0;
-    var prev_is_slash = prev_slash != 0;
-    while (i < path.len) : (i += 1) {
-        const b = path[i];
-        if (b == 0 or b == '\\') return error.UnsafeTreePath;
-        if (prev_is_slash and (b == '/' or b == '.')) {
-            susp_acc = 1;
+    if (i < path.len) {
+        const lut = if (quote_path) &quote_lut_ascii else &quote_lut_utf8;
+        var qmask: u8 = 0;
+        var prev_is_slash = prev_slash != 0;
+        while (i < path.len) : (i += 1) {
+            const b = path[i];
+            if (b == 0 or b == '\\') return error.UnsafeTreePath;
+            if (prev_is_slash and (b == '/' or b == '.')) {
+                susp_acc = 1;
+            }
+            prev_is_slash = (b == '/');
+            qmask |= lut[b];
         }
-        prev_is_slash = (b == '/');
-        qmask |= lut[b];
+        if (susp_acc != 0 and !validPathSlow(path)) return error.UnsafeTreePath;
+        return qmask != 0;
+    }
+    if (@reduce(.Or, special_vec)) {
+        for (path) |b| {
+            if (b == 0 or b == '\\') return error.UnsafeTreePath;
+        }
+        if (susp_acc != 0 and !validPathSlow(path)) return error.UnsafeTreePath;
+        return true;
     }
     if (susp_acc != 0 and !validPathSlow(path)) return error.UnsafeTreePath;
-    return @reduce(.Or, quote_vec) or (qmask != 0);
+    return false;
 }
 
 fn validateAndCheckQuote(path: []const u8, quote_path: bool) !bool {
@@ -825,6 +839,56 @@ pub fn streamLsFiles(
     stream.start += 12;
 
     var out: FastOut = .{ .writer = writer };
+    if (!nul_terminated and pathspecs.len == 0 and quote_path) {
+        for (0..count) |_| {
+            if (stream.end - stream.start < 63) {
+                if (try stream.ensure(63) < 63) return error.InvalidIndex;
+            }
+            const flags = readIntFast(u16, stream.buf[stream.start + 60 ..][0..2], .big);
+            const extra: usize = if ((flags & 0x4000) != 0) 2 else 0;
+            const flag_len: usize = flags & 0x0fff;
+
+            var name_start: usize = 0;
+            var length: usize = 0;
+            if (flag_len < 0x0fff) {
+                const entry_size = 62 + extra + flag_len + 1;
+                const padded_size = (entry_size + 7) & ~@as(usize, 7);
+                if (stream.end - stream.start < padded_size) {
+                    if (try stream.ensure(padded_size) < padded_size) return error.InvalidIndex;
+                }
+                name_start = stream.start + 62 + extra;
+                if (stream.buf[name_start + flag_len] != 0) return error.InvalidIndex;
+                length = flag_len;
+                stream.start += padded_size;
+            } else {
+                const max_needed = 62 + extra + 4097 + 8;
+                const avail = try stream.ensure(max_needed);
+                if (avail < 62 + extra + 1) return error.InvalidIndex;
+                name_start = stream.start + 62 + extra;
+                const search_end = stream.start + avail;
+                const nul_rel = std.mem.findScalar(u8, stream.buf[name_start..search_end], 0) orelse return error.InvalidIndex;
+                if (nul_rel > 4096) return error.UnsafeTreePath;
+                const entry_size = 62 + extra + nul_rel + 1;
+                const padded_size = (entry_size + 7) & ~@as(usize, 7);
+                if (avail < padded_size) return error.InvalidIndex;
+                length = nul_rel;
+                stream.start += padded_size;
+            }
+
+            const name = stream.buf[name_start..][0..length];
+            const needs_quote = try validateAndCheckQuoteImpl(true, name);
+            if (!needs_quote) {
+                stream.buf[name_start + length] = '\n';
+                try out.writeAll(stream.buf[name_start .. name_start + length + 1]);
+            } else {
+                try out.flush();
+                try writeQuotedBody(writer, name, true);
+                try writer.writeByte('\n');
+            }
+        }
+        try out.flush();
+        return;
+    }
     for (0..count) |_| {
         if (try stream.ensure(63) < 63) return error.InvalidIndex;
         const flags = readIntFast(u16, stream.buf[stream.start + 60 ..][0..2], .big);
@@ -1032,22 +1096,42 @@ const quote_lut_utf8: [256]u8 = blk: {
 };
 
 pub fn pathNeedsQuote(path: []const u8, quote_path: bool, quote_space: bool) bool {
-    const v_32: @Vector(16, u8) = @splat(32);
-    const v_127: @Vector(16, u8) = @splat(127);
-    const v_bslash: @Vector(16, u8) = @splat('\\');
-    const v_quote: @Vector(16, u8) = @splat('"');
-    var i: usize = 0;
-    while (i + 16 <= path.len) : (i += 16) {
-        const v: @Vector(16, u8) = path[i..][0..16].*;
-        const lo_mask = if (quote_space) (v <= v_32) else (v < v_32);
-        const hi_mask = if (quote_path) (v >= v_127) else (v == v_127);
-        const bad = lo_mask | hi_mask | (v == v_bslash) | (v == v_quote);
-        if (@reduce(.Or, bad)) return true;
+    if (path.len >= 16) {
+        const v_32: @Vector(16, u8) = @splat(32);
+        const v_127: @Vector(16, u8) = @splat(127);
+        const v_bslash: @Vector(16, u8) = @splat('\\');
+        const v_quote: @Vector(16, u8) = @splat('"');
+        var i: usize = 0;
+        const limit = path.len - 16;
+        while (i < limit) : (i += 16) {
+            const v: @Vector(16, u8) = path[i..][0..16].*;
+            const lo_mask = if (quote_space) (v <= v_32) else (v < v_32);
+            const hi_mask = if (quote_path) (v >= v_127) else (v == v_127);
+            const bad = lo_mask | hi_mask | (v == v_bslash) | (v == v_quote);
+            if (@reduce(.Or, bad)) return true;
+        }
+        const tail: @Vector(16, u8) = path[limit..][0..16].*;
+        const lo_t = if (quote_space) (tail <= v_32) else (tail < v_32);
+        const hi_t = if (quote_path) (tail >= v_127) else (tail == v_127);
+        return @reduce(.Or, lo_t | hi_t | (tail == v_bslash) | (tail == v_quote));
+    }
+    if (path.len >= 8) {
+        const v_32: @Vector(8, u8) = @splat(32);
+        const v_127: @Vector(8, u8) = @splat(127);
+        const v_bslash: @Vector(8, u8) = @splat('\\');
+        const v_quote: @Vector(8, u8) = @splat('"');
+        const head: @Vector(8, u8) = path[0..8].*;
+        const tail: @Vector(8, u8) = path[path.len - 8 ..][0..8].*;
+        const lo_h = if (quote_space) (head <= v_32) else (head < v_32);
+        const hi_h = if (quote_path) (head >= v_127) else (head == v_127);
+        const lo_t = if (quote_space) (tail <= v_32) else (tail < v_32);
+        const hi_t = if (quote_path) (tail >= v_127) else (tail == v_127);
+        return @reduce(.Or, lo_h | hi_h | (head == v_bslash) | (head == v_quote) |
+            lo_t | hi_t | (tail == v_bslash) | (tail == v_quote));
     }
     const lut = if (quote_path) &quote_lut_ascii else &quote_lut_utf8;
     var mask: u8 = 0;
-    while (i < path.len) : (i += 1) {
-        const b = path[i];
+    for (path) |b| {
         mask |= lut[b] | @as(u8, @intFromBool(quote_space and b == 32));
     }
     return mask != 0;
@@ -1140,6 +1224,42 @@ const LsTreeSink = union(enum) {
         quote_path: bool,
         nul_terminated: bool,
     ) !void {
+        const term: u8 = if (nul_terminated) 0 else '\n';
+        if (!name_only and (nul_terminated or !entry_needs_quote)) {
+            const prefix: []const u8 = switch (mode) {
+                0o100644 => "100644 blob ",
+                0o100755 => "100755 blob ",
+                0o120000 => "120000 blob ",
+                0o40000 => "040000 tree ",
+                0o160000 => "160000 commit ",
+                else => return error.InvalidTree,
+            };
+            const total_len = prefix.len + 40 + 1 + path.len + 1;
+            switch (self.*) {
+                .list => |l| {
+                    try l.buf.ensureUnusedCapacity(l.allocator, total_len);
+                    const start = l.buf.items.len;
+                    l.buf.items.len = start + total_len;
+                    const dst = l.buf.items[start..][0..total_len];
+                    objects.copyBytes(dst[0..prefix.len], prefix);
+                    objects.formatOidInto(oid, dst[prefix.len..][0..40]);
+                    dst[prefix.len + 40] = '\t';
+                    objects.copyBytes(dst[prefix.len + 41 ..][0..path.len], path);
+                    dst[prefix.len + 41 + path.len] = term;
+                    return;
+                },
+                .writer => |w| {
+                    const hex = objects.formatOid(oid);
+                    try w.writeAll(prefix);
+                    try w.writeAll(&hex);
+                    try w.writeAll("\t");
+                    try w.writeAll(path);
+                    const t: [1]u8 = .{term};
+                    try w.writeAll(&t);
+                    return;
+                },
+            }
+        }
         switch (self.*) {
             .writer => |w| {
                 try w.flush();

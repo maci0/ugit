@@ -40,11 +40,34 @@ pub fn parseOid(text: []const u8) DecodeError!Oid {
     return oid;
 }
 
+pub fn formatOidInto(oid: Oid, out: *[40]u8) void {
+    const v: @Vector(16, u8) = oid[0..16].*;
+    const v_4: @Vector(16, u3) = @splat(4);
+    const v_mask: @Vector(16, u8) = @splat(0x0f);
+    const v_zero: @Vector(16, u8) = @splat('0');
+    const v_nine: @Vector(16, u8) = @splat(9);
+    const v_off: @Vector(16, u8) = @splat(39);
+    const v_nil: @Vector(16, u8) = @splat(0);
+
+    const hi = v >> v_4;
+    const lo = v & v_mask;
+    const hi_hex = hi + v_zero + @select(u8, hi > v_nine, v_off, v_nil);
+    const lo_hex = lo + v_zero + @select(u8, lo > v_nine, v_off, v_nil);
+
+    const lo_mask: [16]i32 = .{ 0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7, -8 };
+    const hi_mask: [16]i32 = .{ 8, -9, 9, -10, 10, -11, 11, -12, 12, -13, 13, -14, 14, -15, 15, -16 };
+    out[0..16].* = @shuffle(u8, hi_hex, lo_hex, lo_mask);
+    out[16..32].* = @shuffle(u8, hi_hex, lo_hex, hi_mask);
+
+    out[32..34].* = hex_pairs[oid[16]];
+    out[34..36].* = hex_pairs[oid[17]];
+    out[36..38].* = hex_pairs[oid[18]];
+    out[38..40].* = hex_pairs[oid[19]];
+}
+
 pub fn formatOid(oid: Oid) [40]u8 {
-    var out: [40]u8 = @splat(0);
-    for (oid, 0..) |b, i| {
-        out[i * 2 ..][0..2].* = hex_pairs[b];
-    }
+    var out: [40]u8 = undefined;
+    formatOidInto(oid, &out);
     return out;
 }
 
@@ -89,19 +112,28 @@ const Cursor = struct {
 /// `-Osmall` (`ReleaseSmall`) does not fall back to `compiler_rt`'s byte-at-a-time `memcpy`.
 pub fn copyBytes(dst: []u8, src: []const u8) void {
     std.debug.assert(dst.len == src.len);
-    var i: usize = 0;
     const len = dst.len;
-    while (len - i >= 16) : (i += 16) {
-        const v: @Vector(16, u8) = src[i..][0..16].*;
-        dst[i..][0..16].* = v;
+    if (len >= 16) {
+        var i: usize = 0;
+        const limit = len - 16;
+        while (i < limit) : (i += 16) {
+            const v: @Vector(16, u8) = src[i..][0..16].*;
+            dst[i..][0..16].* = v;
+        }
+        const tail: @Vector(16, u8) = src[limit..][0..16].*;
+        dst[limit..][0..16].* = tail;
+        return;
     }
-    if (len - i >= 8) {
-        dst[i..][0..8].* = src[i..][0..8].*;
-        i += 8;
+    var i: usize = 0;
+    if (len >= 8) {
+        dst[0..8].* = src[0..8].*;
+        dst[len - 8 ..][0..8].* = src[len - 8 ..][0..8].*;
+        return;
     }
-    if (len - i >= 4) {
-        dst[i..][0..4].* = src[i..][0..4].*;
-        i += 4;
+    if (len >= 4) {
+        dst[0..4].* = src[0..4].*;
+        dst[len - 4 ..][0..4].* = src[len - 4 ..][0..4].*;
+        return;
     }
     while (i < len) : (i += 1) {
         dst[i] = src[i];

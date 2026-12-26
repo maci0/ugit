@@ -215,7 +215,7 @@ fn describeCommitGraph(
         tag: DescribeTagRef,
         cg_idx: u32,
     };
-    var candidates: [10]DescribeCandidate = @splat(.{
+    var candidates: [4]DescribeCandidate = @splat(.{
         .tag = .{ .name = "", .tag_oid = @splat(0), .commit_oid = @splat(0), .annotated = false },
         .cg_idx = 0,
     });
@@ -237,7 +237,7 @@ fn describeCommitGraph(
             if (cand_count >= candidates.len) break;
         }
         if (first_found_pops) |fp| {
-            if (pops >= fp * 2 + 256) break;
+            if (pops >= fp + 128) break;
         }
         if (!try cg_chain.loadFastInto(repo.io, top.cg_idx, &fc)) return false;
         for (fc.parents[0..fc.parent_count]) |p_idx| {
@@ -427,15 +427,25 @@ fn logHeapPop(heap: *std.ArrayList(LogHeapItem)) ?LogHeapItem {
     return top;
 }
 
+fn findDoubleNewline(data: []const u8) ?usize {
+    var pos: usize = 0;
+    while (pos + 1 < data.len) {
+        const nl = std.mem.findScalarPos(u8, data, pos, '\n') orelse return null;
+        if (nl + 1 < data.len and data[nl + 1] == '\n') return nl;
+        pos = nl + 1;
+    }
+    return null;
+}
+
 fn extractCommitMessage(data: []const u8) ![]const u8 {
     if (!std.mem.startsWith(u8, data, "tree ")) return error.InvalidCommit;
-    const sep = std.mem.find(u8, data, "\n\n") orelse return error.InvalidCommit;
+    const sep = findDoubleNewline(data) orelse return error.InvalidCommit;
     return data[sep + 2 ..];
 }
 
 fn writeCommitLog(out: *std.Io.Writer, oid: objects.Oid, data: []const u8) !void {
     const commit = try graph.parseCommit(data);
-    const end_subject = std.mem.find(u8, commit.message, "\n\n") orelse commit.message.len;
+    const end_subject = findDoubleNewline(commit.message) orelse commit.message.len;
     const subject = std.mem.trim(u8, commit.message[0..end_subject], "\n");
     const body = if (end_subject < commit.message.len) commit.message[end_subject + 2 ..] else "";
     try out.print("sha:{s}\x1dauthor:{s}\x1ddate:{d}\x1dsubject:", .{ objects.formatOid(oid), commit.author, commit.timestamp });
@@ -452,7 +462,7 @@ fn writeCommitLog(out: *std.Io.Writer, oid: objects.Oid, data: []const u8) !void
 
 fn writeCommitOneline(out: *std.Io.Writer, oid: objects.Oid, data: []const u8) !void {
     const message = try extractCommitMessage(data);
-    const end_subject = std.mem.find(u8, message, "\n\n") orelse message.len;
+    const end_subject = findDoubleNewline(message) orelse message.len;
     const subject = std.mem.trim(u8, message[0..end_subject], "\r\n");
     const digits = "0123456789abcdef";
     var prefix: [8]u8 = .{
@@ -488,7 +498,7 @@ const LogFormat = enum {
 fn writeCommitCustomFormat(out: *std.Io.Writer, oid: objects.Oid, data: []const u8, spec: []const u8, nul_terminated: bool) !void {
     const commit = try graph.parseCommit(data);
     const hex = objects.formatOid(oid);
-    const end_subject = std.mem.find(u8, commit.message, "\n\n") orelse commit.message.len;
+    const end_subject = findDoubleNewline(commit.message) orelse commit.message.len;
     const subject = std.mem.trim(u8, commit.message[0..end_subject], "\r\n");
     const body = if (end_subject < commit.message.len) commit.message[end_subject + 2 ..] else "";
 
@@ -900,6 +910,32 @@ fn emitLogCommit(
     tree_cache: ?*diff.TreeByteCache,
     out: *std.Io.Writer,
 ) !void {
+    if ((format == .oneline or format == .subject) and !diff_flags.any()) {
+        var prefix_buf: [512]u8 = undefined;
+        if (try repo.objectPrefix(oid, &prefix_buf)) |p| {
+            if (p.kind == .commit) {
+                const slice = prefix_buf[0..p.len];
+                if (findDoubleNewline(slice)) |split| {
+                    const body_start = split + 2;
+                    if (p.complete or std.mem.findScalarPos(u8, slice, body_start, '\n') != null) {
+                        if (format == .oneline) {
+                            try writeCommitOneline(out, oid, slice);
+                        } else {
+                            try writeCommitSubject(out, slice);
+                        }
+                        return;
+                    }
+                } else if (p.complete) {
+                    if (format == .oneline) {
+                        try writeCommitOneline(out, oid, slice);
+                    } else {
+                        try writeCommitSubject(out, slice);
+                    }
+                    return;
+                }
+            }
+        }
+    }
     const object = try repo.object(oid);
     defer repo.allocator.free(object.data);
     if (object.kind != .commit) return error.NotCommit;
@@ -1313,6 +1349,19 @@ fn refCommitterTime(repo: Repo, ref: Repo.RefDetail) !?i64 {
 
 fn refCreatorTime(repo: Repo, ref: Repo.RefDetail) !?i64 {
     if (ref.peeled_oid != null) {
+        var prefix_buf: [256]u8 = undefined;
+        if (try repo.objectPrefix(ref.oid, &prefix_buf)) |p| {
+            if (p.kind == .tag) {
+                const slice = prefix_buf[0..p.len];
+                if (tagTimestamp(slice)) |ts| {
+                    return ts;
+                } else |_| {
+                    if (p.complete) return 0;
+                }
+            } else {
+                return null;
+            }
+        }
         const obj = repo.object(ref.oid) catch |err| switch (err) {
             error.UnknownObject, error.InvalidObject => return null,
             else => return err,
@@ -1325,6 +1374,19 @@ fn refCreatorTime(repo: Repo, ref: Repo.RefDetail) !?i64 {
     }
     if (try repo.commitGraphLookup(ref.oid)) |meta| {
         return meta.committer_time;
+    }
+    var prefix_buf: [256]u8 = undefined;
+    if (try repo.objectPrefix(ref.oid, &prefix_buf)) |p| {
+        if (p.kind == .tag) {
+            const slice = prefix_buf[0..p.len];
+            if (tagTimestamp(slice)) |ts| {
+                return ts;
+            } else |_| {
+                if (p.complete) return 0;
+            }
+        } else if (p.kind == .tree or p.kind == .blob) {
+            return null;
+        }
     }
     const obj = repo.object(ref.oid) catch |err| switch (err) {
         error.UnknownObject, error.InvalidObject => return null,
@@ -1633,10 +1695,17 @@ fn tagTimestamp(data: []const u8) !i64 {
     var lines = std.mem.splitScalar(u8, data, '\n');
     while (lines.next()) |line| {
         if (!std.mem.startsWith(u8, line, "tagger ")) continue;
-        const end_email = std.mem.find(u8, line, "> ") orelse return error.InvalidTag;
-        const tail = line[end_email + 2 ..];
-        const space = std.mem.findScalar(u8, tail, ' ') orelse return error.InvalidTag;
-        return std.fmt.parseInt(i64, tail[0..space], 10);
+        var pos: usize = 7;
+        while (pos + 1 < line.len) {
+            const gt = std.mem.findScalarPos(u8, line, pos, '>') orelse return error.InvalidTag;
+            if (gt + 1 < line.len and line[gt + 1] == ' ') {
+                const tail = line[gt + 2 ..];
+                const space = std.mem.findScalar(u8, tail, ' ') orelse return error.InvalidTag;
+                return std.fmt.parseInt(i64, tail[0..space], 10);
+            }
+            pos = gt + 1;
+        }
+        return error.InvalidTag;
     }
     return 0;
 }

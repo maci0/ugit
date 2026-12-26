@@ -1161,6 +1161,25 @@ pub fn object(self: Repo, oid: objects.Oid) !Object {
     return error.UnknownObject;
 }
 
+pub const PrefixObject = pack.Cache.PrefixObject;
+
+/// Reads up to `dst.len` prefix bytes of a non-delta packed object into caller-supplied storage
+/// with zero heap allocation. Returns null if unavailable as a prefix (caller falls back to `object`).
+pub fn objectPrefix(self: Repo, oid: objects.Oid, dst: []u8) !?PrefixObject {
+    const pbase = self.primaryPackBase();
+    if (try self.packs.findObjectPrefix(self.allocator, self.io, pbase, oid, dst)) |found| {
+        return found;
+    }
+    if (self.alt_objects) |alts| {
+        for (alts.entries[0..alts.len]) |*e| {
+            if (try e.packs.findObjectPrefix(self.allocator, self.io, e.dir, oid, dst)) |found| {
+                return found;
+            }
+        }
+    }
+    return null;
+}
+
 /// Caller frees object.data. Always verifies the canonical SHA-1 object ID,
 /// including for packed objects (used by `fsck`).
 pub fn objectVerified(self: Repo, oid: objects.Oid) !Object {

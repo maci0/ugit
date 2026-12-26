@@ -3492,14 +3492,21 @@ fn lookupLiteralTreeEntry(
 
         var cursor: usize = 0;
         var found: ?LiteralEntry = null;
-        while (try nextTreeEntry(loaded.bytes, &cursor)) |ent| {
-            if (std.mem.eql(u8, ent.name, part)) {
-                found = .{ .mode = ent.mode, .oid = ent.oid };
+        const bytes = loaded.bytes;
+        while (cursor < bytes.len) {
+            const space = std.mem.findScalarPos(u8, bytes, cursor, ' ') orelse return error.InvalidTree;
+            const nul = std.mem.findScalarPos(u8, bytes, space + 1, 0) orelse return error.InvalidTree;
+            if (bytes.len - nul - 1 < 20) return error.InvalidTree;
+            const name = bytes[space + 1 .. nul];
+            const oid_start = nul + 1;
+            const mode_bytes = bytes[cursor..space];
+            cursor = oid_start + 20;
+            if (name.len == part.len and std.mem.eql(u8, name, part)) {
+                const mode = std.fmt.parseInt(u32, mode_bytes, 8) catch return error.InvalidTree;
+                found = .{ .mode = mode, .oid = bytes[oid_start..][0..20].* };
                 break;
             }
-            // Git trees are sorted with a virtual '/' on directories, so once ent.name > part
-            // and doesn't share a prefix that could order after part, we can stop early.
-            if (ent.name.len > 0 and part.len > 0 and ent.name[0] > part[0]) break;
+            if (name.len > 0 and part.len > 0 and name[0] > part[0]) break;
         }
         const entry = found orelse return null;
         if (is_last) return entry;
