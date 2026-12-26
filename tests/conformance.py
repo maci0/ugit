@@ -135,7 +135,8 @@ def check_sparse(binary, source, revisions, target, cone):
 
 def check_edits_stay_visible(binary, directory):
     """Index writes and merges must not hide or overwrite an edited file. Its times are set back: they were
-    recorded as those of the committed content, which only shows once the index is newer than the file."""
+    recorded as those of the committed content, which only shows once the index is newer than the file. Every
+    edit changes the size, because Git compares only times and sizes."""
     target = directory / 'edits'
     checked(['git', 'init', '-b', 'main', target])
     def git(*argv):
@@ -150,10 +151,10 @@ def check_edits_stay_visible(binary, directory):
     git('add', '.')
     git('commit', '-m', 'base')
     git('checkout', '-b', 'side')
-    write('a', '2\n')
+    write('a', 'side\n')
     git('commit', '-am', 'side')
     git('checkout', 'main')
-    write('b', '3\n')
+    write('b', 'changed\n')
     git('commit', '-am', 'main')
     count = 0
     for command in (('restore', '--staged', 'a'), ('reset', '-q', 'HEAD', '--', 'a'), ('read-tree', 'HEAD')):
@@ -168,7 +169,7 @@ def check_edits_stay_visible(binary, directory):
     git('checkout', '--', 'a')
     write('b', 'mine\n')
     checked([binary, '-C', target, 'merge', '--no-ff', 'side'])
-    assert ((target / 'a').read_text(), (target / 'b').read_text()) == ('2\n', 'mine\n')
+    assert ((target / 'a').read_text(), (target / 'b').read_text()) == ('side\n', 'mine\n')
     compare_at(binary, target, 'status', '--porcelain')
     return count + 1
 
