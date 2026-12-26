@@ -48,7 +48,9 @@ def make_history(directory):
         if revision == 4:
             (source / 'docs/new.md').write_text('new\n')
         checked(['git', '-C', source, 'add', '.'])
-        checked(['git', '-C', source, 'commit', '-m', f'version {revision}'])
+        stamp = f'{1700000000 + revision * 60} +0000'
+        env = dict(os.environ, GIT_AUTHOR_DATE=stamp, GIT_COMMITTER_DATE=stamp)
+        checked(['git', '-C', source, 'commit', '-m', f'version {revision}'], env=env)
         revisions.append(checked(['git', '-C', source, 'rev-parse', 'HEAD']).decode().strip())
     checked(['git', '-C', source, 'tag', '-a', 'v1.1.0', revisions[3], '-m', 'boundary'])
     checked(['git', 'clone', '--bare', source, directory / 'history.git'])
@@ -63,7 +65,7 @@ def check_shallow(binary, target):
         ('merge-base', '--is-ancestor', 'v1.1.0', 'HEAD'),
         ('log', 'v1.1.0..HEAD', f'--format={LOG_FORMAT}', '--max-count=100'),
         ('log', '--oneline', '--stat', '--no-color', '-n', '100'),
-        ('show', '--no-color', '--stat', '--patch', '--pretty=tformat:%h %ad %s', '--date=iso-strict', 'v1.1.0', '--'),
+        ('show', '--no-color', '--stat', '--patch', '--pretty=tformat:%h %ad %s', '--date=iso-strict', 'v1.1.0^{commit}', '--'),
         ('status', '--porcelain', '-b'),
         ('rev-parse', '--verify', '--quiet', 'v1.1.0~1'),
     ]
