@@ -5647,7 +5647,13 @@ fn mvCommand(repo: Repo, args: []const []const u8) !void {
     defer src_p.dir.close(repo.io);
     const dst_p = try worktree.parent(repo, dst, true);
     defer dst_p.dir.close(repo.io);
-    try std.Io.Dir.rename(src_p.dir, src_p.name, dst_p.dir, dst_p.name, repo.io);
+    std.Io.Dir.rename(src_p.dir, src_p.name, dst_p.dir, dst_p.name, repo.io) catch |err| switch (err) {
+        error.CrossDevice => {
+            try worktree.copyFileReflink(repo.io, src_p.dir, src_p.name, dst_p.dir, dst_p.name, null);
+            try src_p.dir.deleteFile(repo.io, src_p.name);
+        },
+        else => return err,
+    };
 
     const cur_index = try worktree.index(repo);
     defer worktree.free(repo, cur_index);

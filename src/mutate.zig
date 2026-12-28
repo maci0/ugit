@@ -121,15 +121,84 @@ fn removeFile(repo: Repo, dir_cache: *worktree.DirCache, path: []const u8) !void
     pruneEmptyParents(repo, path);
 }
 
+fn tryInstallFromReflinkSource(
+    dst_repo: Repo,
+    dst_cache: *worktree.DirCache,
+    src_repo: Repo,
+    src_cache: *worktree.DirCache,
+    src_entries: []const worktree.Entry,
+    src_mtime_ns: ?i96,
+    entry: worktree.Entry,
+    reflink_supported: *bool,
+) !bool {
+    if (!reflink_supported.*) return false;
+    if (entry.mode != 0o100644 and entry.mode != 0o100755) return false;
+    const idx = std.sort.binarySearch(worktree.Entry, src_entries, entry.path, comparePathToEntry) orelse return false;
+    const src_entry = src_entries[idx];
+    if (!oidEqual(src_entry.oid, entry.oid) or src_entry.mode != entry.mode) return false;
+    const src_file = worktree.openCleanSourceFile(src_repo, src_cache, src_entry, src_mtime_ns) orelse return false;
+    defer src_file.close(src_repo.io);
+
+    const res: worktree.ReflinkResult = if (dst_cache.resolveParent(entry.path)) |p|
+        try worktree.installFromReflink(dst_repo, p.dir, p.name, entry, src_file)
+    else |err| switch (err) {
+        error.FileNotFound => blk: {
+            const p = try worktree.parent(dst_repo, entry.path, true);
+            defer p.dir.close(dst_repo.io);
+            break :blk try worktree.installFromReflink(dst_repo, p.dir, p.name, entry, src_file);
+        },
+        else => return err,
+    };
+    switch (res) {
+        .cloned => return true,
+        .unsupported => {
+            reflink_supported.* = false;
+            return false;
+        },
+        .failed => return false,
+    }
+}
+
 /// Changes the worktree from the current index to `target` (sorted by path) and writes `target` as the
 /// new index through `index_lock`. Unless `hard`, fails before the first change if that would lose local
 /// changes. Files that the sparse checkout excludes are removed or not written.
 pub fn applyTree(repo: Repo, target: []worktree.Entry, hard: bool, index_lock: std.Io.File) !void {
+    return applyTreeWithReflinkSource(repo, target, hard, index_lock, null);
+}
+
+pub fn applyTreeWithReflinkSource(
+    repo: Repo,
+    target: []worktree.Entry,
+    hard: bool,
+    index_lock: std.Io.File,
+    src_repo_opt: ?Repo,
+) !void {
     const old_idx = try worktree.indexWithMeta(repo);
     defer worktree.free(repo, old_idx.entries);
     const old = old_idx.entries;
     ensureSorted(old);
     const is_sparse = try sparse.carryOver(repo, target, old);
+
+    var src_entries: []worktree.Entry = &.{};
+    var src_mtime_ns: ?i96 = null;
+    var has_src_index = false;
+    defer if (has_src_index) {
+        if (src_repo_opt) |src_repo| worktree.free(src_repo, src_entries);
+    };
+    var src_dir_cache: ?worktree.DirCache = null;
+    defer if (src_dir_cache) |*c| c.deinit();
+    if (src_repo_opt) |src_repo| {
+        if (worktree.indexWithMeta(src_repo)) |src_idx| {
+            ensureSorted(src_idx.entries);
+            src_entries = src_idx.entries;
+            src_mtime_ns = src_idx.mtime_ns;
+            has_src_index = true;
+            src_dir_cache = worktree.DirCache.init(src_repo);
+        } else |err| switch (err) {
+            error.FileNotFound, error.InvalidIndex, error.UnsupportedIndexVersion => {},
+            else => return err,
+        }
+    }
 
     var dir_cache = worktree.DirCache.init(repo);
     defer dir_cache.deinit();
@@ -220,7 +289,8 @@ pub fn applyTree(repo: Repo, target: []worktree.Entry, hard: bool, index_lock: s
         dir_cache.clear();
     }
 
-    // Pass 3: install new or changed files from target tree.
+    // Pass 3: install new or changed files from target tree (preferring reflink from src_repo).
+    var reflink_supported = has_src_index;
     {
         var ti: usize = 0;
         var oi: usize = 0;
@@ -241,9 +311,19 @@ pub fn applyTree(repo: Repo, target: []worktree.Entry, hard: bool, index_lock: s
                 if (!hard and unchanged(prev, entry.*)) continue;
                 if (staysOut(is_sparse, prev, entry.*)) continue;
             } else if (entry.skipWorktree()) continue;
-            const object = try blob(repo, entry.oid);
-            defer repo.allocator.free(object.data);
-            try installWithCache(repo, &dir_cache, entry.*, object.data);
+            var installed_via_reflink = false;
+            if (reflink_supported) {
+                if (src_repo_opt) |src_repo| {
+                    if (src_dir_cache) |*sc| {
+                        installed_via_reflink = try tryInstallFromReflinkSource(repo, &dir_cache, src_repo, sc, src_entries, src_mtime_ns, entry.*, &reflink_supported);
+                    }
+                }
+            }
+            if (!installed_via_reflink) {
+                const object = try blob(repo, entry.oid);
+                defer repo.allocator.free(object.data);
+                try installWithCache(repo, &dir_cache, entry.*, object.data);
+            }
             try worktree.recordStat(repo, &dir_cache, entry);
         }
     }
@@ -252,6 +332,16 @@ pub fn applyTree(repo: Repo, target: []worktree.Entry, hard: bool, index_lock: s
 }
 
 pub fn reset(repo: Repo, oid: objects.Oid, hard: bool, update_head: bool) !void {
+    return resetWithReflinkSource(repo, oid, hard, update_head, null);
+}
+
+pub fn resetWithReflinkSource(
+    repo: Repo,
+    oid: objects.Oid,
+    hard: bool,
+    update_head: bool,
+    src_repo_opt: ?Repo,
+) !void {
     var lock_buf: [4096]u8 = undefined;
     const lock_path = try repo.indexLockPath(&lock_buf);
     const idx_dir = repo.indexBaseDir();
@@ -266,7 +356,7 @@ pub fn reset(repo: Repo, oid: objects.Oid, hard: bool, update_head: bool) !void 
     const commit_oid = try graph.peel(repo, oid);
     const target = try worktree.tree(repo, commit_oid);
     defer worktree.free(repo, target);
-    try applyTree(repo, target, hard, index_lock);
+    try applyTreeWithReflinkSource(repo, target, hard, index_lock, src_repo_opt);
     installed_index = true;
     if (update_head) {
         const head = try repo.head();

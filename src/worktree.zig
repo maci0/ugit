@@ -2432,3 +2432,161 @@ pub fn fileMode(repo: Repo, path: []const u8) !?u32 {
     };
     return modeFromStat(stat);
 }
+
+pub const ReflinkResult = enum {
+    cloned,
+    unsupported,
+    failed,
+};
+
+/// Attempts an O(1) copy-on-write reflink clone from `src` into `dst` using Linux `FICLONE`
+/// (`_IOW(0x94, 9, int)` = `0x40049409`). Returns `.unsupported` when the OS or underlying
+/// filesystem does not support reflinks so callers can fall back cleanly.
+pub fn tryReflinkFile(src: std.Io.File, dst: std.Io.File) ReflinkResult {
+    if (comptime @import("builtin").os.tag != .linux) return .unsupported;
+    if (src.handle < 0 or dst.handle < 0) return .failed;
+    const ficlone_ioctl: u32 = 0x4004_9409;
+    const src_arg: usize = @intCast(src.handle);
+    const rc = std.os.linux.ioctl(dst.handle, ficlone_ioctl, src_arg);
+    const err = std.os.linux.errno(rc);
+    if (err == .SUCCESS) return .cloned;
+    if (err == .OPNOTSUPP or err == .XDEV or err == .NOSYS or err == .NOTTY or err == .INVAL or err == .TXTBSY) {
+        return .unsupported;
+    }
+    return .failed;
+}
+
+/// Copies a regular file from `src_dir/src_name` to `dst_dir/dst_name` (never following symlinks),
+/// always attempting a copy-on-write reflink first and falling back to bounded streaming I/O when
+/// the OS or filesystem does not support reflinks.
+pub fn copyFileReflink(
+    io: std.Io,
+    src_dir: std.Io.Dir,
+    src_name: []const u8,
+    dst_dir: std.Io.Dir,
+    dst_name: []const u8,
+    mode: ?std.Io.File.Permissions,
+) !void {
+    const src_file = try src_dir.openFile(io, src_name, .{ .follow_symlinks = false });
+    defer src_file.close(io);
+    const src_stat = try src_file.stat(io);
+    if (src_stat.kind != .file) return error.InvalidObject;
+    const max_copy_bytes: usize = 256 * 1024 * 1024;
+    if (src_stat.size > max_copy_bytes) return error.ObjectTooLarge;
+
+    var created_dst = false;
+    var keep_dst = false;
+    defer if (created_dst and !keep_dst) dst_dir.deleteFile(io, dst_name) catch |err| std.log.err("remove copy target: {s}", .{@errorName(err)});
+
+    const dst_file = try dst_dir.createFile(io, dst_name, .{ .exclusive = true });
+    created_dst = true;
+    defer dst_file.close(io);
+    const reflink = tryReflinkFile(src_file, dst_file);
+    if (reflink != .cloned) {
+        var buf: [65536]u8 = undefined;
+        var total: u64 = 0;
+        const max_chunks: usize = (max_copy_bytes / buf.len) + 2;
+        var chunks: usize = 0;
+        while (chunks < max_chunks) : (chunks += 1) {
+            const n = src_file.readStreaming(io, &.{&buf}) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => return err,
+            };
+            if (n == 0) continue;
+            total = try std.math.add(u64, total, n);
+            if (total > max_copy_bytes) return error.ObjectTooLarge;
+            try dst_file.writeStreamingAll(io, buf[0..n]);
+        }
+    }
+    try dst_file.setPermissions(io, mode orelse src_stat.permissions);
+    keep_dst = true;
+}
+
+/// Atomically installs a regular file entry into `dir/name` by reflinking from `src_file`.
+/// Leaves `dir/name` untouched and cleans up its temporary lock file if reflink is unavailable.
+pub fn installFromReflink(
+    repo: Repo,
+    dir: std.Io.Dir,
+    name: []const u8,
+    entry: Entry,
+    src_file: std.Io.File,
+) !ReflinkResult {
+    if (entry.mode != 0o100644 and entry.mode != 0o100755) return .unsupported;
+    var temp_buf: [512]u8 = undefined;
+    const temporary = std.mem.print(&temp_buf, ".ugit-{s}.lock", .{name}) catch return error.UnsafeTreePath;
+    var created_temp = false;
+    var renamed = false;
+    defer if (created_temp and !renamed) dir.deleteFile(repo.io, temporary) catch |err| std.log.err("remove worktree lock: {s}", .{@errorName(err)});
+    {
+        const dst_file = try dir.createFile(repo.io, temporary, .{ .exclusive = true });
+        created_temp = true;
+        defer dst_file.close(repo.io);
+        const res = tryReflinkFile(src_file, dst_file);
+        if (res != .cloned) return res;
+        try dst_file.setPermissions(repo.io, if (entry.mode == 0o100755) .fromMode(0o755) else .fromMode(0o644));
+    }
+    try dir.rename(temporary, dir, name, repo.io);
+    renamed = true;
+    return .cloned;
+}
+
+/// Opens `entry.path` inside `repo`'s worktree without following symlinks if and only if it is
+/// a regular file whose on-disk stat cleanly matches the index entry's non-racy stat cache.
+/// Caller closes the returned file handle.
+pub fn openCleanSourceFile(
+    repo: Repo,
+    dir_cache: *DirCache,
+    entry: Entry,
+    index_mtime_ns: ?i96,
+) ?std.Io.File {
+    if (entry.mode != 0o100644 and entry.mode != 0o100755) return null;
+    if (!entry.has_stat) return null;
+    const p = dir_cache.resolveParent(entry.path) catch return null;
+    const file = p.dir.openFile(repo.io, p.name, .{ .follow_symlinks = false }) catch return null;
+    const st = file.stat(repo.io) catch {
+        file.close(repo.io);
+        return null;
+    };
+    if (st.kind != .file) {
+        file.close(repo.io);
+        return null;
+    }
+    const disk_mode = modeFromStat(st) orelse {
+        file.close(repo.io);
+        return null;
+    };
+    if (!statMatchesEntry(st, entry, disk_mode, index_mtime_ns)) {
+        file.close(repo.io);
+        return null;
+    }
+    return file;
+}
+
+test "copyFileReflink copies content and permissions and rejects symlinks" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var payload: [4096]u8 = @splat(0);
+    for (&payload, 0..) |*b, idx| {
+        b.* = @truncate(idx *% 31 +% 7);
+    }
+    {
+        const src = try tmp.dir.createFile(io, "src.bin", .{ .exclusive = true });
+        defer src.close(io);
+        try src.writeStreamingAll(io, &payload);
+        try src.setPermissions(io, .fromMode(0o755));
+    }
+
+    try copyFileReflink(io, tmp.dir, "src.bin", tmp.dir, "dst.bin", null);
+
+    const copied = try tmp.dir.readFileAlloc(io, "dst.bin", std.testing.allocator, .limited(65536));
+    defer std.testing.allocator.free(copied);
+    try std.testing.expectEqualSlices(u8, &payload, copied);
+
+    const dst_stat = try tmp.dir.statFile(io, "dst.bin", .{ .follow_symlinks = false });
+    try std.testing.expect((dst_stat.permissions.toMode() & 0o111) != 0);
+
+    try tmp.dir.symLink(io, "src.bin", "link.bin", .{});
+    try std.testing.expectError(error.SymLinkLoop, copyFileReflink(io, tmp.dir, "link.bin", tmp.dir, "dst2.bin", null));
+}

@@ -634,7 +634,7 @@ pub fn add(repo: Repo, path: []const u8, rev: ?[]const u8, opts: AddOptions) !vo
 
     const wt_repo = try Repo.open(repo.allocator, repo.io, abs_wt_path);
     defer wt_repo.close();
-    try mutate.reset(wt_repo, target_commit, true, false);
+    try mutate.resetWithReflinkSource(wt_repo, target_commit, true, false, repo);
     committed = true;
 }
 
