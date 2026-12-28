@@ -1046,6 +1046,14 @@ fn loadBlobBytes(repo: Repo, oid: objects.Oid) ![]u8 {
     return obj.data;
 }
 
+fn loadTreeEntryBytes(repo: Repo, mode: ?u32, oid: objects.Oid) ![]u8 {
+    if (mode == 0o160000) {
+        const hex = objects.formatOid(oid);
+        return repo.allocator.print("Subproject commit {s}\n", .{&hex});
+    }
+    return loadBlobBytes(repo, oid);
+}
+
 const max_tree_depth: usize = 256;
 
 pub const TreeChange = struct {
@@ -1159,7 +1167,7 @@ fn nextTreeEntry(data: []const u8, pos: *usize) !?RawTreeEntry {
     }
     const is_tree = switch (mode) {
         0o40000 => true,
-        0o100644, 0o100755, 0o120000 => false,
+        0o100644, 0o100755, 0o120000, 0o160000 => false,
         else => return error.UnsupportedTreeMode,
     };
     const oid: objects.Oid = rest[zero + 1 ..][0..20].*;
@@ -1904,12 +1912,14 @@ fn diffEntriesAgainstWorktree(
         const old_data = if (same_oid)
             try repo.allocator.alloc(u8, 0)
         else
-            try loadBlobBytes(repo, entry.oid);
+            try loadTreeEntryBytes(repo, entry.mode, entry.oid);
         defer repo.allocator.free(old_data);
 
         const new_data = if (new_mode) |actual_mode|
             if (same_oid)
                 try repo.allocator.alloc(u8, 0)
+            else if (actual_mode == 0o160000)
+                try loadTreeEntryBytes(repo, actual_mode, new_oid)
             else
                 try readWorktreeBytes(repo, &dir_cache, entry.path, actual_mode)
         else
@@ -1959,6 +1969,7 @@ fn diffEntriesAgainstWorktree(
 /// Loads the new side of `change`: the worktree file when `dir_cache` is given, otherwise the blob.
 fn loadNewSide(repo: Repo, dir_cache: ?*worktree.DirCache, change: TreeChange) ![]u8 {
     const m = change.new_mode orelse return repo.allocator.alloc(u8, 0);
+    if (m == 0o160000) return loadTreeEntryBytes(repo, m, change.new_oid);
     if (dir_cache) |dc| {
         if (!change.from_index) return readWorktreeBytes(repo, dc, change.path, m);
     }
@@ -2097,7 +2108,7 @@ pub fn detectRenames(
         for (deleted_idx.items, 0..) |di, d_pos| {
             if (used_del[d_pos]) continue;
             const dch = changes[di];
-            const d_bytes = try loadBlobBytes(repo, dch.old_oid);
+            const d_bytes = try loadTreeEntryBytes(repo, dch.old_mode, dch.old_oid);
             defer repo.allocator.free(d_bytes);
             var best_score: u8 = 49;
             var best_a_pos: ?usize = null;
@@ -2211,7 +2222,7 @@ fn emitPatchRange(
         const old_data = if (ch.old_mode == null or same_oid)
             try repo.allocator.alloc(u8, 0)
         else
-            try loadBlobBytes(repo, ch.old_oid);
+            try loadTreeEntryBytes(repo, ch.old_mode, ch.old_oid);
         defer repo.allocator.free(old_data);
         const new_data = if (ch.new_mode == null or same_oid)
             try repo.allocator.alloc(u8, 0)
@@ -2274,7 +2285,7 @@ fn collectStatRange(
         const old_data = if (ch.old_mode == null or same_oid)
             try repo.allocator.alloc(u8, 0)
         else
-            try loadBlobBytes(repo, ch.old_oid);
+            try loadTreeEntryBytes(repo, ch.old_mode, ch.old_oid);
         defer repo.allocator.free(old_data);
         const new_data = if (ch.new_mode == null or same_oid)
             try repo.allocator.alloc(u8, 0)
@@ -2380,7 +2391,7 @@ fn emitTreeChangesWithWorktree(
             for (changes) |ch| {
                 if (opts.filter_renames_only and ch.rename_score == 0) continue;
                 if (opts.ignore_all_space and ch.rename_score == 0 and ch.old_mode != null and ch.new_mode != null and ch.old_mode == ch.new_mode and !std.mem.eql(u8, &ch.old_oid, &ch.new_oid)) {
-                    const od = try loadBlobBytes(repo, ch.old_oid);
+                    const od = try loadTreeEntryBytes(repo, ch.old_mode, ch.old_oid);
                     defer repo.allocator.free(od);
                     const nd = try loadNewSide(repo, dir_cache, ch);
                     defer repo.allocator.free(nd);
@@ -2426,7 +2437,7 @@ fn emitTreeChangesWithWorktree(
                     }
                 }
                 if (opts.ignore_all_space and ch.old_mode != null and ch.new_mode != null and ch.old_mode == ch.new_mode and !std.mem.eql(u8, &ch.old_oid, &ch.new_oid)) {
-                    const od = try loadBlobBytes(repo, ch.old_oid);
+                    const od = try loadTreeEntryBytes(repo, ch.old_mode, ch.old_oid);
                     defer repo.allocator.free(od);
                     const nd = try loadNewSide(repo, dir_cache, ch);
                     defer repo.allocator.free(nd);
@@ -2469,7 +2480,7 @@ fn emitTreeChangesWithWorktree(
                 const old_data = if (ch.old_mode == null or same_oid)
                     try repo.allocator.alloc(u8, 0)
                 else
-                    try loadBlobBytes(repo, ch.old_oid);
+                    try loadTreeEntryBytes(repo, ch.old_mode, ch.old_oid);
                 defer repo.allocator.free(old_data);
                 const new_data = if (ch.new_mode == null or same_oid)
                     try repo.allocator.alloc(u8, 0)
@@ -2988,13 +2999,13 @@ fn emitDiffStat(
         const old_data = if (ch.old_mode == null or same_oid)
             try repo.allocator.alloc(u8, 0)
         else
-            try loadBlobBytes(repo, ch.old_oid);
+            try loadTreeEntryBytes(repo, ch.old_mode, ch.old_oid);
         defer repo.allocator.free(old_data);
 
         const new_data = if (ch.new_mode == null or same_oid)
             try repo.allocator.alloc(u8, 0)
         else
-            try loadBlobBytes(repo, ch.new_oid);
+            try loadTreeEntryBytes(repo, ch.new_mode, ch.new_oid);
         defer repo.allocator.free(new_data);
 
         try appendFileStat(
@@ -3047,13 +3058,13 @@ fn emitDiffStatAndPatch(
         const old_data = if (ch.old_mode == null or same_oid)
             try repo.allocator.alloc(u8, 0)
         else
-            try loadBlobBytes(repo, ch.old_oid);
+            try loadTreeEntryBytes(repo, ch.old_mode, ch.old_oid);
         defer repo.allocator.free(old_data);
 
         const new_data = if (ch.new_mode == null or same_oid)
             try repo.allocator.alloc(u8, 0)
         else
-            try loadBlobBytes(repo, ch.new_oid);
+            try loadTreeEntryBytes(repo, ch.new_mode, ch.new_oid);
         defer repo.allocator.free(new_data);
 
         var path_out: std.Io.Writer.Allocating = .init(repo.allocator);
