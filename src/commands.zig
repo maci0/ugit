@@ -663,6 +663,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
         try output.writeAll("git version 2.47.0 (ugit " ++ update.current_version ++ ")\n");
         return 0;
     }
+    if (invocation.command == .help) {
+        try cli.writeHelp(update.current_version, output);
+        return 0;
+    }
+    if (invocation.command == .schema) {
+        try cli.writeSchema(update.current_version, output);
+        return 0;
+    }
     if (invocation.command == .update or invocation.command == .upgrade) {
         return update.run(allocator, io, invocation.args, invocation.github_token_env, output);
     }
@@ -680,7 +688,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
     });
     defer repo.close();
     switch (invocation.command) {
-        .version, .update, .upgrade, .init => unreachable,
+        .version, .help, .schema, .update, .upgrade, .init => unreachable,
         .rev_parse => return try revParseCommand(repo, invocation.args, output),
         .remote => {
             const config = try repo.read("config");

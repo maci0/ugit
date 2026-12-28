@@ -136,7 +136,22 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const cli_args: []const []const u8 = if (overflowed) heap_args.items else stack_args[0..arg_count];
 
     var invocation = cli.parse(cli_args) catch |err| {
-        std.debug.print("ugit: {s}\n", .{@errorName(err)});
+        switch (err) {
+            error.UnsupportedCommand => {
+                if (cli.commandToken(cli_args)) |cmd| {
+                    std.debug.print("ugit: '{s}' is not an implemented git command. See 'ugit --help' or 'ugit --schema'.\n", .{cmd});
+                } else {
+                    std.debug.print("ugit: unsupported command. See 'ugit --help' or 'ugit --schema'.\n", .{});
+                }
+            },
+            error.InvalidArguments => {
+                if (cli.commandToken(cli_args)) |cmd| {
+                    std.debug.print("ugit: invalid or unsupported arguments for '{s}'. See 'ugit --help' or 'ugit --schema'.\n", .{cmd});
+                } else {
+                    std.debug.print("ugit: invalid arguments. See 'ugit --help' or 'ugit --schema'.\n", .{});
+                }
+            },
+        }
         std.process.exit(128);
     };
     applyEnv(&invocation, init.environ) catch |err| switch (err) {
@@ -184,6 +199,7 @@ fn reportCommandError(err: anyerror) void {
         error.NotAGitRepository => std.debug.print("fatal: not a git repository (or any of the parent directories): .git\n", .{}),
         error.NotInWorkTree => std.debug.print("fatal: this operation must be run in a work tree\n", .{}),
         error.InvalidObject, error.InvalidPack, error.InvalidIndex, error.InvalidPackChecksum, error.InvalidIndexChecksum, error.InvalidTree, error.InvalidCommit => std.debug.print("fatal: corrupt repository ({s})\n", .{@errorName(err)}),
+        error.UnsupportedFormat, error.UnsupportedSort, error.UnsupportedTransport, error.UnsupportedCredentials, error.UnsupportedMergeReplay, error.UnsupportedPlatform => std.debug.print("fatal: {s}. See 'ugit --help' or 'ugit --schema'.\n", .{@errorName(err)}),
         else => std.debug.print("fatal: {s}\n", .{@errorName(err)}),
     }
 }

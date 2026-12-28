@@ -57,6 +57,8 @@ pub const Command = enum {
     submodule,
     update,
     upgrade,
+    help,
+    schema,
 };
 
 pub const ConfigOverride = struct {
@@ -185,6 +187,34 @@ pub fn parse(argv: []const []const u8) ParseError!Invocation {
             .args = &.{},
         };
     }
+    if (eq(name, "--help") or eq(name, "-h")) {
+        if (index + 1 != argv.len) return error.InvalidArguments;
+        return .{
+            .directory = directory,
+            .quote_path = quote_path,
+            .literal_pathspecs = literal_pathspecs,
+            .excludes_file = excludes_file,
+            .ignore_case = ignore_case,
+            .config_overrides = config_overrides,
+            .config_override_count = config_override_count,
+            .command = .help,
+            .args = &.{},
+        };
+    }
+    if (eq(name, "--schema")) {
+        if (index + 1 != argv.len) return error.InvalidArguments;
+        return .{
+            .directory = directory,
+            .quote_path = quote_path,
+            .literal_pathspecs = literal_pathspecs,
+            .excludes_file = excludes_file,
+            .ignore_case = ignore_case,
+            .config_overrides = config_overrides,
+            .config_override_count = config_override_count,
+            .command = .schema,
+            .args = &.{},
+        };
+    }
     const command = inline for (@typeInfo(Command).@"enum".field_names) |field| {
         const spelling = comptime spellingOf(field);
         if (eq(name, &spelling)) break @field(Command, field);
@@ -202,6 +232,64 @@ pub fn parse(argv: []const []const u8) ParseError!Invocation {
         .command = command,
         .args = args,
     };
+}
+
+/// Returns the command token from `argv` after skipping recognized global options, or null.
+pub fn commandToken(argv: []const []const u8) ?[]const u8 {
+    var index: usize = 0;
+    while (index < argv.len) {
+        const arg = argv[index];
+        if (eq(arg, "-C") or eq(arg, "-c")) {
+            if (index + 1 >= argv.len) return null;
+            index += 2;
+        } else if (eq(arg, "--no-pager") or eq(arg, "--no-optional-locks") or eq(arg, "--literal-pathspecs")) {
+            index += 1;
+        } else {
+            return arg;
+        }
+    }
+    return null;
+}
+
+/// Writes human-readable usage and the full list of implemented commands.
+pub fn writeHelp(version: []const u8, out: *std.Io.Writer) !void {
+    try out.print(
+        \\ugit {s} - static pure-Zig Git subset
+        \\
+        \\Usage:
+        \\  ugit [global-options] <command> [args...]
+        \\  ugit --help | -h | help
+        \\  ugit --schema | schema
+        \\  ugit --version | version
+        \\
+        \\Global options:
+        \\  -C <path>              run as if started in <path>
+        \\  -c <key>=<value>       override a supported config key
+        \\  --no-pager             accepted no-op (ugit never pages)
+        \\  --no-optional-locks    accepted no-op
+        \\  --literal-pathspecs    treat pathspecs literally
+        \\
+        \\Supported commands:
+        \\
+    , .{version});
+    inline for (@typeInfo(Command).@"enum".field_names) |field| {
+        const spelling = comptime spellingOf(field);
+        try out.print("  {s}\n", .{&spelling});
+    }
+    try out.writeAll("\nRun 'ugit --schema' for the machine-readable JSON command schema.\n");
+}
+
+/// Writes the machine-readable JSON schema of supported global options and commands.
+pub fn writeSchema(version: []const u8, out: *std.Io.Writer) !void {
+    try out.print(
+        \\{{"name":"ugit","version":"{s}","global_options":["-C <path>","-c <key>=<value>","--no-pager","--no-optional-locks","--literal-pathspecs","--version","--help","-h","--schema"],"commands":[
+    , .{version});
+    inline for (@typeInfo(Command).@"enum".field_names, 0..) |field, i| {
+        const spelling = comptime spellingOf(field);
+        if (i > 0) try out.writeByte(',');
+        try out.print("\"{s}\"", .{&spelling});
+    }
+    try out.writeAll("]}\n");
 }
 
 fn spellingOf(comptime name: []const u8) [name.len]u8 {
@@ -1159,7 +1247,32 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
                 return error.InvalidArguments;
             }
         },
+        .help, .schema => {
+            if (args.len != 0) return error.InvalidArguments;
+        },
     }
+}
+
+test "help, schema, and commandToken for unimplemented commands" {
+    try std.testing.expectEqual(Command.help, (try parse(&.{"--help"})).command);
+    try std.testing.expectEqual(Command.help, (try parse(&.{"-h"})).command);
+    try std.testing.expectEqual(Command.help, (try parse(&.{"help"})).command);
+    try std.testing.expectEqual(Command.schema, (try parse(&.{"--schema"})).command);
+    try std.testing.expectEqual(Command.schema, (try parse(&.{"schema"})).command);
+    try std.testing.expectEqualStrings("bisect", commandToken(&.{ "-C", "/tmp", "--no-pager", "bisect", "start" }).?);
+    try std.testing.expect(commandToken(&.{ "-C", "/tmp" }) == null);
+
+    var help_out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer help_out.deinit();
+    try writeHelp("0.6.9", &help_out.writer);
+    try std.testing.expect(std.mem.find(u8, help_out.written(), "ugit --schema") != null);
+
+    var schema_out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer schema_out.deinit();
+    try writeSchema("0.6.9", &schema_out.writer);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, schema_out.written(), .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value == .object);
 }
 
 test "accept caller commands and reject unrelated Git commands" {
