@@ -162,6 +162,12 @@ fn isTracked(entries: []const worktree.Entry, path: []const u8) bool {
     return idx < entries.len and std.mem.eql(u8, entries[idx].path, path);
 }
 
+fn gitlinkIndex(entries: []const worktree.Entry, path: []const u8) ?usize {
+    const idx = std.sort.lowerBound(worktree.Entry, entries, path, comparePathToEntry);
+    if (idx >= entries.len or entries[idx].mode != 0o160000 or !std.mem.eql(u8, entries[idx].path, path)) return null;
+    return idx;
+}
+
 const max_status_walk_depth: usize = 256;
 
 const StatusWalkFrame = struct {
@@ -453,6 +459,11 @@ fn walkStatusSubtree(
             if (extra_slash == 1) path_buf[frame.prefix_len] = '/';
             objects.copyBytes(path_buf[name_offset..full_len], dir_entry.name);
             const full_path = path_buf[0..full_len];
+            if (gitlinkIndex(dir_slice, full_path)) |index| {
+                const unchanged = try worktree.gitlinkMatches(allocator, io, frame.dir, dir_entry.name, dir_slice[index]);
+                wt_status[frame.slice_start + index] = if (unchanged) ' ' else 'M';
+                continue;
+            }
             const sub_range = dirEntryRangeSuffix(entries, frame.slice_start, frame.slice_end, dir_entry.name, name_offset);
             var should_descend = false;
             if (sub_range.end > sub_range.start) {
@@ -949,6 +960,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
                             kind = st.kind;
                         }
                         if (kind == .directory) {
+                            if (gitlinkIndex(entries, dir_entry.name)) |index| {
+                                const unchanged = try worktree.gitlinkMatches(allocator, io, root_dir, dir_entry.name, entries[index]);
+                                wt_status[index] = if (unchanged) ' ' else 'M';
+                                continue;
+                            }
                             const sub_range = dirEntryRangeSuffix(entries, 0, entries.len, dir_entry.name, 0);
                             var should_descend = false;
                             if (sub_range.end > sub_range.start) {

@@ -176,6 +176,39 @@ def check_edits_stay_visible(binary, directory):
     return count + 1
 
 
+def check_submodule_preserved(binary, directory):
+    library = directory / 'submodule-library'
+    target = directory / 'submodule-parent'
+    for repo in (library, target):
+        checked(['git', 'init', '-b', 'main', repo])
+        checked(['git', '-C', repo, 'config', 'user.name', 'Fixture'])
+        checked(['git', '-C', repo, 'config', 'user.email', 'fixture@example.invalid'])
+        (repo / 'file').write_text('initial\n')
+        checked(['git', '-C', repo, 'add', 'file'])
+        checked(['git', '-C', repo, 'commit', '-m', 'initial'])
+    checked(['git', '-C', target, '-c', 'protocol.file.allow=always', 'submodule', 'add', library, 'lib'])
+    checked(['git', '-C', target, 'commit', '-am', 'record submodule'])
+    (target / 'file').write_text('changed\n')
+    compare_at(binary, target, 'status', '--porcelain')
+    compare_at(binary, target, 'status', '--porcelain', '--untracked-files=no')
+    compare_at(binary, target, 'diff', '--numstat', 'HEAD')
+    compare_at(binary, target, 'diff', '--numstat', 'HEAD~1', 'HEAD')
+    compare_at(binary, target, 'log', '-1', '--oneline', '--name-only')
+    checked([binary, '-C', target, 'add', '-A'])
+    assert checked(['git', '-C', target, 'diff', '--cached', '--name-only']) == b'file\n'
+    checked([binary, '-C', target, 'add', 'lib'])
+    assert checked(['git', '-C', target, 'diff', '--cached', '--name-only']) == b'file\n'
+    checked([
+        'git', '-C', target / 'lib', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+        'commit', '--allow-empty', '-m', 'advance submodule',
+    ])
+    compare_at(binary, target, 'status', '--porcelain')
+    compare_at(binary, target, 'diff', '--numstat')
+    checked([binary, '-C', target, 'add', 'lib'])
+    assert checked(['git', '-C', target, 'diff', '--cached', '--name-only']) == b'file\nlib\n'
+    return 10
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--binary', type=Path, default=ROOT / 'zig-out/bin/ugit')
@@ -462,6 +495,7 @@ def main():
         checked([binary, '-C', repo, 'fsck', '--full'])
         total += 4
         total += check_edits_stay_visible(binary, directory)
+        total += check_submodule_preserved(binary, directory)
         history, revisions = make_history(directory)
         shallow = directory / 'shallow'
         checked(['git', 'clone', '--depth', '2', '--branch', 'main', history.as_uri(), shallow])
@@ -473,7 +507,7 @@ def main():
                 self.backend()
             def do_POST(self):
                 self.backend()
-            def log_message(self, *unused):
+            def log_message(self, format, *args):
                 pass
             def backend(self):
                 path, _, query = self.path.partition('?')

@@ -512,6 +512,16 @@ fn refreshTrackedEntries(repo: Repo, map: *IndexMap, prefix: []const u8, index_m
             },
             else => return err,
         };
+        if (stat.kind == .directory) {
+            if (map.getPtr(path)) |entry| {
+                if (entry.mode == 0o160000) {
+                    const oid = (try worktree.gitlinkHead(repo.allocator, repo.io, p.dir, p.name)) orelse entry.oid;
+                    entry.oid = oid;
+                    entry.has_stat = false;
+                    continue;
+                }
+            }
+        }
         if (modeFromStat(stat) == null) {
             if (map.fetchRemove(path)) |removed| repo.allocator.free(removed.key);
             continue;
@@ -548,6 +558,14 @@ fn walkAndAddUntracked(
         if (!worktree.validPath(rel_path)) {
             if (entry.kind == .directory) walker.leave(repo.io);
             continue;
+        }
+        if (entry.kind == .directory) {
+            if (map.get(rel_path)) |tracked| {
+                if (tracked.mode == 0o160000) {
+                    walker.leave(repo.io);
+                    continue;
+                }
+            }
         }
         if (try matcher.isIgnored(rel_path, entry.kind == .directory)) {
             if (entry.kind == .directory) walker.leave(repo.io);
@@ -608,6 +626,13 @@ pub fn add(repo: Repo, all: bool, paths: []const []const u8) !void {
             }
             if (!worktree.validPath(norm)) return error.UnsafeTreePath;
 
+            for (norm, 0..) |byte, end| {
+                if (byte != '/') continue;
+                if (map.get(norm[0..end])) |entry| {
+                    if (entry.mode == 0o160000) return error.UnsafeTreePath;
+                }
+            }
+
             const p_opt: ?worktree.Parent = worktree.parent(repo, norm, false) catch |err| switch (err) {
                 error.FileNotFound, error.NotDir, error.SymLinkLoop => null,
                 else => return err,
@@ -621,6 +646,9 @@ pub fn add(repo: Repo, all: bool, paths: []const []const u8) !void {
                 if (stat_opt) |stat| {
                     if (stat.kind == .directory) {
                         try refreshTrackedEntries(repo, &map, norm, index_mtime_ns);
+                        if (map.get(norm)) |entry| {
+                            if (entry.mode == 0o160000) continue;
+                        }
                         const sub = try p.dir.openDir(repo.io, p.name, .{ .follow_symlinks = false, .iterate = true });
                         defer sub.close(repo.io);
                         try walkAndAddUntracked(repo, &map, &matcher, sub, norm, index_mtime_ns);

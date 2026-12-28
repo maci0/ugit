@@ -1074,7 +1074,7 @@ pub const TreeIter = struct {
                 self.depth += 1;
                 continue;
             }
-            if (mode != 0o100644 and mode != 0o100755 and mode != 0o120000) return error.UnsupportedTreeMode;
+            if (mode != 0o100644 and mode != 0o100755 and mode != 0o120000 and mode != 0o160000) return error.UnsupportedTreeMode;
             return .{
                 .path = self.path_buf[0..full_len],
                 .oid = oid,
@@ -2022,6 +2022,30 @@ pub noinline fn hashWorktreeEntry(io: std.Io, dir: std.Io.Dir, name: []const u8,
 
 /// Returns a tracked-only worktree scanner parameterized by `Pathspecs` with a concrete
 /// `scanRange` function suitable for `std.Io.async`.
+/// Resolves a populated submodule's HEAD. An uninitialized directory has no HEAD.
+pub fn gitlinkHead(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8) !?objects.Oid {
+    const child = dir.openDir(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir, error.SymLinkLoop => return null,
+        else => return err,
+    };
+    defer child.close(io);
+    _ = child.statFile(io, ".git", .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const length = try child.realPath(io, &path);
+    const nested = try Repo.open(allocator, io, path[0..length]);
+    defer nested.close();
+    return try nested.resolveExactRef("HEAD");
+}
+
+pub fn gitlinkMatches(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8, entry: Entry) !bool {
+    if (entry.ignoresWorktree()) return true;
+    const oid = (try gitlinkHead(allocator, io, dir, name)) orelse return true;
+    return std.mem.eql(u8, &oid, &entry.oid);
+}
+
 pub fn TrackedScanner(comptime Pathspecs: type) type {
     return struct {
         /// Scans `entries` against the worktree using a cached `DirCache` and direct `statx`,
@@ -2055,6 +2079,10 @@ pub fn TrackedScanner(comptime Pathspecs: type) type {
                     out_status[i] = 'D';
                     continue;
                 };
+                if (entry.mode == 0o160000 and stat.kind == .directory) {
+                    out_status[i] = if (try gitlinkMatches(repo.allocator, repo.io, p.dir, p.name, entry)) ' ' else 'M';
+                    continue;
+                }
                 if (stat.mode == 0) {
                     out_status[i] = 'D';
                     continue;
@@ -2095,6 +2123,10 @@ pub fn inspectFile(repo: Repo, dir_cache: *DirCache, entry: Entry, index_mtime_n
         else => return err,
     };
     const stat = (try statFastInDir(repo.io, p.dir, p.name)) orelse return .{ .mode = null, .oid = null };
+    if (entry.mode == 0o160000 and stat.kind == .directory) {
+        const oid = (try gitlinkHead(repo.allocator, repo.io, p.dir, p.name)) orelse entry.oid;
+        return .{ .mode = entry.mode, .oid = oid };
+    }
     if (stat.mode == 0) return .{ .mode = null, .oid = null };
     const mode = stat.mode;
     if (stat.kind == .sym_link) {

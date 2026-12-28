@@ -123,6 +123,11 @@ conversion, and arbitrary revision expressions are not implemented. Existing
 repositories must use the target configuration; this is not a general
 replacement for Git.
 
+Tracked submodules remain gitlink entries during staging. Status and diff compare
+the checked-out submodule's HEAD with the recorded commit. They do not inspect
+uncommitted changes inside the submodule. An uninitialized submodule directory
+keeps the recorded commit.
+
 Shallow repositories made by Git work: the commits in `.git/shallow` count as
 having no parents, the commit-graph is not used, and `fetch` keeps the depth.
 `clone` and `fetch` have no `--depth`, so ugit does not create or deepen one.
