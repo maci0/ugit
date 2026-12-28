@@ -21,7 +21,7 @@ against the executable extracted from the x86-64 archive.
 
 ## Cut a release
 
-1. Update `build.zig.zon` and add `docs/releases/v<version>.md`.
+1. Update `build.zig.zon` and `src/update.zig` (`current_version`), and add `docs/releases/v<version>.md`.
 2. Commit and push to `main`; wait for CI to pass.
 3. Create and push an annotated tag matching the package version:
 

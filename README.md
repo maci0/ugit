@@ -5,9 +5,10 @@
 GPL-3.0-only. See [LICENSE](LICENSE); the bundled Zig standard-library notice
 is in [ZIG_LICENSE](ZIG_LICENSE).
 
-A fast, static **subset of Git** (50 command families) written entirely in Zig
+A fast, static **subset of Git** (54 commands: 50 Git subcommands plus `help`, `schema`, `update`, `upgrade`) written entirely in Zig
 0.17.1. Runtime repository access, pack/delta handling, `commit-graph` walks,
-smart HTTP(S), TLS, and working-tree changes use Zig and its standard library.
+smart HTTP(S), TLS, Linux `FICLONE` reflink copies, and working-tree changes
+use Zig and its standard library.
 No Git subprocess, libgit2, libc, curl, or other runtime helper is used.
 
 - **Supported & omitted Git features (with rationale):** [docs/FEATURES.md](docs/FEATURES.md)
@@ -25,14 +26,18 @@ Install the latest verified static binary (`x86_64` or `armv7l`) into `~/.local/
 curl -fsSL https://raw.githubusercontent.com/maci0/ugit/main/install.sh | sh
 ```
 
-Optional overrides: `UGIT_INSTALL_DIR` (default `~/.local/bin`) and `UGIT_VERSION` (default latest release, e.g. `v0.6.0`).
+Optional overrides: `UGIT_INSTALL_DIR` (default `~/.local/bin`) and `UGIT_VERSION` (default latest release, e.g. `v0.6.10`).
 
-To self-update an existing installation (verifies `.sha256` and atomically replaces the binary):
+To inspect supported commands or self-update an existing installation:
 
 ```sh
-ugit update          # or: ugit upgrade
+ugit --help          # human-readable usage and supported commands
+ugit --schema        # machine-readable JSON command schema
+ugit update          # or: ugit upgrade (verifies .sha256 and replaces binary)
 ugit update --check  # report latest release without installing
 ```
+
+Unimplemented Git subcommands exit `128` with an error pointing to `ugit --help` and `ugit --schema`.
 
 ## Build
 
@@ -41,7 +46,7 @@ zig build
 zig build -Dtarget=arm-linux-musleabihf -Dcpu=cortex_a7 --prefix zig-out/arm
 ```
 
-The executable is `zig-out/bin/ugit`. An updater invokes it with Git's argv,
+`zig build` defaults to stripped `ReleaseFast` (override with `-Doptimize=debug|safe|small|fast`). The executable is `zig-out/bin/ugit`. An updater invokes it with Git's argv,
 for example:
 
 ```sh

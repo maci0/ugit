@@ -1,67 +1,58 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 420" width="1040" height="420" role="img" aria-label="ugit 30 Rounds of Optimization Trajectory">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 440" width="1040" height="440" role="img" aria-label="ugit Optimization Trajectory Baseline to v0.6.10">
 <defs>
-  <linearGradient id="bg3" x1="0" y1="0" x2="1" y2="1">
-    <stop offset="0%" stop-color="#0d1117"/>
-    <stop offset="100%" stop-color="#111827"/>
-  </linearGradient>
-  <linearGradient id="irGrad" x1="0" y1="0" x2="1" y2="0">
-    <stop offset="0%" stop-color="#8957e5"/>
-    <stop offset="100%" stop-color="#d2a8ff"/>
-  </linearGradient>
+  <linearGradient id="bg3" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0d1117"/><stop offset="100%" stop-color="#111827"/></linearGradient>
+  <linearGradient id="irGrad" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#8957e5"/><stop offset="100%" stop-color="#d2a8ff"/></linearGradient>
+  <linearGradient id="cpuGrad" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#2ea043"/><stop offset="100%" stop-color="#56d364"/></linearGradient>
 </defs>
-<rect width="1040" height="420" rx="14" fill="url(#bg3)" stroke="#30363d" stroke-width="1.2"/>
-<text x="32" y="42" fill="#f0f6fc" font-family="ui-sans-serif,system-ui,sans-serif" font-size="20" font-weight="700">30 Rounds of Evidence-Backed Optimization (Baseline → v0.6.0)</text>
-<text x="32" y="64" fill="#8b949e" font-family="ui-sans-serif,system-ui,sans-serif" font-size="13">Left: Callgrind simulated Ir speedup · Right: Key mega-repo latency breakthroughs (ReleaseSmall)</text>
-
-<rect x="28" y="84" width="484" height="294" rx="10" fill="#161b22" stroke="#30363d"/>
-<text x="46" y="110" fill="#d2a8ff" font-family="ui-sans-serif,system-ui,sans-serif" font-size="13" font-weight="700">CALLGRIND Ir REDUCTION (LOG SCALE)</text>
-
-<text x="46" y="144" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="11.5" font-weight="600">describe --tags --dirty</text>
+<rect width="1040" height="440" rx="14" fill="url(#bg3)" stroke="#30363d" stroke-width="1.2"/>
+<text x="32" y="42" fill="#f0f6fc" font-family="ui-sans-serif,system-ui,sans-serif" font-size="20" font-weight="700">Evidence-Backed CPU Instruction Reductions (Baseline → v0.6.10)</text>
+<text x="32" y="64" fill="#8b949e" font-family="ui-sans-serif,system-ui,sans-serif" font-size="13">Left: Initial baseline → v0.6.0 Callgrind Ir speedup (fixture) · Right: v0.6.6 → v0.6.10 ReleaseFast Ir cut on Linux (1.51M commits)</text>
+<rect x="28" y="84" width="484" height="328" rx="10" fill="#161b22" stroke="#30363d"/>
+<text x="46" y="110" fill="#d2a8ff" font-family="ui-sans-serif,system-ui,sans-serif" font-size="13" font-weight="700">BASELINE → v0.6.0 Ir SPEEDUP (LOG SCALE)</text>
+<rect x="528" y="84" width="484" height="328" rx="10" fill="#161b22" stroke="#30363d"/>
+<text x="546" y="110" fill="#56d364" font-family="ui-sans-serif,system-ui,sans-serif" font-size="13" font-weight="700">v0.6.6 → v0.6.10 LINUX Ir REDUCTION (%)</text>
+<text x="46" y="144" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="11.5" font-weight="600">describe --tags --dirty (fixture)</text>
 <text x="494" y="144" text-anchor="end" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">59.0B → 3.39M (-99.99%)</text>
-<rect x="46" y="151" width="308.5" height="14" rx="3" fill="url(#irGrad)"/>
-<text x="362.5" y="162" fill="#d2a8ff" font-family="ui-monospace,monospace" font-size="11.5" font-weight="700">17,392×</text>
-<text x="46" y="192" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="11.5" font-weight="600">for-each-ref refs/tags</text>
-<text x="494" y="192" text-anchor="end" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">24.2B → 1.73M (-99.99%)</text>
-<rect x="46" y="199" width="301.7" height="14" rx="3" fill="url(#irGrad)"/>
-<text x="355.7" y="210" fill="#d2a8ff" font-family="ui-monospace,monospace" font-size="11.5" font-weight="700">14,025×</text>
-<text x="46" y="240" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="11.5" font-weight="600">fsck --full</text>
-<text x="494" y="240" text-anchor="end" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">19.1B → 33.6M (-99.82%)</text>
-<rect x="46" y="247" width="200.4" height="14" rx="3" fill="url(#irGrad)"/>
-<text x="254.4" y="258" fill="#d2a8ff" font-family="ui-monospace,monospace" font-size="11.5" font-weight="700">568×</text>
-<text x="46" y="288" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="11.5" font-weight="600">log HEAD~50..HEAD</text>
-<text x="494" y="288" text-anchor="end" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">745M → 2.08M (-99.72%)</text>
-<rect x="46" y="295" width="185.8" height="14" rx="3" fill="url(#irGrad)"/>
-<text x="239.8" y="306" fill="#d2a8ff" font-family="ui-monospace,monospace" font-size="11.5" font-weight="700">358×</text>
-<text x="46" y="336" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="11.5" font-weight="600">llvm log -n50 --raw -z</text>
-<text x="494" y="336" text-anchor="end" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">261.4M → 127.7M (-51.1%)</text>
-<rect x="46" y="343" width="22.7" height="14" rx="3" fill="url(#irGrad)"/>
-<text x="76.7" y="354" fill="#d2a8ff" font-family="ui-monospace,monospace" font-size="11.5" font-weight="700">2.05×</text>
-<rect x="528" y="84" width="484" height="294" rx="10" fill="#161b22" stroke="#30363d"/>
-<text x="546" y="110" fill="#56d364" font-family="ui-sans-serif,system-ui,sans-serif" font-size="13" font-weight="700">MEGA-REPO BREAKTHROUGHS (v0.5.0 → v0.6.0)</text>
-<text x="546" y="144" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="11.5" font-weight="600">Chromium status --porcelain=v2</text>
-<text x="994" y="144" text-anchor="end" fill="#8b949e" font-family="ui-sans-serif,system-ui,sans-serif" font-size="10.5">FastOut + SIMD hex/mode</text>
-<rect x="546" y="151" width="250.0" height="7" rx="2" fill="#30363d"/>
-<rect x="546" y="160" width="59.1" height="8" rx="2" fill="#56d364"/>
-<text x="804.0" y="163" fill="#56d364" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">635→150ms (4.2×)</text>
-<text x="546" y="192" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="11.5" font-weight="600">WebKit status --porcelain=v2</text>
-<text x="994" y="192" text-anchor="end" fill="#8b949e" font-family="ui-sans-serif,system-ui,sans-serif" font-size="10.5">FastOut + SIMD path scan</text>
-<rect x="546" y="199" width="250.0" height="7" rx="2" fill="#30363d"/>
-<rect x="546" y="208" width="54.1" height="8" rx="2" fill="#56d364"/>
-<text x="804.0" y="211" fill="#56d364" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">598→130ms (4.6×)</text>
-<text x="546" y="240" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="11.5" font-weight="600">Chromium ls-files (526K files)</text>
-<text x="994" y="240" text-anchor="end" fill="#8b949e" font-family="ui-sans-serif,system-ui,sans-serif" font-size="10.5">128KB stream (-97.8% RSS)</text>
-<rect x="546" y="247" width="250.0" height="7" rx="2" fill="#30363d"/>
-<rect x="546" y="256" width="114.7" height="8" rx="2" fill="#56d364"/>
-<text x="804.0" y="259" fill="#56d364" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">254→116ms (2.2×)</text>
-<text x="546" y="288" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="11.5" font-weight="600">Linux status --porcelain -b</text>
-<text x="994" y="288" text-anchor="end" fill="#8b949e" font-family="ui-sans-serif,system-ui,sans-serif" font-size="10.5">SIMD eqlFast + basename</text>
-<rect x="546" y="295" width="250.0" height="7" rx="2" fill="#30363d"/>
-<rect x="546" y="304" width="173.6" height="8" rx="2" fill="#56d364"/>
-<text x="804.0" y="307" fill="#56d364" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">258→179ms (1.4×)</text>
-<text x="546" y="336" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="11.5" font-weight="600">Chromium ls-tree -r HEAD</text>
-<text x="994" y="336" text-anchor="end" fill="#8b949e" font-family="ui-sans-serif,system-ui,sans-serif" font-size="10.5">Adaptive pack + LsTreeSink</text>
-<rect x="546" y="343" width="250.0" height="7" rx="2" fill="#30363d"/>
-<rect x="546" y="352" width="173.1" height="8" rx="2" fill="#56d364"/>
-<text x="804.0" y="355" fill="#56d364" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">313→216ms (1.4×)</text>
-<text x="32" y="406" fill="#6e7681" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11">All charts generated directly from saved benchmark JSONs and Callgrind runs. Zero external runtime dependencies.</text>
+<rect x="46" y="151" width="298.9" height="14" rx="3" fill="url(#irGrad)"/>
+<text x="352.9" y="162" fill="#d2a8ff" font-family="ui-monospace,monospace" font-size="11.5" font-weight="700">17,392×</text>
+<text x="46" y="196" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="11.5" font-weight="600">for-each-ref refs/tags (fixture)</text>
+<text x="494" y="196" text-anchor="end" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">24.2B → 1.73M (-99.99%)</text>
+<rect x="46" y="203" width="292.3" height="14" rx="3" fill="url(#irGrad)"/>
+<text x="346.3" y="214" fill="#d2a8ff" font-family="ui-monospace,monospace" font-size="11.5" font-weight="700">14,025×</text>
+<text x="46" y="248" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="11.5" font-weight="600">fsck --full (fixture)</text>
+<text x="494" y="248" text-anchor="end" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">19.1B → 33.6M (-99.82%)</text>
+<rect x="46" y="255" width="194.1" height="14" rx="3" fill="url(#irGrad)"/>
+<text x="248.1" y="266" fill="#d2a8ff" font-family="ui-monospace,monospace" font-size="11.5" font-weight="700">568×</text>
+<text x="46" y="300" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="11.5" font-weight="600">log HEAD~50..HEAD (fixture)</text>
+<text x="494" y="300" text-anchor="end" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">745M → 2.08M (-99.72%)</text>
+<rect x="46" y="307" width="180.0" height="14" rx="3" fill="url(#irGrad)"/>
+<text x="234.0" y="318" fill="#d2a8ff" font-family="ui-monospace,monospace" font-size="11.5" font-weight="700">358×</text>
+<text x="46" y="352" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="11.5" font-weight="600">status --porcelain -b (fixture)</text>
+<text x="494" y="352" text-anchor="end" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">73.8M → 712K (-99.03%)</text>
+<rect x="46" y="359" width="142.1" height="14" rx="3" fill="url(#irGrad)"/>
+<text x="196.1" y="370" fill="#d2a8ff" font-family="ui-monospace,monospace" font-size="11.5" font-weight="700">104×</text>
+<text x="546" y="142" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="11.5" font-weight="600">linux describe --tags --long</text>
+<text x="994" y="142" text-anchor="end" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">21.63M → 8.08M Ir</text>
+<rect x="546" y="149" width="222.2" height="13" rx="3" fill="url(#cpuGrad)"/>
+<text x="776.2" y="160" fill="#56d364" font-family="ui-monospace,monospace" font-size="11.5" font-weight="700">-62.6%</text>
+<text x="546" y="186" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="11.5" font-weight="600">linux log -n 10 -- Makefile</text>
+<text x="994" y="186" text-anchor="end" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">25.31M → 9.79M Ir</text>
+<rect x="546" y="193" width="217.6" height="13" rx="3" fill="url(#cpuGrad)"/>
+<text x="771.6" y="204" fill="#56d364" font-family="ui-monospace,monospace" font-size="11.5" font-weight="700">-61.3%</text>
+<text x="546" y="230" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="11.5" font-weight="600">linux ls-tree -r HEAD</text>
+<text x="994" y="230" text-anchor="end" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">372.5M → 163.2M Ir</text>
+<rect x="546" y="237" width="199.5" height="13" rx="3" fill="url(#cpuGrad)"/>
+<text x="753.5" y="248" fill="#56d364" font-family="ui-monospace,monospace" font-size="11.5" font-weight="700">-56.2%</text>
+<text x="546" y="274" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="11.5" font-weight="600">linux for-each-ref -creatordate</text>
+<text x="994" y="274" text-anchor="end" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">54.97M → 24.20M Ir</text>
+<rect x="546" y="281" width="198.8" height="13" rx="3" fill="url(#cpuGrad)"/>
+<text x="752.8" y="292" fill="#56d364" font-family="ui-monospace,monospace" font-size="11.5" font-weight="700">-56.0%</text>
+<text x="546" y="318" fill="#e6edf3" font-family="ui-monospace,monospace" font-size="11.5" font-weight="600">linux log --oneline -n 500</text>
+<text x="994" y="318" text-anchor="end" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">49.46M → 22.36M Ir</text>
+<rect x="546" y="325" width="194.5" height="13" rx="3" fill="url(#cpuGrad)"/>
+<text x="748.5" y="336" fill="#56d364" font-family="ui-monospace,monospace" font-size="11.5" font-weight="700">-54.8%</text>
+<text x="546" y="362" fill="#56d364" font-family="ui-monospace,monospace" font-size="11.5" font-weight="700">TOTAL (9 Linux workloads)</text>
+<text x="994" y="362" text-anchor="end" fill="#8b949e" font-family="ui-monospace,monospace" font-size="10.5">591.1M → 279.8M Ir</text>
+<rect x="546" y="369" width="187.1" height="13" rx="3" fill="url(#cpuGrad)"/>
+<text x="741.1" y="380" fill="#56d364" font-family="ui-monospace,monospace" font-size="11.5" font-weight="700">-52.7%</text>
 </svg>

@@ -23,23 +23,20 @@ ugit accepts repeatable global options `-C <directory>`, `--no-pager`,
 (`core.quotePath`, `core.fsmonitor`, `safe.bareRepository`,
 `diff.suppressBlankEmpty`, `maintenance.auto`, `gc.auto`,
 `fetch.writeCommitGraph`, `core.excludesFile`, `core.ignoreCase`,
-`url.<base>.insteadOf`) before a command, plus `--version` and environment
-variables `GIT_DIR`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`,
-`GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_CEILING_DIRECTORIES`,
-`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n`,
-`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`, and
-`GIT_LITERAL_PATHSPECS`. No shell is used.
-There are 50 command families (18 Moonraker/Phobos updater families plus
-`diff`, `show`, `blame`, `ls-files`, `show-ref`, `tag`, `ls-tree`,
-`hash-object`, `switch`, `merge`, `symbolic-ref`, `check-ref-format`,
-`update-ref`, `write-tree`, `read-tree`, `add`, `commit`, `restore`,
-`worktree`, `rebase`, `cherry-pick`, `ls-remote`, `push`, `--version`,
-`check-ignore`, `check-attr`, `init`, `rm`, `mv`, `update-index`, `stash`,
-and `submodule`):
+`url.<base>.insteadOf`) before a command, plus `--version`, `--help` / `-h`,
+`--schema`, and environment variables `GIT_DIR`, `GIT_INDEX_FILE`,
+`GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`,
+`GIT_CEILING_DIRECTORIES`, `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` /
+`GIT_CONFIG_VALUE_n`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`,
+`GIT_CONFIG_NOSYSTEM`, and `GIT_LITERAL_PATHSPECS`. No shell is used.
+There are 54 commands (50 Git subcommands plus `help`, `schema`, `update`, and
+`upgrade`):
 
 | Command | Caller forms |
 | --- | --- |
-| `--version` | prints `git version 2.47.0 (ugit 0.6.0)` |
+| `--version` / `version` | prints `git version 2.47.0 (ugit 0.6.10)` |
+| `--help` / `-h` / `help` | prints usage, global options, and the full list of implemented commands |
+| `--schema` / `schema` | prints the machine-readable JSON schema of supported global options and commands |
 | `update` / `upgrade` | `[-c\|--check] [-f\|--force] [-h\|--help] [-V\|--version]` (uses optional `GITHUB_TOKEN`; verifies `.sha256` and atomically replaces running executable) |
 | `status` | `--porcelain[=v1\|v2] [-b\|--branch] [--ignored] [--short] [-z] [--ahead-behind\|--no-ahead-behind] [--untracked-files=normal\|all\|no] [--ignore-submodules=none] [-- <pathspecs...>]` |
 | `branch` | `[--list] [--no-color] [-a\|--all] [-r\|--remotes] [--format=%(refname:short)] [-- <pattern...>]`; `--show-current`; `--set-upstream-to=<upstream> [<branch>]`; `--track <branch> <start>`; `-d\|-D [--] <name...>`; `-m [--] [<old>] <new>` |
@@ -95,7 +92,8 @@ Pathspecs after `--` support literal prefixes, globs (`*`, `**/`, `?`, `[...]`),
 and exclusion/literal/case-insensitive magic (`:(literal)`, `:(literal,icase)`,
 `:(exclude)`, `:(exclude,icase)`, `:(top)`, `:!`, `:^`). Revision expressions
 support `~[N]`, `^[N]`, `^{commit}`, and `:0:<path>` index lookups. Unsupported
-commands and options return an error.
+commands and options exit `128` with an error pointing to `ugit --help` and
+`ugit --schema`.
 
 Moonraker fetches and checks ancestry before choosing reset, checkout, or pull.
 `pull --rebase` replays linear local commits onto the fetched upstream via the
@@ -142,8 +140,12 @@ Network object IDs, packet lengths, inflated sizes, pack/index checksums, tree
 paths, delta offsets and reference paths are validated. Index/ref replacement
 uses exclusive lock files, file synchronization and rename. Worktree files are
 replaced through checked parent handles, and `reset` holds `index.lock` while
-it changes the working tree. An I/O failure can leave a partially changed
-working tree and returns an error; there is no whole-tree rollback journal.
+it changes the working tree. File copies (including `worktree add` from verified
+clean source files and cross-device `mv`) always attempt Linux `FICLONE`
+(`0x40049409`) copy-on-write reflinks first without following symlinks and fall
+back to bounded 64 KiB streaming I/O when unsupported. An I/O failure can leave
+a partially changed working tree and returns an error; there is no whole-tree
+rollback journal.
 
 `merge` and `cherry-pick` fail before the first change when the index differs
 from `HEAD` or when a file they would write has local changes. The index records
@@ -165,6 +167,7 @@ safe against a hostile process concurrently rewriting the same repository.
 | Commit message (`-m` / `-F`) | 1 MiB |
 | `cat-file --batch-check` stdin | 100,000 lines, 4096 bytes per line |
 | Inflated object | 16 MiB |
+| File copy (reflink fallback) | 256 MiB |
 | Local pack / index file (streamed) | 16 GiB, 32,000,000 objects (inline `.idx` <= 64 KiB up to 256 KiB total, `MADV_RANDOM` mmap <= 64 MiB on 64-bit, 2 MiB paged seek above) |
 | Network transfer pack / metadata file | 64 MiB, 1,000,000 objects |
 | Ref advertisement | 8 MiB |
@@ -173,7 +176,7 @@ safe against a hostile process concurrently rewriting the same repository.
 | Commits | 4,000,000 |
 | Delta depth | 64 |
 | Aggregate inflated delta chain | 64 MiB |
-| Commit parents | 64 |
+| Commit parents | 128 |
 | Pack directory entries / linked worktrees | 1024 |
 | Ignore rule / path | 4096 bytes |
 | Ignore matcher | 256 pending states, 1,000,000 steps |
