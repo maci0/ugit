@@ -3,7 +3,7 @@
 const std = @import("std");
 const sha1 = @import("sha1.zig");
 
-pub const max_object_bytes: usize = 16 * 1024 * 1024;
+pub const max_object_bytes: usize = 64 * 1024 * 1024;
 pub const Oid = [20]u8;
 pub const Kind = enum { blob, tree, commit, tag };
 pub const DecodeError = error{ InvalidOid, TruncatedDelta, InvalidDelta, ObjectTooLarge, Overflow };

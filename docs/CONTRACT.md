@@ -34,7 +34,7 @@ There are 54 commands (50 Git subcommands plus `help`, `schema`, `update`, and
 
 | Command | Caller forms |
 | --- | --- |
-| `--version` / `version` | prints `git version 2.47.0 (ugit 0.6.10)` |
+| `--version` / `version` | prints `git version 2.47.0 (ugit 0.6.11)` |
 | `--help` / `-h` / `help` | prints usage, global options, and the full list of implemented commands |
 | `--schema` / `schema` | prints the machine-readable JSON schema of supported global options and commands |
 | `update` / `upgrade` | `[-c\|--check] [-f\|--force] [-h\|--help] [-V\|--version]` (uses optional `GITHUB_TOKEN`; verifies `.sha256` and atomically replaces running executable) |
@@ -166,7 +166,7 @@ safe against a hostile process concurrently rewriting the same repository.
 | Diff lines / Myers edit distance | 200,000 lines, 1024 edit distance (fallback to delete-all/insert-all) |
 | Commit message (`-m` / `-F`) | 1 MiB |
 | `cat-file --batch-check` stdin | 100,000 lines, 4096 bytes per line |
-| Inflated object | 16 MiB |
+| Inflated object | 64 MiB |
 | File copy (reflink fallback) | 256 MiB |
 | Local pack / index file (streamed) | 16 GiB, 32,000,000 objects (inline `.idx` <= 64 KiB up to 256 KiB total, `MADV_RANDOM` mmap <= 64 MiB on 64-bit, 2 MiB paged seek above) |
 | Network transfer pack / metadata file | 64 MiB, 1,000,000 objects |
