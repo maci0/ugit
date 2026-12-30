@@ -792,6 +792,41 @@ def main():
             compare_paseo('branch', '--show-current')
             compare_paseo('show-ref', '--verify', '--quiet', 'refs/heads/main')
             compare_paseo('show-ref', '--verify', '--quiet', 'refs/heads/missing', returncode=1)
+            checked(['git', '-C', paseo_repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD'])
+            compare_paseo('show-ref', '--verify', '--quiet', '--', 'refs/remotes/origin/main')
+            compare_paseo('show-ref', '--verify', '--quiet', '--', 'refs/remotes/origin/missing', returncode=1)
+            compare_paseo('show-ref', '-q', '--verify', '--', 'refs/remotes/origin/main')
+            compare_paseo('show-ref', '--verify', '--', 'refs/heads/main', 'refs/remotes/origin/main')
+            compare_paseo('show-ref', '--verify', '--', 'refs/heads/missing', returncode=128)
+            compare_paseo('show-ref', '--verify', '-q', '--', '--heads', returncode=1)
+            compare_paseo('show-ref', '--', 'origin/main')
+            compare_paseo('show-ref', '--', 'ain', returncode=1)
+            compare_paseo('show-ref', '--heads', '--head', '--hash=12')
+            assert checked([binary, '-C', paseo_repo, 'show-ref', '--branches']) == checked(
+                ['git', '-C', paseo_repo, 'show-ref', '--heads']
+            )
+            total += 1
+            compare_paseo('show-ref', 'origin/main', '--hash=12')
+            compare_paseo('show-ref', '--quiet', '--no-quiet', '--verify', '--', 'refs/remotes/origin/main')
+            compare_paseo('show-ref', '--verify', '--abbrev=12', '--', 'HEAD')
+            checked(['git', '-C', paseo_repo, 'tag', '-a', 'show-ref-test', '-m', 'show-ref test'])
+            compare_paseo('show-ref', '--tags', '-d')
+            compare_paseo('show-ref', '--tags', '-s', '--dereference')
+            compare_paseo('show-ref', '--exists', '--', 'refs/remotes/origin/main')
+            compare_paseo('show-ref', '--exists', 'refs/remotes/origin/missing', returncode=2)
+            compare_paseo(
+                'show-ref', '--exclude-existing=refs/remotes/',
+                stdin=b'refs/remotes/origin/main\nrefs/remotes/origin/new^{}\nrefs/heads/new\n',
+            )
+            broken_ref = paseo_repo / '.git/refs/heads/show-ref-broken'
+            broken_ref.write_text('1234567890123456789012345678901234567890\n')
+            compare_paseo('show-ref', '--exists', 'refs/heads/show-ref-broken')
+            compare_paseo('show-ref', '--verify', '--quiet', '--', 'refs/heads/show-ref-broken', returncode=128)
+            broken_ref.unlink()
+            checked(['git', '-C', paseo_repo, 'pack-refs', '--all'])
+            compare_paseo('show-ref', '--verify', '--quiet', '--', 'refs/remotes/origin/main')
+            checked(['git', '-C', paseo_repo, 'update-ref', '-d', 'refs/remotes/origin/main'])
+            checked(['git', '-C', paseo_repo, 'tag', '-d', 'show-ref-test'])
             compare_paseo('check-ref-format', 'refs/heads/main')
             compare_paseo('check-ref-format', 'refs/heads/bad..name', returncode=1)
             compare_paseo('merge-base', '--is-ancestor', '--', 'HEAD~1', 'HEAD')

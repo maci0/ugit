@@ -971,6 +971,91 @@ fn validateConfig(args: []const []const u8) ParseError!void {
     if (head_ops + tail_len != 2) return error.InvalidArguments;
 }
 
+pub const ShowRefOptions = struct {
+    args: []const []const u8,
+    options_end: usize,
+    name_count: usize = 0,
+    verify: bool = false,
+    quiet: bool = false,
+    branches: bool = false,
+    tags: bool = false,
+    head: bool = false,
+    dereference: bool = false,
+    hash_only: bool = false,
+    abbrev: usize = 40,
+    exists: bool = false,
+    exclude_existing: ?[]const u8 = null,
+
+    pub fn nextName(self: ShowRefOptions, cursor: *usize) ?[]const u8 {
+        while (cursor.* < self.args.len) {
+            const index = cursor.*;
+            cursor.* += 1;
+            const arg = self.args[index];
+            if (index > self.options_end or !std.mem.startsWith(u8, arg, "-")) return arg;
+        }
+        return null;
+    }
+};
+
+pub fn parseShowRef(args: []const []const u8) ParseError!ShowRefOptions {
+    var opts: ShowRefOptions = .{ .args = args, .options_end = args.len };
+    for (args, 0..) |raw, index| {
+        if (eq(raw, "--")) {
+            opts.options_end = index;
+            opts.name_count += args.len - index - 1;
+            break;
+        }
+        if (!std.mem.startsWith(u8, raw, "-")) {
+            opts.name_count += 1;
+            continue;
+        }
+        const enabled = !std.mem.startsWith(u8, raw, "--no-");
+        const flag = if (!enabled) raw[5..] else if (std.mem.startsWith(u8, raw, "--")) raw[2..] else raw;
+        if (eq(flag, "verify")) {
+            opts.verify = enabled;
+        } else if (eq(flag, "quiet") or eq(raw, "-q")) {
+            opts.quiet = enabled;
+        } else if (eq(flag, "heads") or eq(flag, "branches")) {
+            opts.branches = enabled;
+        } else if (eq(flag, "tags")) {
+            opts.tags = enabled;
+        } else if (eq(flag, "head")) {
+            opts.head = enabled;
+        } else if (eq(flag, "dereference") or eq(raw, "-d")) {
+            opts.dereference = enabled;
+        } else if (eq(flag, "hash") or eq(raw, "-s")) {
+            opts.hash_only = enabled;
+            if (!enabled) opts.abbrev = 40;
+        } else if (std.mem.startsWith(u8, raw, "--hash=")) {
+            opts.hash_only = true;
+            opts.abbrev = try showRefAbbrev(raw[7..]);
+        } else if (eq(raw, "--abbrev")) {
+            opts.abbrev = 7;
+        } else if (eq(raw, "--no-abbrev")) {
+            opts.abbrev = 40;
+        } else if (std.mem.startsWith(u8, raw, "--abbrev=")) {
+            opts.abbrev = try showRefAbbrev(raw[9..]);
+        } else if (eq(flag, "exists")) {
+            opts.exists = enabled;
+        } else if (eq(raw, "--exclude-existing")) {
+            opts.exclude_existing = "";
+        } else if (std.mem.startsWith(u8, raw, "--exclude-existing=")) {
+            opts.exclude_existing = raw[19..];
+        } else {
+            return error.InvalidArguments;
+        }
+    }
+    if (opts.verify and opts.name_count == 0) return error.InvalidArguments;
+    if (opts.exists and (opts.verify or opts.exclude_existing != null or opts.name_count != 1)) return error.InvalidArguments;
+    if (opts.exclude_existing != null and (opts.verify or opts.name_count != 0)) return error.InvalidArguments;
+    return opts;
+}
+
+fn showRefAbbrev(text: []const u8) ParseError!usize {
+    const len = std.fmt.parseInt(usize, text, 10) catch return error.InvalidArguments;
+    return if (len == 0) 40 else std.math.clamp(len, 4, 40);
+}
+
 fn validate(command: Command, args: []const []const u8) ParseError!void {
     switch (command) {
         .status => {
@@ -1133,13 +1218,7 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
                 _ = try operands(split.head, ls_files_flags, &.{"--exclude-from="});
             }
         },
-        .show_ref => {
-            if (isOneOf("--verify", args)) {
-                if (try operands(args, &.{ "--verify", "--quiet", "-q" }, &.{}) != 1) return error.InvalidArguments;
-                return;
-            }
-            if (try operands(args, &.{ "--heads", "--tags" }, &.{}) != 0) return error.InvalidArguments;
-        },
+        .show_ref => _ = try parseShowRef(args),
         .tag => try validateTag(args),
         .ls_tree => {
             const split = splitDashDash(args);

@@ -27,7 +27,7 @@ Legend: `[Q]`=`[-q|--quiet]`, `[F]`=`[-f|--force]`, `[D]`=`[--no-color] [--no-ex
 - `merge-base`: `--is-ancestor [--] <base> <tip>` | `<a> <b>`
 - `rev-parse`: `HEAD` | `<ref>` | `--abbrev-ref HEAD` | `--symbolic-full-name <rev>` | `--show-toplevel` | `--[absolute-]git-dir` | `--git-common-dir` | `--is-inside-work-tree` | `[--path-format=absolute] --git-path <p>` (repeatable/combinable) | `--short[=<N>] <rev>` | `--verify [Q] [E] <rev>`
 - `for-each-ref`: `[--count=<N>] [--sort=-creatordate|-committerdate] [--contains=<rev>] [--merged=<rev>] [--format=<spec>] [<prefix...>]` (`%(refname[:short|:strip=N])`, `%(objectname|objecttype|symref|worktreepath)`, `%(upstream[:short|:remoteref|:track,nobracket])`, `%(push[:remotename])`, `%(committerdate:unix)`, `%00`, `%09`)
-- `show-ref`: `[--heads] [--tags]` | `--verify [Q] <ref>`
+- `show-ref`: `[--head] [--branches|--heads] [--tags] [-d|--dereference] [-s|--hash[=<n>]] [--abbrev[=<n>]] [Q] [--] [<pattern>...]` | `--verify [Q] [--] <ref>...` | `--exists [--] <ref>` | `--exclude-existing[=<prefix>]`. Quiet verification returns 0 for existing refs and 1 for missing refs.
 - `symbolic-ref`: `[Q] [--short] <ref>`
 - `check-ref-format`: `<ref>` | `--branch <n>`
 - `update-ref`: `[--no-deref] <ref> <new> [<old>]` | `[--no-deref] -d <ref> [<old>]` | `--stdin [-z] [--no-deref] [-m <msg>]`

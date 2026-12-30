@@ -1500,69 +1500,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
             try diff.runBlame(repo, rev_arg, path, start_line, end_line, output);
         },
         .ls_files => try lsFilesCommand(repo, invocation, output),
-        .show_ref => {
-            var verify = false;
-            var quiet = false;
-            var verify_ref: []const u8 = "";
-            var heads_only = false;
-            var tags_only = false;
-            for (invocation.args) |arg| {
-                if (std.mem.eql(u8, arg, "--verify")) {
-                    verify = true;
-                } else if (std.mem.eql(u8, arg, "--quiet") or std.mem.eql(u8, arg, "-q")) {
-                    quiet = true;
-                } else if (std.mem.eql(u8, arg, "--heads")) {
-                    heads_only = true;
-                } else if (std.mem.eql(u8, arg, "--tags")) {
-                    tags_only = true;
-                } else {
-                    verify_ref = arg;
-                }
-            }
-            if (verify) {
-                const oid = repo.resolveExactRef(verify_ref) catch |err| switch (err) {
-                    error.UnknownRef, error.InvalidRef => return 1,
-                    else => return err,
-                };
-                if (!quiet) {
-                    const hex = objects.formatOid(oid);
-                    try output.print("{s} {s}\n", .{ &hex, verify_ref });
-                }
-                return 0;
-            }
-            const refs = try repo.refs();
-            defer repo.freeRefs(refs);
-            sortRefsByName(refs);
-            const symrefs = try collectSymRefs(repo);
-            defer freeSymRefs(allocator, symrefs);
-            var matched: usize = 0;
-            var ri: usize = 0;
-            var si: usize = 0;
-            while (ri < refs.len or si < symrefs.len) {
-                while (si < symrefs.len and symrefs[si].oid == null) si += 1;
-                if (ri >= refs.len and si >= symrefs.len) break;
-                const take_sym = if (ri >= refs.len)
-                    true
-                else if (si >= symrefs.len)
-                    false
-                else
-                    std.mem.order(u8, symrefs[si].name, refs[ri].name) == .lt;
-                const name = if (take_sym) symrefs[si].name else refs[ri].name;
-                const oid = if (take_sym) (symrefs[si].oid orelse {
-                    si += 1;
-                    continue;
-                }) else refs[ri].oid;
-                if (take_sym) si += 1 else ri += 1;
-                if (heads_only or tags_only) {
-                    const keep = (heads_only and std.mem.startsWith(u8, name, "refs/heads/")) or
-                        (tags_only and std.mem.startsWith(u8, name, "refs/tags/"));
-                    if (!keep) continue;
-                }
-                const hex = objects.formatOid(oid);
-                try output.print("{s} {s}\n", .{ &hex, name });
-                matched += 1;
-            }
-            return if (matched == 0) 1 else 0;
+        .show_ref => return showRefCommand(repo, try cli.parseShowRef(invocation.args), output) catch |err| switch (err) {
+            error.BadShowRefObject => 128,
+            else => return err,
         },
         .tag => try tagCommand(repo, invocation.args, output),
         .ls_tree => try lsTreeCommand(repo, invocation, output),
@@ -2746,6 +2686,143 @@ fn latestTaggedCommit(repo: Repo, out: *std.Io.Writer) !void {
         }
     }
     if (selected) |oid| try out.print("{s}\n", .{objects.formatOid(oid)});
+}
+
+fn showRefCommand(repo: Repo, opts: cli.ShowRefOptions, output: *std.Io.Writer) !u8 {
+    if (opts.exists) {
+        var cursor: usize = 0;
+        const name = opts.nextName(&cursor) orelse return error.InvalidArguments;
+        const exists = repo.exactRefExists(name) catch |err| {
+            std.debug.print("error: failed to look up reference: {s}\n", .{@errorName(err)});
+            return 1;
+        };
+        if (!exists) std.debug.print("error: reference does not exist\n", .{});
+        return if (exists) 0 else 2;
+    }
+    if (opts.exclude_existing) |prefix| {
+        try showRefExcludeExisting(repo, output, prefix);
+        return 0;
+    }
+    if (opts.verify) {
+        var cursor: usize = 0;
+        while (opts.nextName(&cursor)) |name| {
+            const oid = repo.resolveExactRef(name) catch |err| switch (err) {
+                error.UnknownRef, error.InvalidRef, error.InvalidOid, error.NotDir, error.IsDir => {
+                    if (opts.quiet) return 1;
+                    std.debug.print("fatal: '{s}' - not a valid ref\n", .{name});
+                    return 128;
+                },
+                else => return err,
+            };
+            try writeShowRef(repo, opts, output, name, oid);
+        }
+        return 0;
+    }
+    const refs = try repo.refs();
+    defer repo.freeRefs(refs);
+    sortRefsByName(refs);
+    const symrefs = try collectSymRefs(repo);
+    defer freeSymRefs(repo.allocator, symrefs);
+    var matched = opts.head and try showRefHead(repo, opts, output);
+    var ri: usize = 0;
+    var si: usize = 0;
+    while (ri < refs.len or si < symrefs.len) {
+        while (si < symrefs.len and symrefs[si].oid == null) si += 1;
+        if (ri >= refs.len and si >= symrefs.len) break;
+        const take_sym = if (ri >= refs.len)
+            true
+        else if (si >= symrefs.len)
+            false
+        else
+            std.mem.order(u8, symrefs[si].name, refs[ri].name) == .lt;
+        const name = if (take_sym) symrefs[si].name else refs[ri].name;
+        const oid = if (take_sym) (symrefs[si].oid orelse {
+            si += 1;
+            continue;
+        }) else refs[ri].oid;
+        if (take_sym) si += 1 else ri += 1;
+        if (opts.branches or opts.tags) {
+            const keep = (opts.branches and std.mem.startsWith(u8, name, "refs/heads/")) or
+                (opts.tags and std.mem.startsWith(u8, name, "refs/tags/"));
+            if (!keep) continue;
+        }
+        if (!showRefMatches(name, opts)) continue;
+        try writeShowRef(repo, opts, output, name, oid);
+        matched = true;
+    }
+    return if (matched) 0 else 1;
+}
+
+fn showRefHead(repo: Repo, opts: cli.ShowRefOptions, output: *std.Io.Writer) !bool {
+    const oid = repo.resolveExactRef("HEAD") catch |err| switch (err) {
+        error.UnknownRef => return false,
+        else => return err,
+    };
+    try writeShowRef(repo, opts, output, "HEAD", oid);
+    return true;
+}
+
+fn showRefMatches(name: []const u8, opts: cli.ShowRefOptions) bool {
+    if (opts.name_count == 0) return true;
+    var cursor: usize = 0;
+    while (opts.nextName(&cursor)) |pattern| {
+        if (pattern.len == 0 or !std.mem.endsWith(u8, name, pattern)) continue;
+        const start = name.len - pattern.len;
+        if (start == 0 or name[start - 1] == '/') return true;
+    }
+    return false;
+}
+
+fn showRefOidLength(repo: Repo, hex: *const [40]u8, oid: objects.Oid, min_len: usize) !usize {
+    for (min_len..hex.len) |len| {
+        const found = repo.resolve(hex[0..len]) catch |err| switch (err) {
+            error.AmbiguousObject, error.UnknownRef => continue,
+            else => return err,
+        };
+        if (std.mem.eql(u8, &found, &oid)) return len;
+    }
+    return hex.len;
+}
+
+fn writeShowRef(repo: Repo, opts: cli.ShowRefOptions, output: *std.Io.Writer, name: []const u8, oid: objects.Oid) !void {
+    const hex = objects.formatOid(oid);
+    if (!try repo.hasObject(oid)) {
+        std.debug.print("fatal: git show-ref: bad ref {s} ({s})\n", .{ name, &hex });
+        return error.BadShowRefObject;
+    }
+    if (opts.quiet) return;
+    const len = try showRefOidLength(repo, &hex, oid, opts.abbrev);
+    if (opts.hash_only) {
+        try output.print("{s}\n", .{hex[0..len]});
+    } else {
+        try output.print("{s} {s}\n", .{ hex[0..len], name });
+    }
+    if (opts.dereference) {
+        const peeled = try graph.peel(repo, oid);
+        if (!std.mem.eql(u8, &peeled, &oid)) {
+            const peeled_hex = objects.formatOid(peeled);
+            const peeled_len = try showRefOidLength(repo, &peeled_hex, peeled, opts.abbrev);
+            try output.print("{s} {s}^{{}}\n", .{ peeled_hex[0..peeled_len], name });
+        }
+    }
+}
+
+fn showRefExcludeExisting(repo: Repo, output: *std.Io.Writer, prefix: []const u8) !void {
+    const max_input_bytes = 16 * 1024 * 1024;
+    const input = try readBoundedFile(repo.allocator, repo.io, std.Io.File.stdin(), max_input_bytes);
+    defer repo.allocator.free(input);
+    var lines = std.mem.tokenizeScalar(u8, input, '\n');
+    while (lines.next()) |raw_line| {
+        const line = if (std.mem.endsWith(u8, raw_line, "^{}")) raw_line[0 .. raw_line.len - 3] else raw_line;
+        const start = if (std.mem.findLastAny(u8, line, " \t")) |index| index + 1 else 0;
+        const name = line[start..];
+        if (!std.mem.startsWith(u8, name, prefix)) continue;
+        if (!Repo.validRef(name)) {
+            std.debug.print("warning: ref '{s}' ignored\n", .{name});
+            continue;
+        }
+        if (!try repo.exactRefExists(name)) try output.print("{s}\n", .{line});
+    }
 }
 
 fn sortRefsByName(refs: []Repo.Ref) void {

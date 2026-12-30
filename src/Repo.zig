@@ -500,6 +500,38 @@ pub fn head(self: Repo) !?[]u8 {
     return try self.allocator.dupe(u8, name);
 }
 
+/// Checks the named reference itself, including a symbolic reference with a missing target.
+pub fn exactRefExists(self: Repo, name: []const u8) !bool {
+    const is_head = std.mem.eql(u8, name, "HEAD");
+    if (!is_head and !validRef(name)) return false;
+    if (self.read(name)) |data| {
+        defer self.allocator.free(data);
+        if (std.mem.startsWith(u8, data, "ref: ")) {
+            const target = std.mem.trim(u8, data[5..], "\r\n");
+            if (!validRef(target)) return error.InvalidRef;
+        } else {
+            _ = try objects.parseOid(std.mem.trim(u8, data, "\r\n"));
+        }
+        return true;
+    } else |err| switch (err) {
+        error.FileNotFound, error.NotDir, error.IsDir => {},
+        else => return err,
+    }
+    if (is_head) return false;
+    if (try self.packs.packedRefs(self.allocator, self.io, self.common)) |data| {
+        var lines = std.mem.splitScalar(u8, data, '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0 or line[0] == '#' or line[0] == '^') continue;
+            if (line.len < 42 or line[40] != ' ') return error.InvalidRef;
+            if (std.mem.eql(u8, line[41..], name)) {
+                _ = try objects.parseOid(line[0..40]);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /// Resolves an exact ref name (`HEAD` or `refs/...`) without short-name expansion.
 pub fn resolveExactRef(self: Repo, ref_name: []const u8) !objects.Oid {
     if (!std.mem.eql(u8, ref_name, "HEAD") and !(std.mem.startsWith(u8, ref_name, "refs/") and validRef(ref_name))) {
