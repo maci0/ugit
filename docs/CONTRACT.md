@@ -23,7 +23,7 @@ Legend: `[Q]`=`[-q|--quiet]`, `[F]`=`[-f|--force]`, `[D]`=`[--no-color] [--no-ex
 
 ### CLI and updates
 
-- `version` | `--version`: prints `git version 2.47.0 (ugit 0.6.12)`
+- `version` | `--version`: prints `git version 2.47.0 (ugit 0.7.0)`
 - `help` | `-h` | `--help`; `schema` | `--schema`: usage/command list; JSON schema
 - `update` | `upgrade`: `[-c|--check] [F] [-h|--help] [-V|--version]` (opt `GITHUB_TOKEN`; `.sha256` verify + atomic replace)
 

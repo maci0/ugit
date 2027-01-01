@@ -2,6 +2,7 @@
 
 [Download archives and checksums](https://github.com/maci0/ugit/releases) · [Installation](../user/install.md)
 
+- [v0.7.0](v0.7.0.md) - Automatic garbage collection and documentation cleanup
 - [v0.6.12](v0.6.12.md) — Paseo worktree reference checks
 - [v0.6.11](v0.6.11.md) — 64 MiB object limit
 - [v0.6.10](v0.6.10.md) — Linux reflink copies
