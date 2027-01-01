@@ -8,7 +8,7 @@ const worktree = @import("worktree.zig");
 const pack = @import("pack.zig");
 
 pub const max_pathspecs: usize = 1024;
-pub const max_diff_lines: usize = 200_000;
+pub const max_diff_lines: usize = 2_000_000;
 pub const max_edit_distance: usize = 1024;
 const max_match_steps: usize = 1_000_000;
 const max_match_states: usize = 256;

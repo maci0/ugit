@@ -32,7 +32,7 @@ pub const max_local_pack_objects: usize = 32_000_000;
 const inline_index_max_bytes: u64 = 64 * 1024;
 const max_total_inline_index_bytes: u64 = 256 * 1024;
 const idx_search_buf_entries: usize = 400;
-const max_packs: usize = 1024;
+pub const max_packs: usize = 1024;
 const max_delta_depth: usize = 64;
 const obj_cache_slots: usize = 1024;
 const max_obj_cache_bytes: usize = 2 * 1024 * 1024;
@@ -40,6 +40,8 @@ const max_cached_obj_bytes: usize = 256 * 1024;
 const large_pack_threshold_bytes: u64 = 32 * 1024 * 1024;
 const small_pack_window_bytes: usize = 32 * 1024;
 const large_pack_window_bytes: usize = 8 * 1024;
+const gc_pack_read_ahead_bytes: usize = 256 * 1024;
+const gc_max_inline_pack_bytes: usize = 8 * 1024 * 1024;
 const pack_win_slots: usize = 16;
 const pack_win_nearby_bytes: u64 = 64 * 1024;
 const idx_page_size: usize = 4096;
@@ -667,6 +669,109 @@ fn objCacheSlot(pack_index: usize, offset: u64) usize {
     return ((pack_index *% 0x9e3779b9) ^ off_mix) & (obj_cache_slots - 1);
 }
 
+/// A negative membership filter built from complete primary pack indexes.
+pub const OidFilter = union(enum) {
+    const min_bytes: usize = 128 * 1024;
+    const max_bytes: usize = 2 * 1024 * 1024;
+    const dense_max_bytes: usize = 4 * 1024 * 1024;
+    const dense_min_objects: usize = 2 * 1024 * 1024;
+    const max_objects: usize = 4 * 1024 * 1024;
+    bits: struct { bytes: []u8, hints: []u16, hits: usize = 0, large_batch: bool = false },
+    absent: struct { oids: []objects.Oid, large_batch: bool },
+
+    pub fn deinit(self: OidFilter, allocator: std.mem.Allocator) void {
+        switch (self) {
+            .bits => |table| {
+                allocator.free(table.bytes);
+                allocator.free(table.hints);
+            },
+            .absent => |missing| allocator.free(missing.oids),
+        }
+    }
+
+    fn bucket(byte_count: usize, prefix: *const [4]u8) usize {
+        const key: usize = (@as(usize, prefix[0]) << 16) |
+            (@as(usize, prefix[1]) << 8) | prefix[2] |
+            ((@as(usize, prefix[3]) & 1) << 24);
+        return key & (byte_count * 8 - 1);
+    }
+
+    fn insert(bits: []u8, prefix: *const [4]u8) void {
+        const bit = bucket(bits.len, prefix);
+        bits[bit / 8] |= @as(u8, 1) << @as(u3, @truncate(bit));
+    }
+
+    // Each hint stores a ten-bit pack number and a nonzero six-bit tag.
+    // Probe at most four adjacent entries even on adversarial input.
+    const hint_mask: u16 = max_packs - 1;
+    const probe_count: usize = 4;
+
+    fn hintTag(prefix: *const [4]u8) u16 {
+        return @as(u16, @max(1, prefix[3] >> 2)) << 10;
+    }
+
+    fn recordHint(hints: []u16, prefix: *const [4]u8, pack_index: u10) void {
+        const start = bucket(hints.len, prefix) & (hints.len - 1);
+        for (0..probe_count) |distance| {
+            const slot = &hints[(start + distance) & (hints.len - 1)];
+            if (slot.* == 0) {
+                slot.* = hintTag(prefix) | @as(u16, pack_index);
+                return;
+            }
+        }
+    }
+
+    /// A collision only changes which pack is searched first. Cache.find
+    /// still checks the full OID and searches the other packs on a miss.
+    pub fn preferredPack(self: OidFilter, oid: *const objects.Oid) ?usize {
+        const table = switch (self) {
+            .bits => |table| table,
+            .absent => return null,
+        };
+        if (table.hints.len == 0) return null;
+        const mask = table.hints.len - 1;
+        const start = bucket(table.hints.len, oid[0..4]) & mask;
+        const tag = hintTag(oid[0..4]);
+        for (0..probe_count) |distance| {
+            const hint = table.hints[(start + distance) & mask];
+            if (hint == 0) break;
+            if (hint & ~hint_mask == tag) return hint & hint_mask;
+        }
+        return table.hints[start] & hint_mask;
+    }
+
+    pub fn mayContain(self: OidFilter, oid: *const objects.Oid) bool {
+        switch (self) {
+            .bits => |table| {
+                const bits = table.bytes;
+                const bit = bucket(bits.len, oid[0..4]);
+                return (bits[bit / 8] & (@as(u8, 1) << @as(u3, @truncate(bit)))) != 0;
+            },
+            .absent => |missing| return std.sort.binarySearch(objects.Oid, missing.oids, oid, struct {
+                fn order(key: *const objects.Oid, item: objects.Oid) std.math.Order {
+                    return orderOid(key, &item);
+                }
+            }.order) == null,
+        }
+    }
+};
+
+test "GC hint probing wraps and preserves pack zero and the largest pack number" {
+    var hints: [8]u16 = @splat(0);
+    const filter: OidFilter = .{ .bits = .{ .bytes = &.{}, .hints = &hints } };
+    var oid: objects.Oid = @splat(0);
+    oid[2] = 7;
+    for ([_]u10{ 0, 1023, 17, 35 }, 0..) |pack_index, i| {
+        oid[3] = @truncate(i * 8);
+        OidFilter.recordHint(&hints, oid[0..4], pack_index);
+        try std.testing.expectEqual(@as(?usize, pack_index), filter.preferredPack(&oid));
+    }
+    oid[3] = 64;
+    OidFilter.recordHint(&hints, oid[0..4], 42);
+    try std.testing.expectEqual(0, hints[3]);
+    try std.testing.expectEqual(@as(?usize, 0), filter.preferredPack(&oid));
+}
+
 /// Lazily loaded bounded cache of pack indexes, open pack file handles, decoded objects, and packed-refs.
 pub const Cache = struct {
     pub const Entry = struct {
@@ -699,6 +804,7 @@ pub const Cache = struct {
     idx_page_tags: ?[]IdxPageTag,
     pack_wins: [pack_win_slots]PackWindow,
     pack_win_clock: u64,
+    gc_read_ahead: bool = false,
     last_win_slot: usize,
     compressed_scratch: ?[]u8,
     packed_refs: ?[]u8,
@@ -886,6 +992,114 @@ pub const Cache = struct {
             self.packed_refs = null;
         }
         self.packed_refs_loaded = false;
+    }
+
+    /// Builds a caller-owned negative-only filter when all indexes are cheap to scan.
+    /// A positive result still requires an ordinary verified pack lookup.
+    pub fn buildOidFilter(self: *Cache, allocator: std.mem.Allocator, io: std.Io, common: std.Io.Dir, small_batch: []const objects.Oid) !?OidFilter {
+        const min_filter_packs = 8;
+        try self.ensureLoaded(allocator, io, common);
+        if (self.entries.items.len == 0) return null;
+        const few_packs = self.entries.items.len < min_filter_packs;
+        if (few_packs and small_batch.len <= max_exact_filter_batch) {
+            return self.buildSmallBatchFilter(allocator, io, small_batch);
+        }
+
+        const max_few_pack_objects = 64 * 1024;
+        const max_objects = if (few_packs) max_few_pack_objects else OidFilter.max_objects;
+        var total: usize = 0;
+        for (self.entries.items) |*entry| {
+            if (entry.indexSlice() == null or entry.layout.count > max_objects - total) return null;
+            total += entry.layout.count;
+        }
+
+        const max_bytes = if (total > OidFilter.dense_min_objects) OidFilter.dense_max_bytes else OidFilter.max_bytes;
+        const target_bytes = std.math.clamp(total * 16, OidFilter.min_bytes, max_bytes);
+        const byte_count = try std.math.ceilPowerOfTwo(usize, target_bytes);
+        const bits = try allocator.alloc(u8, byte_count);
+        errdefer allocator.free(bits);
+        @memset(bits, 0);
+        // Use at most 1 MiB for hints when a linear search spans many
+        // indexes. Both the filter and hint counts are powers of two.
+        const hint_count = if (self.entries.items.len > pack_win_slots and small_batch.len >= 512 and
+            total <= 256 * 1024) @min(byte_count / 2, 512 * 1024) else 0;
+        const hints = try allocator.alloc(u16, hint_count);
+        errdefer allocator.free(hints);
+        @memset(hints, 0);
+        for (self.entries.items, 0..) |*entry, pack_index| {
+            const hint = std.math.cast(u10, pack_index) orelse return error.TooManyPacks;
+            const index = entry.indexSlice() orelse return error.InvalidIndex;
+            const start = std.math.cast(usize, entry.layout.names_start) orelse return error.InvalidIndex;
+            const bytes = try std.math.mul(usize, entry.layout.count, 20);
+            if (start > index.len or bytes > index.len - start) return error.InvalidIndex;
+            const names = index[start..][0..bytes];
+            var offset: usize = 0;
+            while (offset < names.len) : (offset += 20) {
+                const prefix = names[offset..][0..4];
+                OidFilter.insert(bits, prefix);
+                if (hints.len != 0) OidFilter.recordHint(hints, prefix, hint);
+            }
+        }
+        var filter: OidFilter = .{ .bits = .{ .bytes = bits, .hints = hints } };
+        // Count possible duplicates once. Confirm a sample against the index
+        // before using its pack size, since membership bits can collide.
+        var first_hit: ?usize = null;
+        for (small_batch) |*oid| {
+            if (!filter.mayContain(oid)) continue;
+            filter.bits.hits += 1;
+            if (self.entries.items.len > pack_win_slots or first_hit != null or filter.bits.hits > 8) continue;
+            for (self.entries.items, 0..) |*entry, pack_index| {
+                const offset = lookupOffsetInEntry(self, allocator, io, pack_index, entry, oid.*) catch continue;
+                if (offset != null) {
+                    first_hit = pack_index;
+                    break;
+                }
+            }
+        }
+        filter.bits.large_batch = self.largeVerificationBatch(io, first_hit, filter.bits.hits);
+        return filter;
+    }
+
+    fn largeVerificationBatch(self: *Cache, io: std.Io, first_hit: ?usize, hits: usize) bool {
+        if (hits < 16) return false;
+        const entry = &self.entries.items[first_hit orelse return false];
+        self.ensurePackOpen(io, entry) catch return false;
+        const minimum_mean = std.math.divCeil(u64, gc_max_inline_pack_bytes, hits) catch return false;
+        return entry.layout.count != 0 and entry.pack_len / entry.layout.count >= minimum_mean;
+    }
+
+    const max_exact_filter_batch: usize = 1024;
+
+    fn buildSmallBatchFilter(self: *Cache, allocator: std.mem.Allocator, io: std.Io, oids: []const objects.Oid) !?OidFilter {
+        if (oids.len < 2 or oids.len > max_exact_filter_batch) return null;
+        var missing: [max_exact_filter_batch]objects.Oid = @splat(@splat(0));
+        var count: usize = 0;
+        var first_hit: ?usize = null;
+        candidates: for (oids) |oid| {
+            for (self.entries.items, 0..) |*entry, pack_index| {
+                const offset = lookupOffsetInEntry(self, allocator, io, pack_index, entry, oid) catch continue :candidates;
+                if (offset != null) {
+                    if (first_hit == null) first_hit = pack_index;
+                    continue :candidates;
+                }
+            }
+            missing[count] = oid;
+            count += 1;
+        }
+        // Estimate verification work from possible duplicates only. A few
+        // new objects should not serialize a large batch of packed copies.
+        const hits = oids.len - count;
+        const large_batch = self.largeVerificationBatch(io, first_hit, hits);
+        if (count == 0 and !large_batch) return null;
+        std.mem.sortUnstable(objects.Oid, missing[0..count], {}, struct {
+            fn less(_: void, a: objects.Oid, b: objects.Oid) bool {
+                return orderOid(&a, &b) == .lt;
+            }
+        }.less);
+        return .{ .absent = .{
+            .oids = try allocator.dupe(objects.Oid, missing[0..count]),
+            .large_batch = large_batch,
+        } };
     }
 
     /// Returns caller-owned bytes or null when no cached pack contains oid.
@@ -1364,6 +1578,38 @@ fn absDiffU64(a: u64, b: u64) u64 {
     return if (a >= b) a - b else b - a;
 }
 
+fn fitsGcPackWindow(cache: *const Cache, pack_end: u64) bool {
+    const entries = cache.entries.items;
+    if (!cache.gc_read_ahead or entries.len == 0 or entries.len > pack_win_slots) return false;
+    if (pack_end <= gc_max_inline_pack_bytes / entries.len) return true;
+    if (pack_end > gc_max_inline_pack_bytes) return false;
+
+    // Once all sizes are known, unequal packs may share the same total budget.
+    var remaining: u64 = gc_max_inline_pack_bytes;
+    for (entries) |*entry| {
+        if (entry.pack_len == 0 or entry.pack_len > remaining) return false;
+        remaining -= entry.pack_len;
+    }
+    return true;
+}
+
+// Leave a short tail to absorb rounding and small size variations.
+// A tail under 512 bytes already triggers a fresh window for the next entry.
+fn gcSequentialWindow(mean: u64) usize {
+    const slack = 128;
+    const budget = gc_pack_read_ahead_bytes - slack;
+    if (mean < 4096 or mean > budget) return gc_pack_read_ahead_bytes;
+    const size: usize = @intCast(mean);
+    return budget / size * size + slack;
+}
+
+test "GC sequential windows fit whole estimated entries within the read budget" {
+    try std.testing.expectEqual(240128, gcSequentialWindow(120000));
+    try std.testing.expectEqual(7 * 32788 + 128, gcSequentialWindow(32788));
+    try std.testing.expectEqual(gc_pack_read_ahead_bytes, gcSequentialWindow(0));
+    try std.testing.expectEqual(gc_pack_read_ahead_bytes, gcSequentialWindow(std.math.maxInt(u64)));
+}
+
 fn selectPackWindow(
     cache: *Cache,
     allocator: std.mem.Allocator,
@@ -1421,6 +1667,9 @@ fn selectPackWindow(
                 nearby_existing = true;
             }
         }
+        // Preserve complete packs while larger packs cycle through partial windows.
+        if (cache.gc_read_ahead and slot.start == 0 and slot.pack_index < cache.entries.items.len and
+            cache.entries.items[slot.pack_index].pack_len == slot.len + 20) continue;
         if (!found_empty and slot.last_used < victim_used) {
             victim_used = slot.last_used;
             victim_idx = i;
@@ -1429,10 +1678,29 @@ fn selectPackWindow(
 
     const is_nearby = nearby_existing or
         (entry.has_last_read and absDiffU64(object_offset, entry.last_read_off) <= pack_win_nearby_bytes);
-    const read_len: usize = if (entry.pack_len <= large_pack_threshold_bytes or is_nearby)
+    const forward_scan = cache.gc_read_ahead and entry.has_last_read and
+        object_offset >= entry.last_read_off and
+        object_offset - entry.last_read_off <= gc_pack_read_ahead_bytes;
+    const scattered = cache.gc_read_ahead and entry.has_last_read and entry.layout.count > 0 and
+        absDiffU64(object_offset, entry.last_read_off) > gc_pack_read_ahead_bytes;
+    const average_bytes = if (cache.gc_read_ahead and entry.layout.count != 0) entry.pack_len / entry.layout.count else 0;
+    const medium_window_bytes = 16 * 1024;
+    const inline_pack = fitsGcPackWindow(cache, pack_end);
+    const window_bytes: usize = if (inline_pack)
+        gc_max_inline_pack_bytes
+    else if (scattered and average_bytes <= large_pack_window_bytes / 2 + 64)
+        large_pack_window_bytes
+    else if (scattered and average_bytes <= medium_window_bytes - 2048)
+        medium_window_bytes
+    else if (forward_scan)
+        gcSequentialWindow(average_bytes)
+    else if (entry.pack_len <= large_pack_threshold_bytes or is_nearby)
         small_pack_window_bytes
     else
         large_pack_window_bytes;
+    const lead_bytes: u64 = if (forward_scan and average_bytes >= 4096) 0 else if (window_bytes >= small_pack_window_bytes) 4096 else 1024;
+    const start: u64 = if (!inline_pack and object_offset > lead_bytes) object_offset - lead_bytes else 0;
+    const read_len = std.math.cast(usize, @min(window_bytes, pack_end - start)) orelse return error.Overflow;
 
     const slot_idx = tail_idx orelse victim_idx;
     const slot = &cache.pack_wins[slot_idx];
@@ -1448,8 +1716,6 @@ fn selectPackWindow(
         break :blk alloc_buf;
     };
 
-    const lead_bytes: u64 = if (read_len >= small_pack_window_bytes) 4096 else 1024;
-    const start: u64 = if (object_offset > lead_bytes) object_offset - lead_bytes else 0;
     const n = try file.readPositionalAll(io, buf[0..read_len], start);
     slot.valid = true;
     slot.pack_index = pack_index;
@@ -1485,7 +1751,13 @@ fn readPackEntryWindowed(
             errdefer allocator.free(payload);
             const win_data = win[rel + hdr.data_pos ..][0 .. avail - hdr.data_pos];
             const try_window = !truncated_is_window_end or hdr.expected_size <= 16384 or win_data.len >= hdr.expected_size / 3 + 64;
-            if (try_window) {
+            // A partial Huffman decode is discarded on truncation. For GC, use the
+            // pack's mean entry size to avoid decoding a likely short window twice.
+            const likely_short = cache.gc_read_ahead and truncated_is_window_end and
+                win_data.len < hdr.expected_size and win_data.len >= 3 and
+                (win_data[2] & 6) != 0 and entry.layout.count != 0 and
+                entry.pack_len / entry.layout.count > win_data.len;
+            if (try_window and !likely_short) {
                 if (zlib.inflateExact(win_data, payload)) |_| {
                     return .{
                         .kind = hdr.kind,
@@ -1502,14 +1774,18 @@ fn readPackEntryWindowed(
             const data_offset = try std.math.add(u64, object_offset, hdr.data_pos);
             if (data_offset < pack_end) {
                 const remaining = pack_end - data_offset;
+                // GC checks scattered duplicates. Avoid reading unrelated entries after each one.
+                const min_read: usize = if (cache.gc_read_ahead) 4096 else 65536;
                 const target_usize = @min(
                     max_compressed_scratch_bytes,
-                    @max(@as(usize, 65536), try std.math.add(usize, hdr.expected_size, 1024)),
+                    @max(min_read, try std.math.add(usize, hdr.expected_size, 1024)),
                 );
                 const read_len_u64 = @min(remaining, @as(u64, target_usize));
                 const read_len = std.math.cast(usize, read_len_u64) orelse return error.Overflow;
                 const scratch = try cache.ensureCompressedScratch(allocator, read_len);
-                const got = try file.readPositionalAll(io, scratch[0..read_len], data_offset);
+                const prefix_len = if (cache.gc_read_ahead) @min(win_data.len, read_len) else 0;
+                @memcpy(scratch[0..prefix_len], win_data[0..prefix_len]);
+                const got = prefix_len + try file.readPositionalAll(io, scratch[prefix_len..read_len], data_offset + prefix_len);
                 const scratch_truncated = data_offset + got < pack_end;
                 if (zlib.inflateExact(scratch[0..got], payload)) |_| {
                     return .{

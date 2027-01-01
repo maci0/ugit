@@ -418,7 +418,10 @@ fn fetchGithubBytes(
             current_url = next_url;
             continue;
         }
-        if (response.head.status != .ok) return error.HttpStatus;
+        if (response.head.status != .ok) {
+            std.debug.print("ugit update: GitHub returned HTTP {d}\n", .{status_code});
+            return error.HttpStatus;
+        }
         var read_buf: [16384]u8 = undefined;
         return response.reader(&read_buf).allocRemaining(allocator, .limited(limit));
     }

@@ -24,6 +24,7 @@ objects_dir: ?std.Io.Dir = null,
 alt_objects: ?*AltObjects = null,
 
 pub const max_file_bytes: usize = 64 * 1024 * 1024;
+pub const max_gc_pack_write_bytes: usize = 129 * 1024 * 1024;
 pub const max_refs: usize = 100000;
 pub const max_alternates: usize = 8;
 pub const max_discovery_depth: usize = 64;
@@ -118,7 +119,20 @@ fn openGitInDir(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !?std
         },
         else => return err,
     };
+    errdefer opened.close(io);
+    if (!try hasGitHead(io, opened)) {
+        opened.close(io);
+        return null;
+    }
     return opened;
+}
+
+fn hasGitHead(io: std.Io, git: std.Io.Dir) !bool {
+    const head_stat = git.statFile(io, "HEAD", .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return false,
+        else => return err,
+    };
+    return head_stat.kind == .file or head_stat.kind == .sym_link;
 }
 
 fn parseAlternateObjectDirs(
@@ -191,10 +205,13 @@ pub fn openWithOptions(
     const git: std.Io.Dir = if (opts.git_dir_env) |gd| blk: {
         // misra-lint: allow deprecated_api std.fs.path.isAbsolute is current; this is not deprecated std.Io.Dir.path.
         const base = if (std.fs.path.isAbsolute(gd)) std.Io.Dir.cwd() else dir;
-        break :blk base.openDir(io, gd, .{ .iterate = true }) catch |err| switch (err) {
+        const opened = base.openDir(io, gd, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => return error.NotAGitRepository,
             else => return err,
         };
+        errdefer opened.close(io);
+        if (!try hasGitHead(io, opened)) return error.NotAGitRepository;
+        break :blk opened;
     } else blk: {
         if (try openGitInDir(allocator, io, dir)) |found| {
             break :blk found;
@@ -413,24 +430,98 @@ pub fn read(self: Repo, path: []const u8) ![]u8 {
     return self.metadataDir(path).readFileAlloc(self.io, path, self.allocator, .limited(max_file_bytes));
 }
 
-pub fn write(self: Repo, path: []const u8, data: []const u8) !void {
-    if (data.len > max_file_bytes or !validPath(path)) return error.InvalidPath;
+const PreparedWrite = struct {
+    dir: std.Io.Dir,
+    name: []const u8,
+    lock: []u8,
+    file: std.Io.File,
+    published: bool = false,
+
+    fn deinit(self: *const PreparedWrite, repo: Repo) void {
+        self.file.close(repo.io);
+        if (!self.published) self.dir.deleteFile(repo.io, self.lock) catch |err| {
+            std.log.err("remove lock: {s}", .{@errorName(err)});
+        };
+        repo.allocator.free(self.lock);
+        self.dir.close(repo.io);
+    }
+
+    fn publish(self: *PreparedWrite, io: std.Io) !void {
+        try self.dir.rename(self.lock, self.dir, self.name, io);
+        self.published = true;
+    }
+};
+
+fn prepareWrite(self: Repo, path: []const u8, data: []const u8, limit: usize) !PreparedWrite {
+    if (data.len > limit or !validPath(path)) return error.InvalidPath;
     if (std.mem.startsWith(u8, path, "refs/") and !validRef(path)) return error.InvalidRef;
     const parent = try self.gitParent(path);
-    defer parent.dir.close(self.io);
+    errdefer parent.dir.close(self.io);
     const lock = try self.allocator.print("{s}.lock", .{parent.name});
-    defer self.allocator.free(lock);
+    errdefer self.allocator.free(lock);
     const file = try parent.dir.createFile(self.io, lock, .{ .exclusive = true });
-    var renamed = false;
-    defer {
+    errdefer {
         file.close(self.io);
-        if (!renamed) parent.dir.deleteFile(self.io, lock) catch |err| std.log.err("remove lock: {s}", .{@errorName(err)});
+        parent.dir.deleteFile(self.io, lock) catch |err| {
+            std.log.err("remove lock: {s}", .{@errorName(err)});
+        };
     }
     try file.writeStreamingAll(self.io, data);
-    try file.sync(self.io);
-    try parent.dir.rename(lock, parent.dir, parent.name, self.io);
-    renamed = true;
+    return .{ .dir = parent.dir, .name = parent.name, .lock = lock, .file = file };
+}
+
+pub fn write(self: Repo, path: []const u8, data: []const u8) !void {
+    var pending = try self.prepareWrite(path, data, max_file_bytes);
+    defer pending.deinit(self);
+    try pending.file.sync(self.io);
+    try pending.publish(self.io);
     if (std.mem.eql(u8, path, "packed-refs")) self.packs.invalidatePackedRefs(self.allocator);
+}
+
+/// Stages and syncs both files before publishing the pack and then its index.
+pub fn writePackPair(
+    self: Repo,
+    pack_path: []const u8,
+    pack_data: []const u8,
+    index_path: []const u8,
+    index_data: []const u8,
+    parallel_io: ?std.Io,
+) !void {
+    var pack_write = try self.prepareWrite(pack_path, pack_data, max_gc_pack_write_bytes);
+    defer pack_write.deinit(self);
+    var index_write = try self.prepareWrite(index_path, index_data, max_file_bytes);
+    defer index_write.deinit(self);
+    try syncPackPair(self.io, parallel_io, pack_write.file, index_write.file);
+    try pack_write.publish(self.io);
+    try index_write.publish(self.io);
+}
+
+/// Syncs the staged pack and index before materializing either file.
+pub fn publishStagedGcPack(self: Repo, staged: *std.Io.File.Atomic, pack_name: []const u8, index_path: []const u8, index_data: []const u8, parallel_io: std.Io) !void {
+    var index_write = try self.prepareWrite(index_path, index_data, max_file_bytes);
+    defer index_write.deinit(self);
+    try syncPackPair(self.io, parallel_io, staged.file, index_write.file);
+    const original_name = staged.dest_sub_path;
+    defer staged.dest_sub_path = original_name;
+    staged.dest_sub_path = pack_name;
+    try staged.replace(self.io);
+    try index_write.publish(self.io);
+}
+
+fn syncPackPair(io: std.Io, parallel_io: ?std.Io, pack_file: std.Io.File, index_file: std.Io.File) !void {
+    if (parallel_io) |bg_io| {
+        if (bg_io.concurrent(std.Io.File.sync, .{ index_file, bg_io })) |future| {
+            var task = future;
+            const pack_result = pack_file.sync(io);
+            const index_result = task.await(bg_io);
+            try pack_result;
+            return index_result;
+        } else |err| switch (err) {
+            error.ConcurrencyUnavailable => {},
+        }
+    }
+    try pack_file.sync(io);
+    try index_file.sync(io);
 }
 
 fn validPathSlow(path: []const u8) bool {
@@ -1256,11 +1347,15 @@ pub fn objectPrefix(self: Repo, oid: objects.Oid, dst: []u8) !?PrefixObject {
     return null;
 }
 
-/// Caller frees object.data. Always verifies the canonical SHA-1 object ID,
-/// including for packed objects (used by `fsck`).
-pub fn objectVerified(self: Repo, oid: objects.Oid) !Object {
-    const pbase = self.primaryPackBase();
-    if (try self.packs.find(self.allocator, self.io, pbase, oid)) |packed_object| {
+/// Returns a caller-owned filter over the current primary pack indexes, when economical.
+pub fn primaryPackFilter(self: Repo, small_batch: []const objects.Oid) !?pack.OidFilter {
+    return self.packs.buildOidFilter(self.allocator, self.io, self.primaryPackBase(), small_batch);
+}
+
+/// Returns a verified object from the primary pack store, or null if absent.
+/// Caller frees returned object data.
+pub fn primaryPackedObjectVerified(self: Repo, oid: objects.Oid) !?Object {
+    if (try self.packs.find(self.allocator, self.io, self.primaryPackBase(), oid)) |packed_object| {
         errdefer self.allocator.free(packed_object.data);
         if (!packed_object.verified) {
             const actual = try objects.hash(packed_object.kind, packed_object.data);
@@ -1269,6 +1364,14 @@ pub fn objectVerified(self: Repo, oid: objects.Oid) !Object {
         }
         return .{ .kind = packed_object.kind, .data = packed_object.data };
     }
+    return null;
+}
+
+/// Caller frees object.data. Always verifies the canonical SHA-1 object ID,
+/// including for packed objects (used by `fsck`).
+pub fn objectVerified(self: Repo, oid: objects.Oid) !Object {
+    if (try self.primaryPackedObjectVerified(oid)) |obj| return obj;
+    const pbase = self.primaryPackBase();
     const hex = objects.formatOid(oid);
     var path_buf: [64]u8 = undefined;
     const path = try self.loosePath(&path_buf, &hex);
@@ -1312,11 +1415,110 @@ fn looseObjectFromDir(self: Repo, base: std.Io.Dir, path: []const u8, oid: objec
         else => return err,
     };
     defer file.close(self.io);
+    var scratch: std.ArrayList(u8) = .empty;
+    defer scratch.deinit(self.allocator);
+    const obj = try self.readLooseObject(file, oid, &scratch, false);
+    @memmove(scratch.items[0..obj.data.len], obj.data);
+    scratch.items.len = obj.data.len;
+    return .{ .kind = obj.kind, .data = try scratch.toOwnedSlice(self.allocator) };
+}
+
+/// Validates the object read from an open loose file. The returned data borrows scratch storage
+/// until scratch is modified or freed. The caller owns the file and scratch storage.
+/// If requested, a cold scratch buffer reserves the decoded size from the loose header.
+pub fn readLooseObject(self: Repo, file: std.Io.File, oid: objects.Oid, scratch: *std.ArrayList(u8), reserve_first: bool) !Object {
+    if (reserve_first) {
+        var gc_read_buf: [128 * 1024]u8 = undefined;
+        return self.readLooseObjectBuffered(file, oid, scratch, true, &gc_read_buf, objects.max_object_bytes + 65);
+    }
     var read_buf: [4096]u8 = undefined;
+    return self.readLooseObjectBuffered(file, oid, scratch, false, &read_buf, objects.max_object_bytes + 65);
+}
+
+/// Reads a bounded loose object into caller-owned scratch for GC prefetch.
+pub fn readSmallLooseObject(self: Repo, file: std.Io.File, oid: objects.Oid, scratch: *std.ArrayList(u8)) !Object {
+    var read_buf: [64 * 1024]u8 = undefined;
+    const max_prefetch_bytes = 256 * 1024 + 65;
     var file_reader = file.reader(self.io, &read_buf);
-    var inflater = std.compress.flate.Decompress.init(&file_reader.interface, .zlib, &.{});
-    const bytes = try inflater.reader.allocRemaining(self.allocator, .limited(objects.max_object_bytes + 64));
-    errdefer self.allocator.free(bytes);
+    const reader = &file_reader.interface;
+    if (try peekFirstStoredBlock(reader)) |block| {
+        if (block.final and block.payload.len == block.size and block.has_trailer) {
+            const obj = try verifyLooseBytes(block.payload, oid);
+            scratch.clearRetainingCapacity();
+            try scratch.appendSlice(self.allocator, block.payload[obj.data_offset..]);
+            return .{ .kind = obj.kind, .data = scratch.items };
+        }
+        // Stored blocks have no Huffman tables to reuse. Stream multiple
+        // blocks directly into scratch instead of decoding the header twice.
+        return self.readLooseObjectFromReader(reader, oid, scratch, false, max_prefetch_bytes);
+    }
+    if (try self.inflateBufferedLoose(reader, scratch, max_prefetch_bytes)) {
+        const obj = try verifyLooseBytes(scratch.items, oid);
+        return .{ .kind = obj.kind, .data = scratch.items[obj.data_offset..] };
+    }
+    return self.readLooseObjectFromReader(reader, oid, scratch, false, max_prefetch_bytes);
+}
+
+fn inflateBufferedLoose(self: Repo, reader: *std.Io.Reader, scratch: *std.ArrayList(u8), limit: usize) !bool {
+    const bytes = reader.buffer[reader.seek..reader.end];
+    if (bytes.len == 0 or bytes.len == reader.buffer.len) return false;
+    // Small dynamic streams spend a substantial fraction of decode time
+    // constructing Huffman tables. Reuse each slot's buffer to decode once.
+    const small_stream_limit = 8192;
+    const small_output_limit = 64 * 1024;
+    if (bytes.len >= 3 and bytes.len <= small_stream_limit and (bytes[2] & 6) == 4 and limit > small_output_limit) {
+        try scratch.ensureTotalCapacityPrecise(self.allocator, small_output_limit);
+        const buffer = scratch.allocatedSlice()[0..small_output_limit];
+        if (zlib.inflateBounded(bytes, buffer)) |written| {
+            scratch.items = buffer[0..written];
+            return true;
+        } else |err| switch (err) {
+            error.OutputTooLarge => {},
+            else => return false,
+        }
+    }
+    var prefix: [64]u8 = undefined;
+    const length = zlib.inflatePrefix(bytes, &prefix) catch return false;
+    const zero = std.mem.findScalar(u8, prefix[0..length], 0) orelse return false;
+    const size = parseLooseSize(prefix[0..zero]) catch return false;
+    const total = size + zero + 1;
+    if (total >= limit) return false;
+    try scratch.resize(self.allocator, total);
+    _ = zlib.inflateExact(bytes, scratch.items) catch return false;
+    return true;
+}
+
+fn readLooseObjectBuffered(self: Repo, file: std.Io.File, oid: objects.Oid, scratch: *std.ArrayList(u8), reserve_first: bool, read_buf: []u8, limit: usize) !Object {
+    var file_reader = file.reader(self.io, read_buf);
+    const reader = &file_reader.interface;
+    if (reserve_first) {
+        const prefix = reader.peek(3) catch return self.readLooseObjectFromReader(reader, oid, scratch, reserve_first, limit);
+        if ((prefix[2] & 6) != 0 and try self.inflateBufferedLoose(reader, scratch, 256 * 1024 + 65)) {
+            const obj = try verifyLooseBytes(scratch.items, oid);
+            return .{ .kind = obj.kind, .data = scratch.items[obj.data_offset..] };
+        }
+    }
+    return self.readLooseObjectFromReader(reader, oid, scratch, reserve_first, limit);
+}
+
+fn readLooseObjectFromReader(self: Repo, reader: *std.Io.Reader, oid: objects.Oid, scratch: *std.ArrayList(u8), reserve_first: bool, limit: usize) !Object {
+    var inflater = std.compress.flate.Decompress.init(reader, .zlib, &.{});
+    scratch.clearRetainingCapacity();
+    if (reserve_first and scratch.capacity == 0) {
+        try inflateLooseWithReserve(&inflater.reader, self.allocator, scratch);
+    } else {
+        try inflater.reader.appendRemaining(self.allocator, scratch, .limited(limit));
+    }
+    const obj = try verifyLooseBytes(scratch.items, oid);
+    return .{ .kind = obj.kind, .data = scratch.items[obj.data_offset..] };
+}
+
+const LooseHeader = struct {
+    kind: objects.Kind,
+    data_offset: usize,
+};
+
+fn verifyLooseBytes(bytes: []const u8, oid: objects.Oid) !LooseHeader {
     const zero = std.mem.findScalar(u8, bytes, 0) orelse return error.InvalidObject;
     const space = std.mem.findScalar(u8, bytes[0..zero], ' ') orelse return error.InvalidObject;
     const size = try std.fmt.parseInt(usize, bytes[space + 1 .. zero], 10);
@@ -1325,13 +1527,83 @@ fn looseObjectFromDir(self: Repo, base: std.Io.Dir, path: []const u8, oid: objec
     const kind = std.meta.stringToEnum(objects.Kind, bytes[0..space]) orelse return error.InvalidObject;
     const actual = try objects.hash(kind, data);
     if (!std.mem.eql(u8, &actual, &oid)) return error.InvalidObject;
-    @memmove(bytes[0..size], data);
-    if (self.allocator.resize(bytes, size)) {
-        return .{ .kind = kind, .data = bytes[0..size] };
+    return .{ .kind = kind, .data_offset = zero + 1 };
+}
+
+const StoredLooseBlock = struct {
+    payload: []const u8,
+    size: usize,
+    final: bool,
+    has_trailer: bool,
+};
+
+/// Returns the buffered prefix of a stored first block without consuming the reader.
+fn peekFirstStoredBlock(reader: *std.Io.Reader) !?StoredLooseBlock {
+    const header_bytes = 7;
+    const bytes = reader.peekGreedy(header_bytes) catch |err| switch (err) {
+        error.EndOfStream => return null,
+        else => return err,
+    };
+    if ((bytes[0] & 15) != 8 or (bytes[0] >> 4) > 7 or (bytes[2] & 6) != 0) return null;
+    const size = std.mem.readInt(u16, bytes[3..5], .little);
+    if (size != ~std.mem.readInt(u16, bytes[5..7], .little)) return null;
+    const data = bytes[header_bytes..];
+    return .{
+        .payload = data[0..@min(data.len, size)],
+        .size = size,
+        .final = (bytes[2] & 1) != 0,
+        .has_trailer = data.len >= @as(usize, size) + 4,
+    };
+}
+
+/// Reads the declared loose object size for scheduling. Callers still validate the full object.
+pub fn looseSizeHint(self: Repo, file: std.Io.File) !?usize {
+    var input: [4096]u8 = undefined;
+    var file_reader = file.reader(self.io, &input);
+    if (try peekFirstStoredBlock(&file_reader.interface)) |block| {
+        if (std.mem.findScalar(u8, block.payload[0..@min(64, block.payload.len)], 0)) |zero| {
+            return try parseLooseSize(block.payload[0..zero]);
+        }
     }
-    const copy = try self.allocator.dupe(u8, bytes[0..size]);
-    self.allocator.free(bytes);
-    return .{ .kind = kind, .data = copy };
+    var inflater = std.compress.flate.Decompress.init(&file_reader.interface, .zlib, &.{});
+    var prefix: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&prefix);
+    try inflater.reader.streamExact(&writer, prefix.len);
+    const zero = std.mem.findScalar(u8, &prefix, 0) orelse return null;
+    return try parseLooseSize(prefix[0..zero]);
+}
+
+fn parseLooseSize(header: []const u8) !usize {
+    const space = std.mem.findScalar(u8, header, ' ') orelse return error.InvalidObject;
+    const size = try std.fmt.parseInt(usize, header[space + 1 ..], 10);
+    if (size > objects.max_object_bytes) return error.InvalidObject;
+    return size;
+}
+
+fn inflateLooseWithReserve(reader: *std.Io.Reader, allocator: std.mem.Allocator, scratch: *std.ArrayList(u8)) !void {
+    const prefix_len = 64;
+    var output = std.Io.Writer.Allocating.fromArrayList(allocator, scratch);
+    defer scratch.* = output.toArrayList();
+    reader.streamExact(&output.writer, prefix_len) catch |err| switch (err) {
+        error.EndOfStream => return,
+        error.WriteFailed => return error.OutOfMemory,
+        else => return err,
+    };
+
+    var limit: usize = objects.max_object_bytes + 65;
+    const prefix = output.written();
+    if (std.mem.findScalar(u8, prefix, 0)) |zero| {
+        const size = try parseLooseSize(prefix[0..zero]);
+        limit = size + zero + 2;
+        if (limit <= prefix.len) return error.InvalidObject;
+        try output.ensureTotalCapacityPrecise(limit);
+    }
+    reader.streamExact(&output.writer, limit - prefix_len) catch |err| switch (err) {
+        error.EndOfStream => return,
+        error.WriteFailed => return error.OutOfMemory,
+        else => return err,
+    };
+    return error.StreamTooLong;
 }
 
 test "repository paths reject traversal and ambiguous components" {

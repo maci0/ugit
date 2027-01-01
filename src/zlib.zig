@@ -1019,6 +1019,17 @@ fn adler32(bytes: []const u8) u32 {
 /// Inflates a zlib-framed stream from `input` into `output`, requiring the decompressed length to
 /// match `output.len` exactly and verifying the Adler-32 trailer. Returns exact bytes consumed from `input`.
 pub fn inflateExact(input: []const u8, output: []u8) InflateError!usize {
+    return (try inflateStream(input, output, true)).consumed;
+}
+
+/// Returns the initialized length within caller-owned output after checksum verification.
+pub fn inflateBounded(input: []const u8, output: []u8) InflateError!usize {
+    return (try inflateStream(input, output, false)).written;
+}
+
+const InflateResult = struct { consumed: usize, written: usize };
+
+fn inflateStream(input: []const u8, output: []u8, exact: bool) InflateError!InflateResult {
     if (input.len < 2) return error.TruncatedInput;
     const cmf = input[0];
     const flg = input[1];
@@ -1055,14 +1066,14 @@ pub fn inflateExact(input: []const u8, output: []u8) InflateError!usize {
     }
     if (bfinal == 0) return error.TruncatedInput;
 
-    if (out_pos != output.len) return error.OutputSizeMismatch;
+    if (exact and out_pos != output.len) return error.OutputSizeMismatch;
 
     br.alignToByte();
     if (br.input.len - br.pos < 4) return error.TruncatedInput;
     const expected_adler = readIntFast(u32, br.input[br.pos..][0..4], .big);
     br.pos += 4;
-    if (adler32(output) != expected_adler) return error.InvalidChecksum;
-    return br.pos;
+    if (adler32(output[0..out_pos]) != expected_adler) return error.InvalidChecksum;
+    return .{ .consumed = br.pos, .written = out_pos };
 }
 
 /// Inflates up to `output.len` prefix bytes of a zlib-framed stream and stops early once `output`
@@ -1228,6 +1239,20 @@ test "inflateExact decodes stored, fixed, and dynamic blocks with exact consumed
         try std.testing.expectEqual(stream.items.len, consumed);
         try std.testing.expectEqualStrings(full, &out);
     }
+}
+
+test "bounded inflate verifies only written bytes and rejects overflow" {
+    const payload: [2048]u8 = @splat(42);
+    const compressed = try testCompressZlib(std.testing.allocator, &payload, .level_6);
+    defer std.testing.allocator.free(compressed);
+    var output: [payload.len + 64]u8 = undefined;
+    const written = try inflateBounded(compressed, &output);
+    try std.testing.expectEqualSlices(u8, &payload, output[0..written]);
+    try std.testing.expectError(error.OutputTooLarge, inflateBounded(compressed, output[0 .. payload.len - 1]));
+    try std.testing.expectError(error.OutputSizeMismatch, inflateExact(compressed, &output));
+    if (compressed.len == 0) return error.TestUnexpectedResult;
+    compressed[compressed.len - 1] ^= 1;
+    try std.testing.expectError(error.InvalidChecksum, inflateBounded(compressed, &output));
 }
 
 test "inflateExact rejects malformed zlib streams" {

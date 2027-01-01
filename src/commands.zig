@@ -658,7 +658,13 @@ fn tryStandaloneLsRemote(
     return true;
 }
 
-pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation, output: *std.Io.Writer) !u8 {
+pub fn run(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    invocation: cli.Invocation,
+    output: *std.Io.Writer,
+    gc_worker: ?transport.GcWorkerOptions,
+) !u8 {
     if (invocation.command == .version) {
         try output.writeAll("git version 2.47.0 (ugit " ++ update.current_version ++ ")\n");
         return 0;
@@ -1545,6 +1551,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, invocation: cli.Invocation,
         .mv => try mvCommand(repo, invocation.args),
         .update_index => try updateIndexCommand(repo, invocation.args),
         .stash => try stashCommand(repo, invocation.args, output),
+        .gc => try autoGcCommand(repo, invocation, gc_worker),
         .submodule => return 0,
     }
     return 0;
@@ -1840,6 +1847,69 @@ fn loadAllConfigEntries(
     }
 
     return all.toOwnedSlice(repo.allocator);
+}
+
+fn parseGcThreshold(config: []const u8) !?i32 {
+    const entry = config_file.lookupScalar(config, "gc", "auto", true) orelse return null;
+    return switch (entry) {
+        .explicit => |text| try std.fmt.parseInt(i32, text, 10),
+        .implicit => error.InvalidConfig,
+    };
+}
+
+fn gcThresholdFromFile(repo: Repo, file_path: []const u8) !?i32 {
+    if (file_path.len == 0) return null;
+    const bytes = std.Io.Dir.cwd().readFileAlloc(repo.io, file_path, repo.allocator, .limited(256 * 1024)) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir, error.AccessDenied => return null,
+        else => return err,
+    };
+    defer repo.allocator.free(bytes);
+    return parseGcThreshold(bytes);
+}
+
+fn gcThreshold(repo: Repo, invocation: cli.Invocation) !i32 {
+    var override_index = invocation.config_override_count;
+    while (override_index > 0) {
+        override_index -= 1;
+        const override = invocation.config_overrides[override_index];
+        if (std.ascii.eqlIgnoreCase(override.key, "gc.auto")) {
+            return std.fmt.parseInt(i32, override.value, 10);
+        }
+    }
+    if (repo.read("config")) |local| {
+        defer repo.allocator.free(local);
+        if (try parseGcThreshold(local)) |limit| return limit;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+    if (invocation.config_global_env) |file_path| {
+        if (try gcThresholdFromFile(repo, file_path)) |limit| return limit;
+    } else {
+        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        if (invocation.home_env) |home| {
+            if (std.mem.print(&path_buffer, "{s}/.gitconfig", .{home})) |path| {
+                if (try gcThresholdFromFile(repo, path)) |limit| return limit;
+            } else |_| {}
+        }
+        if (invocation.xdg_config_home_env) |xdg| {
+            if (std.mem.print(&path_buffer, "{s}/git/config", .{xdg})) |path| {
+                if (try gcThresholdFromFile(repo, path)) |limit| return limit;
+            } else |_| {}
+        }
+    }
+    if (!invocation.config_nosystem_env) {
+        const file_path = invocation.config_system_env orelse "/etc/gitconfig";
+        if (try gcThresholdFromFile(repo, file_path)) |limit| return limit;
+    }
+    return 6700;
+}
+
+fn autoGcCommand(repo: Repo, invocation: cli.Invocation, worker: ?transport.GcWorkerOptions) !void {
+    const threshold = try gcThreshold(repo, invocation);
+    if (threshold <= 0) return;
+    const limit = std.math.cast(usize, threshold) orelse return error.InvalidArguments;
+    try transport.autoGc(repo, limit, worker);
 }
 
 fn configCommand(repo: Repo, invocation: cli.Invocation, out: *std.Io.Writer) !u8 {

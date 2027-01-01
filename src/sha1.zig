@@ -31,11 +31,108 @@ fn copySmall(dst: []u8, src: []const u8) void {
     }
 }
 
+const x86_sha_compiled = builtin.cpu.arch == .x86_64 and builtin.zig_backend == .stage2_llvm;
+const Backend = enum(u8) { unknown, portable, x86_sha };
+var detected_backend = std.atomic.Value(Backend).init(.unknown);
+
+const Cpuid = struct {
+    eax: u32,
+    ebx: u32,
+    ecx: u32,
+    edx: u32,
+};
+
+fn cpuid(leaf: u32) Cpuid {
+    var eax: u32 = undefined;
+    var ebx: u32 = undefined;
+    var ecx: u32 = undefined;
+    var edx: u32 = undefined;
+    asm volatile ("cpuid"
+        : [_] "={eax}" (eax),
+          [_] "={ebx}" (ebx),
+          [_] "={ecx}" (ecx),
+          [_] "={edx}" (edx),
+        : [_] "{eax}" (leaf),
+          [_] "{ecx}" (@as(u32, 0)),
+    );
+    return .{ .eax = eax, .ebx = ebx, .ecx = ecx, .edx = edx };
+}
+
+fn hardwareShaAvailable() bool {
+    if (comptime !x86_sha_compiled) return false;
+    const cached = detected_backend.load(.seq_cst);
+    if (cached != .unknown) return cached == .x86_sha;
+    const supported = cpuid(0).eax >= 7 and
+        (cpuid(1).ecx & (1 << 9)) != 0 and // SSSE3 byte shuffle.
+        (cpuid(7).ebx & (1 << 29)) != 0; // SHA extensions.
+    detected_backend.store(if (supported) .x86_sha else .portable, .seq_cst);
+    return supported;
+}
+
+const Words = @Vector(4, u32);
+
+inline fn shaInstruction(comptime instruction: []const u8, a: Words, b: Words) Words {
+    return asm (instruction ++ " %[b], %[out]"
+        : [out] "=x" (-> Words),
+        : [a] "0" (a),
+          [b] "x" (b),
+    );
+}
+
+inline fn shaRounds(abcd: Words, message: Words, comptime group: usize) Words {
+    return asm ("sha1rnds4 %[phase], %[message], %[out]"
+        : [out] "=x" (-> Words),
+        : [abcd] "0" (abcd),
+          [message] "x" (message),
+          [phase] "i" (group / 5),
+    );
+}
+
+// The x86 SHA instructions place A and the earliest message word in the high lane.
+// See https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sha-extensions.html
+fn compressX86(state: *[5]u32, input: []const u8) void {
+    const reverse: @Vector(16, u8) = .{ 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0 };
+    var saved: Words = .{ state[3], state[2], state[1], state[0] };
+    var saved_e: Words = .{ 0, 0, 0, state[4] };
+    var pos: usize = 0;
+    while (input.len - pos >= block_length) : (pos += block_length) {
+        const block = input[pos..][0..block_length];
+        var abcd = saved;
+        var previous_abcd = saved;
+        var schedule: [4]Words = @splat(@splat(0));
+        inline for (0..4) |i| {
+            const words = block[i * 16 ..][0..16];
+            schedule[i] = asm ("movdqu (%[words]), %[out]; pshufb %[reverse], %[out]"
+                : [out] "=&x" (-> Words),
+                : [words] "r" (words),
+                  [reverse] "x" (reverse),
+                : .{ .memory = true });
+        }
+        inline for (0..20) |group| {
+            const slot = group & 3;
+            if (group >= 4) {
+                const partial = shaInstruction("sha1msg1", schedule[slot], schedule[(slot + 1) & 3]);
+                schedule[slot] = shaInstruction("sha1msg2", partial ^ schedule[(slot + 2) & 3], schedule[(slot + 3) & 3]);
+            }
+            const message = if (group == 0)
+                schedule[slot] +% saved_e
+            else
+                shaInstruction("sha1nexte", previous_abcd, schedule[slot]);
+            previous_abcd = abcd;
+            abcd = shaRounds(abcd, message, group);
+        }
+        saved +%= abcd;
+        saved_e = shaInstruction("sha1nexte", previous_abcd, saved_e);
+    }
+    state.* = .{ saved[3], saved[2], saved[1], saved[0], saved_e[3] };
+}
+
 pub const Sha1 = struct {
     state: [5]u32,
     buf: [block_length]u8,
     buf_len: usize,
     total_len: u64,
+    accelerated: bool,
 
     pub fn init() Sha1 {
         return .{
@@ -49,6 +146,7 @@ pub const Sha1 = struct {
             .buf = @splat(0),
             .buf_len = 0,
             .total_len = 0,
+            .accelerated = hardwareShaAvailable(),
         };
     }
 
@@ -70,8 +168,14 @@ pub const Sha1 = struct {
             pos = need;
         }
 
-        while (input.len - pos >= block_length) : (pos += block_length) {
-            self.compress(input[pos..][0..block_length]);
+        const full_end = input.len - (input.len - pos) % block_length;
+        if (x86_sha_compiled and self.accelerated) {
+            if (pos < full_end) compressX86(&self.state, input[pos..full_end]);
+            pos = full_end;
+        } else {
+            while (pos < full_end) : (pos += block_length) {
+                self.compressPortable(input[pos..][0..block_length]);
+            }
         }
 
         const rem = input.len - pos;
@@ -109,6 +213,16 @@ pub const Sha1 = struct {
     }
 
     fn compress(self: *Sha1, block: *const [block_length]u8) void {
+        if (comptime x86_sha_compiled) {
+            if (self.accelerated) {
+                compressX86(&self.state, block);
+                return;
+            }
+        }
+        self.compressPortable(block);
+    }
+
+    fn compressPortable(self: *Sha1, block: *const [block_length]u8) void {
         var w: [16]u32 = @splat(0);
         inline for (0..16) |i| {
             w[i] = readIntFast(u32, block[i * 4 ..][0..4], .big);
@@ -204,6 +318,12 @@ test "Sha1 matches FIPS 180-4 vectors and std.crypto.hash.Sha1 across boundaries
         std.crypto.hash.Sha1.hash(data[0..len], &std_out, .{});
         const fast_one = Sha1.hash(data[0..len]);
         try std.testing.expectEqualSlices(u8, &std_out, &fast_one);
+
+        var portable = Sha1.init();
+        portable.accelerated = false;
+        portable.update(data[0..len]);
+        const portable_digest = portable.finalResult();
+        try std.testing.expectEqualSlices(u8, &std_out, &portable_digest);
 
         var ctx = Sha1.init();
         var off: usize = 0;

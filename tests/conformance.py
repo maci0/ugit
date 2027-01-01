@@ -2,12 +2,15 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Git is a test oracle only. All mutations stay under .scratch/owned temp dirs."""
 import argparse
+import hashlib
 import http.server
 import os
+import random
 from pathlib import Path
 import subprocess
 import tempfile
 import threading
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 LOG_FORMAT = 'sha:%H%x1Dauthor:%an%x1Ddate:%ct%x1Dsubject:%s%x1Dmessage:%b%x1E'
@@ -249,6 +252,463 @@ def main():
         assert checked([binary, '-C', worktree_repo, 'rev-parse', '--git-common-dir']) == checked(['git', '-C', worktree_repo, 'rev-parse', '--git-common-dir'])
         assert checked([binary, '-C', worktree_repo, 'status', '--porcelain']) == b''
         total = 4
+        incomplete = directory / 'incomplete-metadata'
+        (incomplete / '.git').mkdir(parents=True)
+        (incomplete / 'working-files').mkdir()
+        isolated_env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(directory), GIT_OPTIONAL_LOCKS='0')
+        for status_args in (
+            ('--porcelain', '--untracked-files=normal'),
+            ('--porcelain=v2', '--branch', '--no-ahead-behind', '--untracked-files=normal'),
+        ):
+            expected = run(['git', '-C', incomplete, 'status', *status_args], env=isolated_env)
+            actual = run([binary, '-C', incomplete, 'status', *status_args], env=isolated_env)
+            assert expected.returncode == actual.returncode == 128
+            assert b'not a git repository' in actual.stderr
+            total += 1
+        nested_incomplete = repo / 'nested-incomplete'
+        (nested_incomplete / '.git').mkdir(parents=True)
+        assert checked([binary, '-C', nested_incomplete, 'rev-parse', '--show-toplevel']) == git(
+            'rev-parse', '--show-toplevel'
+        )
+        (nested_incomplete / '.git').rmdir()
+        nested_incomplete.rmdir()
+        total += 1
+        gc_repo = directory / 'gc'
+        checked(['git', 'init', gc_repo])
+        gc_cmd = [binary, '-C', gc_repo]
+        gc_oracle = ['git', '-C', gc_repo]
+        (gc_repo / 'one').write_bytes(b'one')
+        (gc_repo / 'two').write_bytes(b'two')
+        one = checked([*gc_cmd, 'hash-object', '-w', 'one']).strip().decode()
+        two = checked([*gc_cmd, 'hash-object', '-w', 'two']).strip().decode()
+        object_dir = gc_repo / '.git/objects'
+        loose = [object_dir / oid[:2] / oid[2:] for oid in (one, two)]
+        loose_payloads = [path.read_bytes() for path in loose]
+        system_config = directory / 'gc-system.config'
+        global_config = directory / 'gc-global.config'
+        system_config.write_text('[gc]\n\tauto = 1\n')
+        global_config.write_text('[gc]\n\tauto = 1\n\tauto = 0\n')
+        gc_env = dict(os.environ, GIT_CONFIG_SYSTEM=str(system_config),
+                      GIT_CONFIG_GLOBAL=str(global_config), GIT_CONFIG_NOSYSTEM='0')
+        checked([*gc_cmd, 'gc', '--auto'], env=gc_env)
+        assert all(path.is_file() for path in loose)
+        checked([*gc_oracle, 'config', 'gc.auto', '1'])
+        checked([*gc_cmd, '-c', 'gc.auto=1', '-c', 'GC.AUTO=0', 'gc', '--auto'])
+        assert all(path.is_file() for path in loose)
+        checked([*gc_cmd, '-c', 'gc.auto=2', 'gc', '--auto'])
+        assert all(path.is_file() for path in loose)
+        gc_lock = object_dir / 'ugit-gc.lock'
+        gc_lock.write_bytes(b'other collector')
+        checked([*gc_cmd, 'gc', '--auto'], env=gc_env)
+        assert gc_lock.read_bytes() == b'other collector'
+        assert all(path.is_file() for path in loose)
+        assert not list((object_dir / 'pack').glob('*.pack'))
+        gc_lock.unlink()
+        total += 1
+        checked([*gc_cmd, 'gc', '--auto'], env=gc_env)
+        assert all(not path.exists() for path in loose)
+        indexes = list((object_dir / 'pack').glob('*.idx'))
+        assert len(indexes) == 1
+        checked([*gc_oracle, 'verify-pack', indexes[0]])
+        for oid, payload in ((one, b'one'), (two, b'two')):
+            assert checked([*gc_cmd, 'cat-file', '-p', oid]) == payload
+            assert checked([*gc_oracle, 'cat-file', '-p', oid]) == payload
+        checked([*gc_cmd, 'gc', '--auto'])
+        assert len(list((object_dir / 'pack').glob('*.idx'))) == 1
+        pack_file = indexes[0].with_suffix('.pack')
+        before = pack_file.stat()
+        for path, payload in zip(loose, loose_payloads):
+            path.write_bytes(payload)
+        checked([*gc_cmd, 'gc', '--auto'])
+        assert all(not path.exists() for path in loose)
+        after = pack_file.stat()
+        assert (before.st_ino, before.st_mtime_ns) == (after.st_ino, after.st_mtime_ns)
+        assert list((object_dir / 'pack').glob('*.idx')) == indexes
+        loose[0].write_bytes(loose_payloads[0])
+        (gc_repo / 'three').write_bytes(b'three')
+        three = checked([*gc_cmd, 'hash-object', '-w', 'three']).strip().decode()
+        checked([*gc_cmd, 'gc', '--auto'])
+        assert not loose[0].exists()
+        assert not (object_dir / three[:2] / three[2:]).exists()
+        assert checked([*gc_oracle, 'cat-file', '-p', three]) == b'three'
+        assert len(list((object_dir / 'pack').glob('*.idx'))) == 2
+        for batch in range(6):
+            for slot in range(2):
+                name = f'pack-{batch}-{slot}'
+                (gc_repo / name).write_text(name)
+                checked([*gc_cmd, 'hash-object', '-w', name])
+            checked([*gc_cmd, 'gc', '--auto'])
+        previous_indexes = set((object_dir / 'pack').glob('*.idx'))
+        assert len(previous_indexes) == 8
+        loose[0].write_bytes(loose_payloads[0])
+        fresh_payload = b'fresh' + b'\0\xff\x01' * 20_000 + b'metadata' + bytes(range(24)) * 2500 + b'end'
+        (gc_repo / 'fresh').write_bytes(fresh_payload)
+        fresh = checked([*gc_oracle, 'hash-object', '-w', 'fresh']).strip().decode()
+        checked([*gc_cmd, 'gc', '--auto'])
+        assert not loose[0].exists()
+        assert not (object_dir / fresh[:2] / fresh[2:]).exists()
+        new_indexes = set((object_dir / 'pack').glob('*.idx')) - previous_indexes
+        assert len(new_indexes) == 1
+        fresh_index = next(iter(new_indexes))
+        assert fresh_index.with_suffix('.pack').stat().st_size < len(fresh_payload)
+        pack_report = checked([*gc_oracle, 'verify-pack', '-v', fresh_index])
+        assert pack_report.startswith(fresh.encode() + b' ') and one.encode() not in pack_report
+        assert run([*gc_cmd, 'gc']).returncode == 128
+        total += 25
+        pipeline_repo = directory / 'gc-pipeline'
+        checked(['git', 'init', pipeline_repo])
+        pipeline_cmd = [binary, '-C', pipeline_repo]
+        pipeline_objects = pipeline_repo / '.git/objects'
+        pipeline_oids = []
+        for i in range(4):
+            name = f'object-{i}'
+            payload = bytes([i]) * (2 * 1024 * 1024)
+            if i == 2:
+                period = random.Random(19).randbytes(1021)
+                payload = (period * (len(payload) // len(period) + 1))[:len(payload)]
+            if i == 3:
+                period = random.Random(17).randbytes(32768)
+                payload = payload[:1024 * 1024] + period * 32
+            (pipeline_repo / name).write_bytes(payload)
+            pipeline_oids.append(checked(['git', '-C', pipeline_repo, 'hash-object', '-w', name]).strip().decode())
+        loose_in_scan_order = [entry for shard in pipeline_objects.iterdir()
+                               if shard.is_dir() and len(shard.name) == 2
+                               for entry in shard.iterdir() if len(entry.name) == 38]
+        damaged = loose_in_scan_order[1]
+        original_loose = {path: path.read_bytes() for path in loose_in_scan_order}
+        damaged.chmod(0o644)
+        damaged.write_bytes(b'invalid loose object')
+        assert run([*pipeline_cmd, '-c', 'gc.auto=1', 'gc', '--auto']).returncode == 128
+        assert all(path.is_file() for path in loose_in_scan_order)
+        assert not list((pipeline_objects / 'pack').glob('*.idx'))
+        damaged.write_bytes(original_loose[damaged])
+        checked([*pipeline_cmd, '-c', 'gc.auto=1', 'gc', '--auto'])
+        pipeline_indexes = list((pipeline_objects / 'pack').glob('*.idx'))
+        assert len(pipeline_indexes) == 1
+        assert all(not (pipeline_objects / oid[:2] / oid[2:]).exists() for oid in pipeline_oids)
+        pipeline_report = checked(['git', '-C', pipeline_repo, 'verify-pack', '-v', pipeline_indexes[0]])
+        assert all(oid.encode() in pipeline_report for oid in pipeline_oids)
+        assert pipeline_indexes[0].with_suffix('.pack').stat().st_size < 128 * 1024
+        installed_index = pipeline_indexes[0]
+        installed_pack = installed_index.with_suffix('.pack')
+        installed_index.rename(directory / 'stashed-pipeline.idx')
+        installed_pack.rename(directory / 'stashed-pipeline.pack')
+        for path, data in original_loose.items():
+            path.write_bytes(data)
+        index_lock = installed_index.with_suffix('.idx.lock')
+        index_lock.write_bytes(b'held')
+        assert run([*pipeline_cmd, '-c', 'gc.auto=1', 'gc', '--auto']).returncode == 128
+        assert index_lock.read_bytes() == b'held' and not installed_pack.exists()
+        assert all(path.is_file() for path in loose_in_scan_order)
+        total += 9
+        delta_repo = directory / 'gc-delta'
+        checked(['git', 'init', delta_repo])
+        delta_cmd = [binary, '-C', delta_repo]
+        delta_seeds = [random.Random(seed).randbytes(1024 * 1024) for seed in (127, 128)]
+        delta_oids = []
+        delta_payloads = []
+        for i in range(6):
+            name = f'version-{i}'
+            seed = delta_seeds[i % 2]
+            middle = len(seed) // 2
+            payload = seed[:middle] + bytes([i]) * (i * 1024) + seed[middle:]
+            delta_payloads.append(payload)
+            (delta_repo / name).write_bytes(payload)
+            delta_oids.append(checked([*delta_cmd, 'hash-object', '-w', name]).strip().decode())
+        checked([*delta_cmd, '-c', 'gc.auto=1', 'gc', '--auto'])
+        delta_index, = (delta_repo / '.git/objects/pack').glob('*.idx')
+        assert delta_index.with_suffix('.pack').stat().st_size < 2 * len(delta_seeds[0]) + 64 * 1024
+        delta_report = checked(['git', '-C', delta_repo, 'verify-pack', '-v', delta_index])
+        assert all(oid.encode() in delta_report for oid in delta_oids)
+        for oid, payload in zip(delta_oids, delta_payloads):
+            assert checked([*delta_cmd, 'cat-file', '-p', oid]) == payload
+        total += 9
+        # All interior probes shift. The trailing probe straddles a stored block.
+        shifted_repo = directory / 'gc-offsets'
+        checked(['git', 'init', shifted_repo])
+        shifted_cmd = [binary, '-C', shifted_repo]
+        original = random.Random(149).randbytes(65535 + 310)
+        shifted_objects = {}
+        for distance in (0, 3, 9, 17):
+            content = (original[:4096] + b'x' * distance + original[4096:60000]
+                       + original[60000 + distance:])
+            (shifted_repo / 'edited').write_bytes(content)
+            oid = checked([*shifted_cmd, 'hash-object', '-w', 'edited']).strip().decode()
+            shifted_objects[oid] = content
+        checked([*shifted_cmd, '-c', 'gc.auto=1', 'gc', '--auto'])
+        shifted_index, = (shifted_repo / '.git/objects/pack').glob('*.idx')
+        checked(['git', '-C', shifted_repo, 'verify-pack', shifted_index])
+        assert shifted_index.with_suffix('.pack').stat().st_size < len(original) + 4096
+        for oid, content in shifted_objects.items():
+            assert checked([*shifted_cmd, 'cat-file', '-p', oid]) == content
+        total += 5
+        # Different header lengths plus a second insertion defeat both alignments.
+        resized_repo = directory / 'gc-resized'
+        checked(['git', 'init', resized_repo])
+        resized_cmd = [binary, '-C', resized_repo]
+        resized_objects = {}
+        for distance in (0, 3, 9, 17):
+            content = (b'x' * distance + original[:60000] + b'y' * distance + original[60000:])
+            (resized_repo / 'edited').write_bytes(content)
+            oid = checked([*resized_cmd, 'hash-object', '-w', 'edited']).strip().decode()
+            resized_objects[oid] = content
+        checked([*resized_cmd, '-c', 'gc.auto=1', 'gc', '--auto'])
+        resized_index, = (resized_repo / '.git/objects/pack').glob('*.idx')
+        checked(['git', '-C', resized_repo, 'verify-pack', resized_index])
+        assert resized_index.with_suffix('.pack').stat().st_size < len(original) + 4096
+        for oid, content in resized_objects.items():
+            assert checked([*resized_cmd, 'cat-file', '-p', oid]) == content
+        total += 5
+        small_delta_repo = directory / 'gc-small-delta'
+        checked(['git', 'init', small_delta_repo])
+        small_delta_cmd = [binary, '-C', small_delta_repo]
+        small_delta_seed = random.Random(129).randbytes(16 * 1024)
+        small_delta_oids = []
+        for i in range(6):
+            name = f'version-{i}'
+            (small_delta_repo / name).write_bytes(bytes([i]) + small_delta_seed[1:])
+            small_delta_oids.append(checked([*small_delta_cmd, 'hash-object', '-w', name]).strip().decode())
+        checked([*small_delta_cmd, '-c', 'gc.auto=1', 'gc', '--auto'])
+        small_delta_index, = (small_delta_repo / '.git/objects/pack').glob('*.idx')
+        assert small_delta_index.with_suffix('.pack').stat().st_size < len(small_delta_seed) + 1024
+        small_delta_report = checked(['git', '-C', small_delta_repo, 'verify-pack', '-v', small_delta_index])
+        assert all(oid.encode() in small_delta_report for oid in small_delta_oids)
+        total += 3
+        # Cross multiple directory batches and a 16 KiB reader refill in one shard.
+        dense_repo = directory / 'gc-dense'
+        checked(['git', 'init', dense_repo])
+        dense_objects = dense_repo / '.git/objects'
+        dense_shard = dense_objects / 'ab'
+        dense_shard.mkdir()
+        dense_oids = set()
+        for i in range(200000):
+            canonical = b'blob 4\0' + i.to_bytes(4, 'big')
+            digest = hashlib.sha1(canonical).hexdigest()
+            if digest.startswith('ab'):
+                dense_oids.add(digest)
+                (dense_shard / digest[2:]).write_bytes(zlib.compress(canonical))
+                if len(dense_oids) == 300:
+                    break
+        assert len(dense_oids) == 300
+        dense_cmd = [binary, '-C', dense_repo]
+        checked([*dense_cmd, '-c', 'gc.auto=300', 'gc', '--auto'])
+        assert len(list(dense_shard.iterdir())) == 300
+        checked([*dense_cmd, '-c', 'gc.auto=299', 'gc', '--auto'])
+        dense_index, = (dense_objects / 'pack').glob('*.idx')
+        report = checked(['git', '-C', dense_repo, 'verify-pack', '-v', dense_index])
+        assert {line.split()[0].decode() for line in report.splitlines() if b' blob ' in line} == dense_oids
+        assert not any(dense_shard.iterdir())
+        total += 3
+        # Exercise both short and longer batches at the parallel verification
+        # threshold. A damaged packed copy must prevent all loose-file removal.
+        for duplicate_count, duplicate_size, fresh_count in (
+            (16, 524288, 1008), (16, 524288, 1009), (128, 65536, 1),
+        ):
+            duplicate_repo = directory / f'gc-duplicates-{duplicate_count}-{fresh_count}'
+            checked(['git', 'init', duplicate_repo])
+            duplicate_store = duplicate_repo / '.git/objects'
+            duplicate_loose = {}
+            duplicate_rng = random.Random(371)
+            for _ in range(duplicate_count):
+                raw = f'blob {duplicate_size}\0'.encode() + duplicate_rng.randbytes(duplicate_size)
+                key = hashlib.sha1(raw).hexdigest()
+                path = duplicate_store / key[:2] / key[2:]
+                path.parent.mkdir(exist_ok=True)
+                duplicate_loose[path] = zlib.compress(raw, level=0)
+                path.write_bytes(duplicate_loose[path])
+            duplicate_gc = [binary, '-C', duplicate_repo, '-c', 'gc.auto=1', 'gc', '--auto']
+            checked(duplicate_gc)
+            duplicate_index, = (duplicate_store / 'pack').glob('*.idx')
+            duplicate_pack = duplicate_index.with_suffix('.pack')
+            duplicate_bytes = duplicate_pack.read_bytes()
+            assert len(duplicate_bytes) > 8 * 1024 * 1024
+            for path, payload in duplicate_loose.items():
+                path.write_bytes(payload)
+            duplicate_pack.write_bytes(duplicate_bytes[:12] + b'\0' + duplicate_bytes[13:])
+            assert run(duplicate_gc).returncode == 128
+            assert all(path.read_bytes() == payload for path, payload in duplicate_loose.items())
+            duplicate_pack.write_bytes(duplicate_bytes)
+            checked(duplicate_gc)
+            assert all(not path.exists() for path in duplicate_loose)
+            assert list((duplicate_store / 'pack').glob('*.idx')) == [duplicate_index]
+            checked(['git', 'verify-pack', duplicate_index])
+            total += 5
+            # Test both a majority and a minority of duplicates. Only
+            # the new blobs should appear in the additional pack.
+            for path, payload in duplicate_loose.items():
+                path.write_bytes(payload)
+            fresh_blobs = {}
+            for number in range(fresh_count):
+                content = f'new alongside exact duplicates {number}'.encode()
+                raw = f'blob {len(content)}\0'.encode() + content
+                key = hashlib.sha1(raw).hexdigest()
+                path = duplicate_store / key[:2] / key[2:]
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(zlib.compress(raw))
+                fresh_blobs[key] = content
+            checked(duplicate_gc)
+            extra_index, = set((duplicate_store / 'pack').glob('*.idx')) - {duplicate_index}
+            extra_report = checked(['git', 'verify-pack', '-v', extra_index])
+            assert {line.split()[0].decode() for line in extra_report.splitlines() if b' blob ' in line} == fresh_blobs.keys()
+            assert all(not path.exists() for path in duplicate_loose)
+            assert all(not (duplicate_store / oid[:2] / oid[2:]).exists() for oid in fresh_blobs)
+            batch = checked(['git', '-C', duplicate_repo, 'cat-file', '--batch'],
+                            input_bytes=''.join(f'{oid}\n' for oid in fresh_blobs).encode())
+            assert batch == b''.join(f'{oid} blob {len(content)}\n'.encode() + content + b'\n'
+                                     for oid, content in fresh_blobs.items())
+            total += 4
+        # Populate 128 directories evenly so any first eight qualify for four readers.
+        scan_repo = directory / 'gc-scan'
+        checked(['git', 'init', scan_repo])
+        scan_objects = scan_repo / '.git/objects'
+        buckets = [0] * 128
+        scan_oids = set()
+        for i in range(50000):
+            canonical = b'blob 4\0' + i.to_bytes(4, 'little')
+            digest = hashlib.sha1(canonical).hexdigest()
+            bucket = int(digest[:2], 16)
+            if bucket >= len(buckets) or buckets[bucket] == 64:
+                continue
+            shard = scan_objects / digest[:2]
+            shard.mkdir(exist_ok=True)
+            (shard / digest[2:]).write_bytes(zlib.compress(canonical))
+            buckets[bucket] += 1
+            scan_oids.add(digest)
+            if len(scan_oids) == 8192:
+                break
+        assert len(scan_oids) == 8192
+        checked([binary, '-C', scan_repo, '-c', 'gc.auto=8192', 'gc', '--auto'])
+        assert not list((scan_objects / 'pack').glob('*.idx'))
+        checked([binary, '-C', scan_repo, 'gc', '--auto'])
+        scan_index, = (scan_objects / 'pack').glob('*.idx')
+        report = checked(['git', '-C', scan_repo, 'verify-pack', '-v', scan_index])
+        assert {line.split()[0].decode() for line in report.splitlines() if b' blob ' in line} == scan_oids
+        assert all(not any((scan_objects / f'{i:02x}').iterdir()) for i in range(128))
+        total += 3
+        # Distinct pack indexes share hint slots. An incorrect hint must
+        # fall back to ordinary lookup before a loose copy can be removed.
+        many_repo = directory / 'gc-many-packs'
+        checked(['git', 'init', many_repo])
+        many_objects = many_repo / '.git/objects'
+        many_paths = []
+        hint_slots = {}
+        collision = False
+        for group in range(17):
+            members = []
+            for number in range(32):
+                payload = f'pack {group} member {number}'.encode()
+                if number == 0 and group < 2:
+                    # These two blobs share both the slot and the hint tag.
+                    payload = (b'collision 5151', b'collision 7253')[group]
+                raw = f'blob {len(payload)}\0'.encode() + payload
+                key = hashlib.sha1(raw).hexdigest()
+                slot = key[2:8]
+                if hint_slots.setdefault(slot, group) != group:
+                    collision = True
+                path = many_objects / key[:2] / key[2:]
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(zlib.compress(raw))
+                many_paths.append(path)
+                members.append(key)
+            checked(['git', '-C', many_repo, 'pack-objects', '--window=0', '.git/objects/pack/pack'],
+                    input_bytes=('\n'.join(members) + '\n').encode())
+        assert collision
+        many_indexes = set((many_objects / 'pack').glob('*.idx'))
+        assert len(many_indexes) == 17
+        checked([binary, '-C', many_repo, '-c', 'gc.auto=1', 'gc', '--auto'])
+        assert all(not path.exists() for path in many_paths)
+        assert set((many_objects / 'pack').glob('*.idx')) == many_indexes
+        for index_path in many_indexes:
+            checked(['git', 'verify-pack', index_path])
+        total += 3
+        bulk_repo = directory / 'gc-bulk'
+        checked(['git', 'init', bulk_repo])
+        bulk_cmd = [binary, '-C', bulk_repo]
+        bulk_objects = bulk_repo / '.git/objects'
+        # Cross the default gc.auto threshold with a single primary pack.
+        for i in range(6701):
+            content = i.to_bytes(4, 'big') + bytes(320 * 1024 if i == 34 else 1020)
+            loose_data = f'blob {len(content)}\0'.encode() + content
+            oid = hashlib.sha1(loose_data).hexdigest()
+            shard = bulk_objects / oid[:2]
+            shard.mkdir(exist_ok=True)
+            (shard / oid[2:]).write_bytes(zlib.compress(loose_data))
+        bulk_loose = [entry for shard in bulk_objects.iterdir()
+                      if shard.is_dir() and len(shard.name) == 2
+                      for entry in shard.iterdir() if len(entry.name) == 38]
+        bulk_payloads = {path: path.read_bytes() for path in bulk_loose}
+        checked([*bulk_cmd, '-c', 'gc.auto=6701', 'gc', '--auto'])
+        assert len(bulk_loose) == 6701 and all(path.exists() for path in bulk_loose)
+        assert not list((bulk_objects / 'pack').glob('*.pack'))
+        total += 2
+        bad_bulk = bulk_loose[33]
+        saved_bulk = bulk_payloads[bad_bulk]
+        bad_bulk.write_bytes(b'invalid loose object')
+        assert run([*bulk_cmd, '-c', 'gc.auto=1', 'gc', '--auto']).returncode == 128
+        assert all(path.is_file() for path in bulk_loose)
+        assert not list((bulk_objects / 'pack').glob('*.pack'))
+        # Split a valid object into stored blocks and truncate only its trailer.
+        raw_bulk = zlib.decompress(saved_bulk)
+        encoder = zlib.compressobj(level=0)
+        split_bulk = (encoder.compress(raw_bulk[:128]) + encoder.flush(zlib.Z_SYNC_FLUSH)
+                      + encoder.compress(raw_bulk[128:]) + encoder.flush())
+        assert zlib.decompress(split_bulk) == raw_bulk
+        bad_bulk.write_bytes(split_bulk[:-4])
+        assert run([*bulk_cmd, '-c', 'gc.auto=1', 'gc', '--auto']).returncode == 128
+        assert all(path.is_file() for path in bulk_loose)
+        assert not list((bulk_objects / 'pack').glob('*.pack'))
+        total += 3
+        bad_bulk.write_bytes(split_bulk)
+        checked([*bulk_cmd, '-c', 'gc.auto=1', 'gc', '--auto'])
+        bulk_index, = (bulk_objects / 'pack').glob('*.idx')
+        checked(['git', '-C', bulk_repo, 'verify-pack', bulk_index])
+        assert all(not path.exists() for path in bulk_loose)
+        total += 6
+        bulk_pack_dir = bulk_objects / 'pack'
+        for path, payload in bulk_payloads.items():
+            path.write_bytes(payload)
+        bulk_pack = bulk_index.with_suffix('.pack')
+        intact = bulk_pack.read_bytes()
+        damaged = bytearray(intact)
+        damaged[12] = 0  # Invalid object type in the first pack entry.
+        bulk_pack.write_bytes(damaged)
+        broken_result = run([*bulk_cmd, '-c', 'gc.auto=1', 'gc', '--auto'])
+        assert broken_result.returncode == 128, broken_result
+        assert all(path.read_bytes() == payload for path, payload in bulk_payloads.items())
+        bulk_pack.write_bytes(intact)
+        checked([*bulk_cmd, 'gc', '--auto'])
+        assert all(not path.exists() for path in bulk_loose)
+        assert list(bulk_pack_dir.glob('*.idx')) == [bulk_index]
+        total += 4
+        bulk_index.rename(directory / 'stashed-bulk.idx')
+        bulk_index.with_suffix('.pack').rename(directory / 'stashed-bulk.pack')
+        for index_path in previous_indexes:
+            for original in (index_path, index_path.with_suffix('.pack')):
+                (bulk_pack_dir / original.name).write_bytes(original.read_bytes())
+        for path, payload in bulk_payloads.items():
+            path.write_bytes(payload)
+        duplicate = bulk_objects / one[:2] / one[2:]
+        duplicate.parent.mkdir(exist_ok=True)
+        duplicate.write_bytes(b'corrupt duplicate with a valid packed copy')
+        old_bulk_indexes = set(bulk_pack_dir.glob('*.idx'))
+        checked([*bulk_cmd, '-c', 'gc.auto=1', 'gc', '--auto'])
+        new_bulk_index, = set(bulk_pack_dir.glob('*.idx')) - old_bulk_indexes
+        new_bulk_report = checked(['git', '-C', bulk_repo, 'verify-pack', '-v', new_bulk_index])
+        assert one.encode() not in new_bulk_report
+        assert all(not path.exists() for path in [*bulk_loose, duplicate])
+        total += 3
+        for path, payload in bulk_payloads.items():
+            path.write_bytes(payload)
+        (bulk_repo / 'unique').write_bytes(b'new alongside packed duplicates')
+        unique_oid = checked([*bulk_cmd, 'hash-object', '-w', 'unique']).strip().decode()
+        before_mixed = set(bulk_pack_dir.glob('*.idx'))
+        checked([*bulk_cmd, 'gc', '--auto'])
+        mixed_index, = set(bulk_pack_dir.glob('*.idx')) - before_mixed
+        mixed_report = checked(['git', '-C', bulk_repo, 'verify-pack', '-v', mixed_index])
+        assert [line.split()[0] for line in mixed_report.splitlines() if b' blob ' in line] == [unique_oid.encode()]
+        assert all(not path.exists() for path in bulk_loose)
+        assert not (bulk_objects / unique_oid[:2] / unique_oid[2:]).exists()
+        total += 3
         def compare(*argv, returncode=0, sorted_lines=False):
             nonlocal total
             expected = run(['git', '-C', repo, *argv])
@@ -560,6 +1020,19 @@ def main():
             assert checked(['git', '-C', destination, 'status', '--porcelain']) == b''
             checked(['git', '-C', destination, 'pack-refs', '--all'])
             checked(['git', '--git-dir', directory / 'remote.git', 'update-ref', '-d', 'refs/heads/other'])
+            background_fetch = (
+                '-c', 'maintenance.auto=false', '-c', 'gc.auto=0', '-c', 'fetch.writeCommitGraph=false',
+                '-c', 'credential.interactive=false', '-c', 'core.askPass=',
+                'fetch', '--dry-run', '--porcelain', '--prune', '--no-recurse-submodules', 'origin',
+            )
+            fetch_head = destination / '.git/FETCH_HEAD'
+            saved_fetch_head = fetch_head.read_bytes() if fetch_head.exists() else None
+            assert checked([binary, '-C', destination, *background_fetch]) == checked(
+                ['git', '-C', destination, *background_fetch]
+            )
+            assert (fetch_head.read_bytes() if fetch_head.exists() else None) == saved_fetch_head
+            assert checked(['git', '-C', destination, 'show-ref', '--verify', 'refs/remotes/origin/other'])
+            total += 1
             checked([binary, '-C', destination, 'fetch', 'origin', '--prune'])
             assert run(['git', '-C', destination, 'show-ref', '--verify', 'refs/remotes/origin/other']).returncode != 0
             checked([binary, '-C', destination, 'remote', 'set-url', 'origin', url])

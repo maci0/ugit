@@ -764,6 +764,9 @@ fn createTestRepo(allocator: std.mem.Allocator, io: std.Io, base_dir: std.Io.Dir
     const main_dir = try base_dir.openDir(io, "main", .{ .iterate = true });
     defer main_dir.close(io);
     try main_dir.createDir(io, ".git", .default_dir);
+    const git = try main_dir.openDir(io, ".git", .{});
+    defer git.close(io);
+    try writeSmallFile(io, git, "HEAD", "ref: refs/heads/main\n", false);
 
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const main_len = try main_dir.realPath(io, &path_buf);

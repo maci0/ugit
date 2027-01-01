@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 const std = @import("std");
+const builtin = @import("builtin");
 const cli = @import("cli.zig");
 
 const max_stack_args: usize = 256;
@@ -7,6 +8,7 @@ const max_stack_args: usize = 256;
 fn needsThreadedIo(cmd: cli.Command) bool {
     return cmd == .status or
         cmd == .diff or
+        (builtin.cpu.arch == .x86_64 and cmd == .gc) or
         cmd == .log or
         cmd == .ls_tree or
         cmd == .fetch or
@@ -165,13 +167,23 @@ pub fn main(init: std.process.Init.Minimal) !void {
         },
     };
 
+    var stack_buf: [262144]u8 = undefined;
+    var bfa = std.heap.BufferFirstAllocator.init(&stack_buf, std.heap.smp_allocator);
+    const gpa = bfa.allocator();
     var buffer: [32768]u8 = undefined;
+    var threaded_st: std.Io.Threaded = .init_single_threaded;
     if (needsThreadedIo(invocation.command)) {
         var threaded: std.Io.Threaded = .init(std.heap.smp_allocator, .{ .environ = init.environ });
         defer threaded.deinit();
-        const io = threaded.io();
+        const io = if (invocation.command == .gc) threaded_st.io() else threaded.io();
         var writer = std.Io.File.stdout().writer(io, &buffer);
-        const code = @import("commands.zig").run(std.heap.smp_allocator, io, invocation, &writer.interface) catch |err| {
+        const allocator = if (invocation.command == .gc) gpa else std.heap.smp_allocator;
+        const gc_worker: ?@import("transport.zig").GcWorkerOptions = if (invocation.command == .gc and threaded.async_limit != .nothing) .{
+            .allocator = std.heap.smp_allocator,
+            .io = threaded.io(),
+            .spare_cpus = threaded.async_limit.toInt() orelse 0,
+        } else null;
+        const code = @import("commands.zig").run(allocator, io, invocation, &writer.interface, gc_worker) catch |err| {
             reportCommandError(err);
             std.process.exit(128);
         };
@@ -180,13 +192,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
         return;
     }
 
-    var stack_buf: [262144]u8 = undefined;
-    var bfa = std.heap.BufferFirstAllocator.init(&stack_buf, std.heap.smp_allocator);
-    const gpa = bfa.allocator();
-    var threaded_st: std.Io.Threaded = .init_single_threaded;
     const io = threaded_st.io();
     var writer = std.Io.File.stdout().writer(io, &buffer);
-    const code = @import("commands.zig").run(gpa, io, invocation, &writer.interface) catch |err| {
+    const code = @import("commands.zig").run(gpa, io, invocation, &writer.interface, null) catch |err| {
         reportCommandError(err);
         std.process.exit(128);
     };

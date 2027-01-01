@@ -22,10 +22,15 @@ fn sectionHeaderMatches(header_inner: []const u8, target_section: []const u8) bo
     return false;
 }
 
-/// Borrows a scalar value from config; caller retains the config bytes.
-pub fn value(config: []const u8, section: []const u8, key: []const u8) ?[]const u8 {
+pub const Scalar = union(enum) {
+    explicit: []const u8,
+    implicit,
+};
+
+/// Borrows the last matching scalar entry from config, including a valueless key.
+pub fn lookupScalar(config: []const u8, section: []const u8, key: []const u8, include_implicit: bool) ?Scalar {
     var active = false;
-    var result: ?[]const u8 = null;
+    var result: ?Scalar = null;
     var lines = std.mem.splitScalar(u8, config, '\n');
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
@@ -35,16 +40,27 @@ pub fn value(config: []const u8, section: []const u8, key: []const u8) ?[]const 
             continue;
         }
         if (!active) continue;
-        const name, const raw_value = std.mem.cutScalar(u8, line, '=') orelse continue;
-        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, name, " \t"), key)) {
-            var val = std.mem.trim(u8, raw_value, " \t");
-            if (val.len >= 2 and val[0] == '"' and val[val.len - 1] == '"') {
-                val = val[1 .. val.len - 1];
-            }
-            result = val;
+        const name, const raw_value = std.mem.cutScalar(u8, line, '=') orelse {
+            if (include_implicit and std.ascii.eqlIgnoreCase(line, key)) result = .implicit;
+            continue;
+        };
+        if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, name, " \t"), key)) continue;
+        var val = std.mem.trim(u8, raw_value, " \t");
+        if (val.len >= 2 and val[0] == '"' and val[val.len - 1] == '"') {
+            val = val[1 .. val.len - 1];
         }
+        result = .{ .explicit = val };
     }
     return result;
+}
+
+/// Borrows a scalar value from config; caller retains the config bytes.
+pub fn value(config: []const u8, section: []const u8, key: []const u8) ?[]const u8 {
+    const entry = lookupScalar(config, section, key, false) orelse return null;
+    return switch (entry) {
+        .explicit => |text| text,
+        .implicit => null,
+    };
 }
 
 /// Git's boolean spellings for true; a missing value is false.

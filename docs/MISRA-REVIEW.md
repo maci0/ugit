@@ -1,6 +1,6 @@
 # MISRA-Zig Review (2026-10-31)
 
-Source: `misra-zig/AGENTS.md` @ `0f1747715d55ba9fbeb5d40e622f6fd9fd521e96` (SHA-256 `d6f4017496f6c83448217cb8012eb9a173b46839cdc1c30d4190f00f4e0cfab3`); checker SHA-256 `fc391853541abc69f9176c696dab8d4af262b4bd17b4412009e48093ab30b75d`. Initial review only (not certification; later changes require re-review). Current verification commands: [README](../README.md#verify).
+Source: `misra-zig/AGENTS.md` @ `0f1747715d55ba9fbeb5d40e622f6fd9fd521e96` (SHA-256 `d6f4017496f6c83448217cb8012eb9a173b46839cdc1c30d4190f00f4e0cfab3`); checker SHA-256 `fc391853541abc69f9176c696dab8d4af262b4bd17b4412009e48093ab30b75d`. Initial review only (not certification; later changes require re-review). Current verification commands: [Testing](testing.md).
 
 - **Gates**: `zig fmt --check`, Debug/ReleaseSafe tests (`std.testing.allocator` + delta OOM injection), `misra_lint --root tests.zig`, reader pass (`scripts/review.ts`).
 - **Types/Bounds** (Dir 4.1, 4.6, 4.7, 4.11, 4.14, 4.15; R 8.1, 9.1, 9.2, 10.1-10.8, 12.1, 16.4, 19.2, 19.3): fixed wire widths/endianness, `usize`, `std.math.cast`, checked math, no floats; guarded slice/shift/index/alloc, explicit decode, exhaustive switches, no assert/`unreachable` on external input (fixed short author/tag bounds).

@@ -22,6 +22,7 @@ pub const Command = enum {
     clone,
     cat_file,
     fsck,
+    gc,
     clean,
     diff,
     show,
@@ -142,7 +143,9 @@ pub fn parse(argv: []const []const u8) ParseError!Invocation {
                 std.ascii.eqlIgnoreCase(key, "diff.suppressBlankEmpty") or
                 std.ascii.eqlIgnoreCase(key, "maintenance.auto") or
                 std.ascii.eqlIgnoreCase(key, "gc.auto") or
-                std.ascii.eqlIgnoreCase(key, "fetch.writeCommitGraph"))
+                std.ascii.eqlIgnoreCase(key, "fetch.writeCommitGraph") or
+                (std.ascii.eqlIgnoreCase(key, "credential.interactive") and std.ascii.eqlIgnoreCase(val, "false")) or
+                (std.ascii.eqlIgnoreCase(key, "core.askPass") and val.len == 0))
             {
                 // Accepted no-op overrides used by Paseo.
             } else if (std.ascii.eqlIgnoreCase(key, "core.excludesFile")) {
@@ -1316,6 +1319,9 @@ fn validate(command: Command, args: []const []const u8) ParseError!void {
                 return;
             }
             return error.InvalidArguments;
+        },
+        .gc => {
+            if (args.len != 1 or !eq(args[0], "--auto")) return error.InvalidArguments;
         },
         .submodule => {
             if (args.len == 0 or !eq(args[0], "update")) return error.InvalidArguments;

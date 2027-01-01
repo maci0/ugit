@@ -7,6 +7,7 @@ const worktree = @import("worktree.zig");
 const max_match_steps: usize = 1000000;
 const max_match_states: usize = 256;
 const max_cached_dirs: usize = 100000;
+const max_cached_missing_dirs: usize = 8192;
 const max_cached_rules: usize = 100000;
 const max_ignore_file_bytes: usize = 1024 * 1024;
 const max_dir_depth: usize = 256;
@@ -246,6 +247,7 @@ pub const Matcher = struct {
     exclude: ?RuleSet,
     dir_rules: std.StringHashMapUnmanaged(?RuleSet),
     total_rules: usize,
+    cached_missing_dirs: usize = 0,
     ignore_case: bool = false,
 
     pub fn init(repo: Repo) !Matcher {
@@ -309,7 +311,6 @@ pub const Matcher = struct {
         if (self.dir_rules.getPtr(prefix)) |cached| {
             return if (cached.*) |*set| set else null;
         }
-        if (self.dir_rules.count() >= max_cached_dirs) return error.TooManyIgnoreRules;
 
         var path_buf: [4096]u8 = undefined;
         const ignore_path = std.mem.print(&path_buf, "{s}.gitignore", .{prefix}) catch return error.UnsafeTreePath;
@@ -328,15 +329,22 @@ pub const Matcher = struct {
         var rule_set: ?RuleSet = null;
         if (loaded_bytes) |bytes| {
             errdefer self.repo.allocator.free(bytes);
+            if (self.dir_rules.count() - self.cached_missing_dirs >= max_cached_dirs) return error.TooManyIgnoreRules;
             const remaining = max_cached_rules - self.total_rules;
             rule_set = try parseRuleSet(self.repo.allocator, bytes, remaining);
+        } else if (self.cached_missing_dirs >= max_cached_missing_dirs) {
+            return null;
         }
         errdefer if (rule_set) |*set| set.deinit(self.repo.allocator);
 
         const key = try self.repo.allocator.dupe(u8, prefix);
         errdefer self.repo.allocator.free(key);
         try self.dir_rules.put(self.repo.allocator, key, rule_set);
-        if (rule_set) |set| self.total_rules += set.rules.len;
+        if (rule_set) |set| {
+            self.total_rules += set.rules.len;
+        } else {
+            self.cached_missing_dirs += 1;
+        }
 
         const stored = self.dir_rules.getPtr(key) orelse return null;
         return if (stored.*) |*set| set else null;
@@ -508,4 +516,27 @@ test "pre-parsed RuleSet matches negation, suffix_ext, literal, and glob rules" 
     try std.testing.expect(try evaluateRuleSet(&set, "build", true, false));
     try std.testing.expect(!try evaluateRuleSet(&set, "src/build", true, false));
     try std.testing.expect(try evaluateRuleSet(&set, "foo/bar.txt", false, false));
+}
+
+test "missing ignore files cannot exhaust the rule cache" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, ".git", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git/HEAD", .data = "ref: refs/heads/main\n" });
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &path);
+    const repo = try Repo.open(std.testing.allocator, io, path[0..len]);
+    defer repo.close();
+    var matcher = try Matcher.init(repo);
+    defer matcher.deinit();
+    for (0..max_cached_missing_dirs + 1) |i| {
+        var buf: [32]u8 = undefined;
+        const prefix = try std.mem.print(&buf, "dir{d}/", .{i});
+        try std.testing.expect(try matcher.loadDirRules(prefix) == null);
+    }
+    try std.testing.expectEqual(max_cached_missing_dirs, matcher.dir_rules.count());
+    try tmp.dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "*.tmp\n" });
+    try std.testing.expect(try matcher.loadDirRules("") != null);
+    try std.testing.expectEqual(1, matcher.total_rules);
 }
